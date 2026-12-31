@@ -99,6 +99,8 @@ mod tui_theme_g9;
 mod tui_tool_display;
 #[path = "suites/tui_tool_images_w14.rs"]
 mod tui_tool_images_w14;
+#[path = "suites/tui_tool_render_throttle.rs"]
+mod tui_tool_render_throttle;
 #[path = "suites/tui_units.rs"]
 mod tui_units;
 #[path = "suites/tui_widget_defer_w10.rs"]

@@ -206,8 +206,24 @@ fn editor_ids_resolve_from_settings_overrides() {
     })))
     .expect("settings parse");
     let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    // Two ids explicitly on the same chord collide in one scope; the resolver
+    // picks one winner and reports the other as shadowed.
+    assert_eq!(
+        bindings.lookup(pir::tui::keybindings::KeyScope::Editor, &ctrl_q),
+        Some("tui.editor.cursorLineStart")
+    );
     assert!(bindings.matches_id("tui.editor.cursorLineStart", &ctrl_q));
-    assert!(bindings.matches_id("tui.editor.deleteToLineEnd", &ctrl_q));
+    assert!(!bindings.matches_id("tui.editor.deleteToLineEnd", &ctrl_q));
+    assert!(
+        bindings
+            .conflicts()
+            .iter()
+            .any(|conflict| conflict.shadowed == "tui.editor.deleteToLineEnd"),
+        "{:?}",
+        bindings.conflicts()
+    );
+    let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert!(bindings.matches_id("tui.editor.deleteToLineEnd", &ctrl_k));
     // The default chord (home) no longer matches the overridden id.
     let home = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
     assert!(!bindings.matches_id("tui.editor.cursorLineStart", &home));
@@ -225,14 +241,9 @@ fn app_ids_resolve_with_defaults_and_overrides() {
     assert_eq!(defaults.app_id_display("app.editor.external"), "ctrl+g");
     let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
     assert!(!defaults.matches_app_id("app.message.dequeue", &ctrl_v));
-    // Windows default alt+q, other platforms alt+up (keybindings.ts:71-74).
-    if pir::config::keybindings::use_windows_keybindings() {
-        let alt_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
-        assert!(defaults.matches_app_id("app.message.dequeue", &alt_q));
-    } else {
-        let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
-        assert!(defaults.matches_app_id("app.message.dequeue", &alt_up));
-    }
+    // Dequeue is alt+q on every platform now: alt+up belongs to history.
+    let alt_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+    assert!(defaults.matches_app_id("app.message.dequeue", &alt_q));
 
     // A settings override moves the chord.
     let overrides = Keybindings::from_settings(Some(&serde_json::json!({

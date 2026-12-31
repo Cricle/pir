@@ -1187,6 +1187,46 @@ impl Component for DialogOverlay {
     }
 }
 
+/// Resolve one real key press against a dialog: the `tui.select.*` ids own
+/// `up`/`down`/`confirm`/`cancel` (a settings rebind moves them — an override
+/// REPLACES the default chord, upstream `rebuild`), and the dialog's own
+/// editor key map ([`dialog_key_from_crossterm`]) handles everything else.
+///
+/// `list_body` marks a `select`/`confirm` dialog: its Enter/Esc come from the
+/// ids ONLY, so rebinding `tui.select.confirm` really removes Enter from the
+/// list. A text dialog (`input`/`editor`) keeps its own Enter-submit — that is
+/// the line editor's contract, not the list's.
+pub fn dialog_key_from_event(
+    kb: &crate::keybindings::Keybindings,
+    key: &crossterm::event::KeyEvent,
+    list_body: bool,
+) -> Option<DialogKey> {
+    use crate::keybindings::{KeyContext, SelectKey};
+    match KeyContext::editor()
+        .with_dialog(true)
+        .select_action(kb, key)
+    {
+        Some(SelectKey::Confirm) => return Some(DialogKey::Enter),
+        Some(SelectKey::Cancel) => return Some(DialogKey::Esc),
+        Some(SelectKey::Up) => return Some(DialogKey::Up),
+        Some(SelectKey::Down) => return Some(DialogKey::Down),
+        // Dialogs have no page rows: a `tui.select.pageUp/pageDown` chord is
+        // not a dialog key.
+        Some(SelectKey::PageUp | SelectKey::PageDown) => return None,
+        None => {}
+    }
+    if list_body
+        && matches!(
+            key.code,
+            crossterm::event::KeyCode::Enter | crossterm::event::KeyCode::Esc
+        )
+    {
+        // The rebound id owns these keys now; the list has no second path.
+        return None;
+    }
+    dialog_key_from_crossterm(key.code, key.modifiers)
+}
+
 /// Map a crossterm key event onto [`DialogKey`] (the TUI layer's only
 /// coupling point; `ctrl+j` maps to the editor dialog's newline action via
 /// [`DialogKey::Newline`], while the terminal layer routes `shift+enter` to

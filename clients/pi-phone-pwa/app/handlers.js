@@ -1,4 +1,4 @@
-import { contentToRawText, contentToText } from "./formatters.js";
+import { contentToRawText, contentToText, friendlyProviderError } from "./formatters.js";
 import {
   carryThinkingExpansionTo,
   clearSnapshotView,
@@ -17,7 +17,7 @@ import { renderSheet } from "./sheets-view.js";
 import { collectReviewItems } from "./review.js";
 import { clearFullTranscript, completeFullTranscript, failFullTranscript } from "./full-transcript.js";
 import { state } from "./state.js";
-import { clearSessionCursor, readSessionCursor, refreshAll, refreshQuota, requestModeApprovals, requestModels, requestModes, sendRpc, writeSessionCursor } from "./transport.js";
+import { clearSessionCursor, hasPendingModeRequest, isInternalModeJson, readSessionCursor, refreshAll, refreshQuota, requestModeApprovals, requestModels, requestModes, sendRpc, takePendingModeRequest, trackPendingModeRequest, writeSessionCursor } from "./transport.js";
 import {
   autoResizeTextarea,
   clearUiModal,
@@ -40,11 +40,75 @@ import { closeSessionSwitcher, renderSessionSwitcher } from "./session-switcher.
 
 let shellRenderTimer = 0;
 
+/**
+ * The supervisor logs provider retries to stderr (`HTTP 429 … retrying the
+ * turn after a retryable provider error`). That turn already surfaces a
+ * structured message-alert with human wording and a Retry button, so the raw
+ * log line must not be echoed into the banner on top of it.
+ */
+const PROVIDER_RETRY_STDERR = /HTTP\s+429|concurrent_requests|rate.?limit|retrying the turn after a retryable provider error/i;
+
+/**
+ * Native slash commands sometimes return compact JSON (e.g. `/mode normal` →
+ * `{"mode":"normal","approvals":[]}`). Do not dump that into a one-line toast;
+ * show the mode as a sentence and pretty-print anything larger on the
+ * command-result page. `--json` output is left verbatim by design.
+ */
+function commandDisplayText(text) {
+  const raw = String(text || "").trim();
+  if (!raw.startsWith("{") || /--json\b/.test(state.lastSlashCommand || "")) return raw;
+  try {
+    const value = JSON.parse(raw);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (typeof value.mode === "string") return `Mode: ${value.mode}`;
+      return JSON.stringify(value, null, 2);
+    }
+  } catch {
+    // Not JSON after all: keep the original text.
+  }
+  return raw;
+}
+
 /** Stop the Tree page's request deadline once an answer (or error) lands. */
 function clearTreeRequest() {
   if (!state.treeRequestTimer) return;
   clearTimeout(state.treeRequestTimer);
   state.treeRequestTimer = null;
+}
+
+/** Cancel a queued plan-execution follow-up (denied or failed decision). */
+function clearPlanExecuteFollowUp() {
+  if (!state.planExecuteTimer) return;
+  clearTimeout(state.planExecuteTimer);
+  state.planExecuteTimer = 0;
+}
+
+/**
+ * The TUI starts a released plan's execution contract; the phone has to inject
+ * the follow-up itself. Only call this after the agent CONFIRMED `/plan
+ * approve` - sending it on a failed/expired/denied decision would instruct the
+ * model to execute a plan nobody approved.
+ */
+function schedulePlanExecuteFollowUp() {
+  clearPlanExecuteFollowUp();
+  // The RPC targets whatever session is active when the timer fires. Capture
+  // the session the approval belongs to; a switch inside the 1.5 s window must
+  // never inject the execution prompt into another session's transcript.
+  const sessionId = state.activeSessionId || "";
+  state.planExecuteTimer = window.setTimeout(() => {
+    state.planExecuteTimer = 0;
+    if ((state.activeSessionId || "") !== sessionId) {
+      showToast("Plan approved, but you switched sessions. Reopen that session and continue the plan there.", "error");
+      return;
+    }
+    const sentFollowUp = sendRpc({
+      type: "prompt",
+      message: "The plan was approved. Execute it now under the plan contract, tick the steps as you complete them, and run the acceptance commands.",
+    });
+    if (!sentFollowUp) {
+      showToast("Plan approved, but the execution follow-up could not be sent.", "error");
+    }
+  }, 1500);
 }
 
 /** Coalesce shell deltas into one page repaint and keep the tail visible. */
@@ -70,6 +134,7 @@ function clearCommandLoaders(message = "The agent did not answer.") {
   state.browseLoading = false;
   state.filesLoading = false;
   state.modesLoading = false;
+  state.pendingModeRequests.length = 0;
   state.pendingModeRequest = null;
   if (state.treeLoading) {
     clearTreeRequest();
@@ -83,6 +148,9 @@ function clearCommandLoaders(message = "The agent did not answer.") {
 export function handleAuthFailure() {
   resetToken({ clearInput: true });
   state.socket = null;
+  // Stop the reconnect loop until the login view supplies a new token,
+  // otherwise a rejected credential keeps retrying behind the modal.
+  state.manuallyClosed = true;
   setLoginBusy(false);
   setLoginError("Access token required or no longer valid. Enter the current /phone-start token.");
   renderHeader();
@@ -259,7 +327,24 @@ function flushPendingUiAnswer(workerId) {
 
 function handleExtensionUiRequest(request, workerId) {
   if (request.method === "notify") {
-    showToast(request.message || "Notification");
+    const message = String(request.message || "");
+    // Mode transitions also arrive as plugin notices ("Normal mode restored.",
+    // "Foreman mode enabled…") without a slash-command result. Those are the
+    // most reliable signal for the topbar when `/mode …` is typed.
+    const modeNote = /^Normal mode restored/i.test(message)
+      ? "normal"
+      : /^Plan mode enabled/i.test(message)
+        ? "plan"
+        : /^Foreman mode enabled/i.test(message)
+          ? "foreman"
+          : null;
+    if (modeNote && state.currentMode !== modeNote) {
+      state.currentMode = modeNote;
+      state.modeStatus = { ...(state.modeStatus || {}), mode: modeNote };
+      state.modeUpdatedAt = Date.now();
+      renderHeader();
+    }
+    showToast(message || "Notification");
     return;
   }
 
@@ -394,6 +479,20 @@ function isSlashCommandPayload(payload) {
   return payload.command === "slash_command" || payload.command === "slash-command";
 }
 
+/**
+ * Queue kind that a failed slash-command reply may consume, derived from the
+ * command that was last sent. Anything else (a typed `/todos`, an unknown
+ * command, a bare `/mode`) owns no queue entry and must not eat one.
+ */
+function expectedFailureKind(lastSlashCommand) {
+  const raw = String(lastSlashCommand || "").trim();
+  if (/^\/(plan|approvals)\s+(approve|deny)\b/i.test(raw)) return "approval-decision";
+  if (/^\/mode\s+--json\b/i.test(raw)) return "info";
+  if (/^\/approvals\s+--json\b/i.test(raw)) return "approvals";
+  if (/^\/mode\b/i.test(raw)) return "switch";
+  return "";
+}
+
 function handleRpcPayload(payload, workerId = null) {
   if (payload && payload.type != null && typeof payload.type !== "string") return;
   if (!payload) return;
@@ -443,9 +542,11 @@ function handleRpcPayload(payload, workerId = null) {
         return;
       }
       if (isSlashCommandPayload(payload)) {
-        const request = state.pendingModeRequest;
+        const request = takePendingModeRequest("", {
+          failed: true,
+          expectKind: expectedFailureKind(state.lastSlashCommand),
+        });
         if (request) {
-          state.pendingModeRequest = null;
           if (request.kind === "info") {
             state.modesLoading = false;
             state.modesError = payload.error || "Could not load modes from the device.";
@@ -454,7 +555,7 @@ function handleRpcPayload(payload, workerId = null) {
           }
           if (request.kind === "switch") {
             if (!request.silent || payload.error) {
-              showToast(payload.error || "Could not change mode.", "error");
+              showToast(payload.error ? friendlyProviderError(payload.error) : "Could not change mode.", "error");
             }
             return;
           }
@@ -466,7 +567,10 @@ function handleRpcPayload(payload, workerId = null) {
             return;
           }
           if (request.kind === "approval-decision") {
-            showToast(payload.error || "Could not record the approval decision.", "error");
+            // A failed/rejected decision must never let a still-pending
+            // "plan approved, execute it" follow-up reach the model.
+            clearPlanExecuteFollowUp();
+            showToast(payload.error ? friendlyProviderError(payload.error) : "Could not record the approval decision.", "error");
             renderSheet();
             return;
           }
@@ -491,7 +595,15 @@ function handleRpcPayload(payload, workerId = null) {
         return;
       }
       if (payload.command === "phone_list_sessions") {
+        // Child sessions used to be spawned without `builtin:phone`, making
+        // this RPC unknown there. The agent now forwards the plugin and its
+        // /phone-start is refused in child mode; an old binary still answers
+        // Unknown command, so explain it instead of retrying a channel that
+        // the relay routes to the same child.
         state.sessionsLoading = false;
+        state.sessionsError = /unknown command/i.test(payload.error || "")
+          ? "Saved sessions need the updated agent (restart the phone host)."
+          : (payload.error ? friendlyProviderError(payload.error) : "");
         renderSessionSwitcher();
         renderSheet();
       }
@@ -516,7 +628,7 @@ function handleRpcPayload(payload, workerId = null) {
         refreshAll();
         renderModelPicker();
       }
-      showToast(payload.error || `Command failed: ${payload.command}`, "error");
+      showToast(payload.error ? friendlyProviderError(payload.error) : `Command failed: ${payload.command}`, "error");
       return;
     }
 
@@ -571,7 +683,7 @@ function handleRpcPayload(payload, workerId = null) {
         state.sheetMode === "approvals" &&
         !state.modeApprovalsLoading &&
         !(state.modeApprovals || []).length &&
-        state.pendingModeRequest?.kind !== "approvals" &&
+        !hasPendingModeRequest("approvals") &&
         state.commands.some((command) => command.name === "approvals")
       ) {
         requestModeApprovals();
@@ -641,6 +753,7 @@ function handleRpcPayload(payload, workerId = null) {
       state.sessions = Array.isArray(sessions) ? sessions : [];
       state.subagentCount = Number(payload.data?.subagentCount || 0);
       state.sessionsLoading = false;
+      state.sessionsError = "";
       renderSheet();
       renderSessionSwitcher();
       return;
@@ -807,15 +920,15 @@ function handleRpcPayload(payload, workerId = null) {
 
     if (isSlashCommandPayload(payload)) {
       const text = typeof payload.data?.text === "string" ? payload.data.text : "";
-      const request = state.pendingModeRequest;
+      const request = takePendingModeRequest(text);
       if (request) {
-        state.pendingModeRequest = null;
         if (request.kind === "info") {
           const info = parseModeInfo(text);
           state.modesLoading = false;
           if (info) {
             state.modes = info.modes;
             state.currentMode = info.mode;
+            state.modeUpdatedAt = Date.now();
             state.modesError = null;
             if (state.newSessionMode && !info.modes.some((mode) => mode.label === state.newSessionMode)) {
               state.newSessionMode = "";
@@ -823,12 +936,17 @@ function handleRpcPayload(payload, workerId = null) {
           } else {
             state.modesError = "The mode plugin did not return a mode list.";
           }
+          // The topbar mode/phase chip reads currentMode; without this a
+          // `/mode normal` typed in the composer left it on the old lane until
+          // some unrelated status frame happened to repaint the header.
+          renderHeader();
           renderSheet();
           return;
         }
         if (request.kind === "switch") {
           if (request.label) state.currentMode = request.label;
           if (!request.silent) showToast(text || `Mode set to ${request.label}.`);
+          renderHeader();
           renderSheet();
           requestModes();
           refreshAll({ forceQuota: true });
@@ -864,22 +982,94 @@ function handleRpcPayload(payload, workerId = null) {
         }
         if (request.kind === "approval-decision") {
           showToast(request.approved ? "Approval granted." : "Approval denied.");
+          // An approved plan releases plan mode for normal immediately. The
+          // `/mode --json` refresh below can race the switch and report the
+          // pre-approval mode, which left the topbar on PLAN while the plan
+          // was already executing; set the known outcome first.
+          if (request.approved && request.plan) {
+            state.currentMode = "normal";
+            state.modeStatus = { ...(state.modeStatus || {}), mode: "normal", mode_phase: "" };
+            state.modeUpdatedAt = Date.now();
+            // Confirmed `/plan approve`: only this branch may ask the model to
+            // start executing. The decision failed/expired paths never call it.
+            schedulePlanExecuteFollowUp();
+          } else {
+            clearPlanExecuteFollowUp();
+          }
+          renderHeader();
           renderSheet();
           requestModeApprovals();
+          requestModes();
           refreshAll({ forceQuota: true });
           return;
         }
       }
-      const slashText = String(payload.data?.text || "").trim();
+      // A `--json` refresh whose queue entry was lost (late reply after a
+      // session switch, or a request pruned by the TTL) is still OUR internal
+      // payload. Consume it quietly: it must never render the command-result
+      // sheet or schedule another pair of refreshes.
+      if (isInternalModeJson(text)) {
+        const modeInfo = parseModeInfo(text);
+        const approvalInfo = modeInfo ? null : parseApprovalInfo(text);
+        if (modeInfo) {
+          state.modes = modeInfo.modes;
+          state.currentMode = modeInfo.mode;
+          state.modeUpdatedAt = Date.now();
+          state.modesLoading = false;
+          state.modesError = null;
+          renderHeader();
+          renderSheet();
+          return;
+        }
+        if (approvalInfo) {
+          state.modeApprovals = approvalInfo.approvals;
+          state.modeApprovalsLoading = false;
+          state.modeApprovalsError = null;
+          if (state.activeSessionId) {
+            state.modeApprovalsBySession.set(state.activeSessionId, approvalInfo.approvals);
+          }
+          renderHeader();
+          renderSidebar();
+          renderSheet();
+        }
+        return;
+      }
+      const slashText = commandDisplayText(payload.data?.text || "");
       if (slashText) {
+        // A `/mode …` typed in the composer runs as a remote slash command, so
+        // it never goes through the pendingModeRequest branch. Parse its reply
+        // ("Mode: normal", "Already in plan mode.") and repaint the topbar now;
+        // the `/mode --json` refresh below can be declined or race the switch.
+        if (/^\/mode\b/i.test(state.lastSlashCommand || "")) {
+          const modeMatch = slashText.match(/^Mode:\s*([A-Za-z][\w-]*)/i)
+            || slashText.match(/Already in\s+([A-Za-z][\w-]*)\s+mode/i)
+            || slashText.match(/MODE CHANGED to\s+([A-Za-z][\w-]*)/i);
+          if (modeMatch) {
+            state.currentMode = modeMatch[1].toLowerCase();
+            state.modeStatus = { ...(state.modeStatus || {}), mode: state.currentMode };
+            state.modeUpdatedAt = Date.now();
+            renderHeader();
+          }
+        }
         state.commandResult = { text: slashText, command: state.lastSlashCommand || payload.command || "slash command", at: Date.now() };
         if (slashText.length > 120 || slashText.includes("\n")) {
           openSheet("command-result");
         } else {
           showToast(slashText);
         }
+        // Only mode-related native commands can change the mode or the
+        // approval queue. Both refreshes now own separate queue entries, so
+        // their replies are consumed above and can never re-enter this generic
+        // branch (which used to spawn another pair of requests every round).
+        if (/^\/(mode|plan|approvals)\b/i.test(state.lastSlashCommand || "")) {
+          requestModes();
+          requestModeApprovals();
+        }
         renderHeader();
         return;
+      }
+      if (state.lastSlashCommand === "/todos") {
+        showToast("No todos.");
       }
       if (payload.data?.source === "extension") {
         refreshAll({ forceQuota: true });
@@ -962,6 +1152,16 @@ function handleRpcPayload(payload, workerId = null) {
     state.status = { ...(state.status || {}), isStreaming: false };
     // Turn fully settled (pi will not auto-continue): only now may the
     // spinner go away.
+    state.workingUntilSettled = false;
+    renderHeader();
+    renderMessages();
+    refreshAll({ forceQuota: true });
+    return;
+  }
+
+  // Pool sessions settle with agent_settled instead of agent_end; same latch.
+  if (payload.type === "agent_settled") {
+    state.status = { ...(state.status || {}), isStreaming: false };
     state.workingUntilSettled = false;
     renderHeader();
     renderMessages();
@@ -1172,14 +1372,14 @@ function handleRpcPayload(payload, workerId = null) {
 
   if (payload.type === "auto_retry_start") {
     state.retrying = true;
-    showBanner(`Retrying after error: ${payload.errorMessage || "temporary failure"}`);
+    showBanner(friendlyProviderError(payload.errorMessage, { retrying: true }));
     if (state.sheetMode === "actions") renderSheet();
     return;
   }
 
   if (payload.type === "auto_retry_end") {
     state.retrying = false;
-    showBanner(payload.success ? "" : `Retry failed: ${payload.finalError || "Unknown error"}`, payload.success ? "info" : "error");
+    showBanner(payload.success ? "" : friendlyProviderError(payload.finalError), payload.success ? "info" : "error");
     if (state.sheetMode === "actions") renderSheet();
   }
 }
@@ -1207,6 +1407,11 @@ export async function handleEnvelope(event) {
     if (typeof selectedId === "string" && selectedId) {
       state.activeSessionId = selectedId;
       state.selectionSocket = state.socket;
+      // A selection (switcher live/saved, catalog row) must land on the latest
+      // message: saved switches bypass prepareSessionSelection, so without this
+      // the snapshot renders at scrollY=0.
+      state.pendingLatestScroll = true;
+      state.pendingLatestSessionId = selectedId;
       state.modeApprovals = state.modeApprovalsBySession.get(selectedId) || [];
       state.modeStatus = {};
       clearFullTranscript();
@@ -1298,6 +1503,34 @@ export async function handleEnvelope(event) {
     state.catalogHasMore = Boolean(event.data?.hasMore);
     state.catalogNextCursor = event.data?.nextCursor || null;
     state.activeSessionId = nextActiveSessionId;
+    if (activeSessionChanged) {
+      // Any selection change (switcher, Sessions page, catalog row) should land
+      // on the latest message, including saved switches that bypass
+      // prepareSessionSelection.
+      state.pendingLatestScroll = true;
+      state.pendingLatestSessionId = nextActiveSessionId;
+    }
+    // An agent process that dies mid-turn never sends agent_end, and the relay
+    // socket stays open, so the working indicator used to latch forever with
+    // no error. The catalog's `online:false` is the only signal we get: clear
+    // the working state and say why instead of pretending the turn is alive.
+    const activeRow = sessions.find((session) => session.id === nextActiveSessionId);
+    if (activeRow?.online === false && state.workingUntilSettled) {
+      state.workingUntilSettled = false;
+      state.status = { ...(state.status || {}), isStreaming: false };
+      state.snapshotState = { ...(state.snapshotState || {}), isStreaming: false };
+      state.offlineBannerDeviceId = activeRow.deviceId || String(nextActiveSessionId || "").split(":")[0];
+      showBanner("The agent went offline mid-turn. Reconnect it with /phone-start; its last output is kept here.", "error");
+      renderHeader();
+      renderMessages();
+    } else if (activeRow && activeRow.online !== false && activeRow.isStreaming === false && state.workingUntilSettled) {
+      // Catalog is the server-truth fallback when the terminal event is
+      // agent_settled rather than agent_end.
+      state.workingUntilSettled = false;
+      state.status = { ...(state.status || {}), isStreaming: false };
+      renderHeader();
+      renderMessages();
+    }
     if (activeSessionChanged) clearFullTranscript();
     // A switched session restores its own saved draft (only when the composer
     // is still empty, so text typed while waiting is never clobbered).
@@ -1335,15 +1568,21 @@ export async function handleEnvelope(event) {
     // switch straight to a session spawned from the new-session page.
     const socket = state.socket;
     if (socket?.readyState === WebSocket.OPEN) {
-      const needsSelection =
+      const target = nextActiveSessionId
+        ? sessions.find((session) => session.id === nextActiveSessionId)
+        : null;
+      // Never ask the relay to select a row it already reports offline: it
+      // rejects the select and no ack follows, so the next catalog would not
+      // retry. `selectionSocket` is only set by the `sessions/selected` ack.
+      const targetSelectable = target?.online !== false;
+      const needsSelection = targetSelectable && (
         Boolean(spawnedSessionId) ||
         Boolean(openedSessionId) ||
         (!event.data?.activeSessionId &&
           Boolean(nextActiveSessionId) &&
-          state.selectionSocket !== socket);
+          state.selectionSocket !== socket));
       if (needsSelection && nextActiveSessionId) {
         socket.send(JSON.stringify(sessionSelectFrame(nextActiveSessionId)));
-        state.selectionSocket = socket;
         const preferred = spawnedSessionId ? state.pendingPreferredModel : null;
         if (spawnedSessionId) state.pendingPreferredModel = null;
         if (preferred) {
@@ -1355,7 +1594,7 @@ export async function handleEnvelope(event) {
         const preferredMode = spawnedSessionId ? state.pendingPreferredMode : null;
         if (spawnedSessionId) state.pendingPreferredMode = null;
         if (preferredMode) {
-          state.pendingModeRequest = { kind: "switch", label: preferredMode, silent: true };
+          trackPendingModeRequest({ kind: "switch", label: preferredMode, silent: true });
           socket.send(JSON.stringify({
             kind: "rpc",
             command: { type: "slash-command", text: `/mode ${preferredMode}` },
@@ -1487,7 +1726,7 @@ export async function handleEnvelope(event) {
 
     renderHeader();
     renderMessages();
-    if (state.pendingLatestScroll && state.pendingLatestSessionId === state.activeSessionId) {
+    if (state.pendingLatestScroll && (state.pendingLatestSessionId === null || state.pendingLatestSessionId === state.activeSessionId)) {
       state.pendingLatestScroll = false;
       state.pendingLatestSessionId = null;
       // Direct scroll, not the guarded auto-follow helper: a newly selected
@@ -1516,7 +1755,12 @@ export async function handleEnvelope(event) {
       state.status = { ...(state.status || {}), ...event.data };
       if (event.data?.statusCells && typeof event.data.statusCells === "object") {
         state.modeStatus = event.data.statusCells;
-        if (typeof event.data.statusCells.mode === "string" && event.data.statusCells.mode) {
+        // A status frame produced before a just-typed `/mode` can arrive after
+        // the command result and repaint the old mode (observed: topbar stayed
+        // FOREMAN while `/mode` reported normal). Trust the explicit command
+        // for a short settling window; later frames win again.
+        const modeJustSet = Date.now() - (state.modeUpdatedAt || 0) < 8000;
+        if (typeof event.data.statusCells.mode === "string" && event.data.statusCells.mode && !modeJustSet) {
           state.currentMode = event.data.statusCells.mode;
         }
         const foreman = String(event.data.statusCells.foreman_approvals || "").trim();
@@ -1591,7 +1835,16 @@ export async function handleEnvelope(event) {
       return;
     }
     if (event.event === "stderr") {
-      showBanner(event.data?.text?.trim() || "", "error");
+      const text = event.data?.text?.trim() || "";
+      if (!text) return;
+      // Rate-limit/retry noise is already covered by the message-alert banner
+      // (human wording + Retry); echoing the raw log line only repeats it.
+      if (PROVIDER_RETRY_STDERR.test(text)) return;
+      // Real connection/protocol failures still show, but drop the `error=…`
+      // prefix and reuse the provider translator when the line carries one.
+      const errorAt = text.search(/\berror=/i);
+      const detail = errorAt >= 0 ? friendlyProviderError(text.slice(errorAt + "error=".length)) : text;
+      showBanner(detail, "error");
       return;
     }
     if (event.event === "reloading") {
@@ -1658,9 +1911,18 @@ export async function handleEnvelope(event) {
     }
     if (event.event === "error") {
       const code = event.data?.code || "";
-      // Boot-time probes can race the first session selection; that is not a
-      // user-facing error.
-      if (code === "no-session") return;
+      if (code === "no-session") {
+        // Before the first/next `sessions/selected` ack the relay legitimately
+        // has no session (boot probes, reconnect); the catalog auto-select
+        // resolves that. Once the selection is acknowledged, no-session means
+        // the relay dropped it: surface it and let the next catalog re-select
+        // instead of silently discarding requests.
+        if (state.selectionSocket === state.socket) {
+          state.selectionSocket = null;
+          showToast("The relay lost the session selection. The next refresh reconnects it.", "error");
+        }
+        return;
+      }
       if (code === "resume-gap") {
         clearSessionCursor(state.activeSessionId);
         if (state.socket?.readyState === WebSocket.OPEN) {

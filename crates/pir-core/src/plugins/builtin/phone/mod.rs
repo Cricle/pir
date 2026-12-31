@@ -322,6 +322,16 @@ impl HostCommands for LivePhoneHost {
                         let event = pool.snapshot_event(session_id);
                         return Ok(event.map(HostReply::broadcast_event).unwrap_or_default());
                     }
+                    // Pool children are spawned without `builtin:phone` (a
+                    // child must not open a second bridge), so the phone's
+                    // own session listing has no RPC there. Answer it from the
+                    // parent, which owns the session directory and the phone
+                    // plugin, instead of forwarding it to the child.
+                    PhoneCommand::PhoneListSessions { .. } => {
+                        return Arc::clone(&session)
+                            .phone_dispatch_command(forwarded.clone())
+                            .await;
+                    }
                     PhoneCommand::LoadEarlierMessages { before, count }
                         if forwarded
                             .active_session_id
@@ -1196,6 +1206,14 @@ impl AgentPlugin for PhonePlugin {
             let shared = Arc::clone(&shared);
             let args = args.to_owned();
             Box::pin(async move {
+                // Defense in depth: a pool child is normally spawned without
+                // `builtin:phone`, but if it is ever launched with the plugin
+                // explicitly, it must not open a second bridge to the relay.
+                if crate::agent_session::phone_child::child_mode_from_env() {
+                    return command_outcome(Err(
+                        "A phone child session cannot start its own phone bridge.".to_owned(),
+                    ));
+                }
                 let result = state.start_remote_command(&args).await;
                 if result.is_ok() {
                     // Seed the live session's status/catalog/snapshot right

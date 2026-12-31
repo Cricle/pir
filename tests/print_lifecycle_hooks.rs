@@ -1660,7 +1660,14 @@ async fn print_compaction_summary_ignores_another_sessions_shared_provider() {
         }
         messages
     };
-    let model = test_model(1);
+    // The summarizer refuses a model whose window cannot hold its fixed
+    // budget (4096 context safety + 1024 framing + 1024 summary output + 256
+    // chunk = 6400; `pir-compaction`'s `summarizer_window_error`), so this
+    // 1-token-window fixture can no longer reach a provider at all. Keep a
+    // workable window and carve the threshold gate (window - reserve = 1
+    // token) below the four-message content floor instead: the compaction
+    // still fires, which is all this scope test needs.
+    let model = test_model(8_192);
     let static_provider = ScriptedProvider::new(
         model.clone(),
         (0..8)
@@ -1686,7 +1693,7 @@ async fn print_compaction_summary_ignores_another_sessions_shared_provider() {
     let hook = print_compaction_hook(pir::coding_agent::print::PrintCompactionInputs {
         config: CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_191,
             keep_recent_tokens: 1,
         },
         model,

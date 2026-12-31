@@ -5,6 +5,7 @@
 //! Harness lifecycle needed to create, resume, and settle one task.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -110,6 +111,11 @@ pub struct TaskRunOutcome {
 pub struct EnginePhaseRunner {
     session: Arc<TaskSessionSpec>,
     pause: Option<PausePolicy>,
+    /// Armed by [`TaskHost::resume_task`]: the task was interrupted, so the
+    /// next phase the scheduler dispatches restarts work whose prompt is
+    /// already in the transcript (and whose side effects may already have
+    /// landed). Taken once (`swap`) so only that restart gets the notice.
+    resume_notice: Arc<AtomicBool>,
 }
 
 impl EnginePhaseRunner {
@@ -117,8 +123,50 @@ impl EnginePhaseRunner {
         Self {
             session: Arc::new(session),
             pause,
+            resume_notice: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    /// Mark the next dispatched phase as the resume of an interrupted run.
+    pub fn arm_resume_notice(&self) {
+        self.resume_notice.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Build one phase's user prompt.
+///
+/// `resumed` is set when the scheduler re-dispatches a phase after an
+/// interrupted run: the transcript already holds this exact prompt from the
+/// killed attempt, and that attempt may already have applied its side effects.
+/// The repeat is kept (the transcript is append-only evidence), but it is
+/// labelled, so the model inspects the current state instead of re-running
+/// blind — the measured failure was a model that only avoided a second append
+/// because it happened to notice the repetition.
+fn phase_prompt(phase: &TaskPhase, checks: &[CheckSpec], resumed: bool) -> String {
+    let base = if checks.is_empty() {
+        format!("Phase `{}`:\n{}", phase.name, phase.instruction)
+    } else {
+        let checks = checks
+            .iter()
+            .map(|check| format!("- `{}` (in {})", check.command, check.cwd))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Phase `{}`:\n{}\n\nAcceptance checks (run after this phase; the task is \
+             only complete when they pass):\n{}",
+            phase.name, phase.instruction, checks
+        )
+    };
+    if !resumed {
+        return base;
+    }
+    format!(
+        "Resuming phase `{}` after an interrupted run. The prompt below repeats the one the \
+         interrupted attempt received, and that attempt may already have applied part of it — \
+         inspect the current state before repeating any side effect, then continue from where it \
+         stopped.\n\n{}",
+        phase.name, base
+    )
 }
 
 impl PhaseRunner for EnginePhaseRunner {
@@ -139,6 +187,7 @@ impl PhaseRunner for EnginePhaseRunner {
         let checks = checks.to_vec();
         let session = Arc::clone(&self.session);
         let pause = self.pause.clone();
+        let resume_notice = Arc::clone(&self.resume_notice);
         Box::pin(async move {
             let context_signal = context.signal().cloned();
             // A cancelled phase never starts a provider turn; settle now so the
@@ -237,20 +286,8 @@ impl PhaseRunner for EnginePhaseRunner {
             // it. Restating it would spend prompt tokens per phase on text the
             // model has already read, and would drift if the two spellings
             // ever diverged.
-            let prompt = if checks.is_empty() {
-                format!("Phase `{}`:\n{}", phase.name, phase.instruction)
-            } else {
-                let checks = checks
-                    .iter()
-                    .map(|check| format!("- `{}` (in {})", check.command, check.cwd))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "Phase `{}`:\n{}\n\nAcceptance checks (run after this phase; the task is \
-                     only complete when they pass):\n{}",
-                    phase.name, phase.instruction, checks
-                )
-            };
+            let resumed = resume_notice.swap(false, Ordering::SeqCst);
+            let prompt = phase_prompt(&phase, &checks, resumed);
             let message = match agent.prompt(&prompt, Arc::new(|_| {})).await {
                 Ok(message) => message,
                 Err(error) => {
@@ -882,7 +919,18 @@ impl TaskHost {
                 config.store.display()
             )));
         }
-        let storage: Arc<dyn Storage> = Arc::new(JsonlStorage::open(&config.store).await?);
+        // The production store opts into fsync: a commit writes every sidecar
+        // line BEFORE its marker, and with an unsynced store a power loss can
+        // leave a complete marker whose required sidecar never reached disk.
+        // Recovery cannot replay that marker, so an unsynced store is not
+        // "lose the last batch" but "the whole store never opens again".
+        let storage: Arc<dyn Storage> = Arc::new(
+            JsonlStorage::open_with_options(
+                &config.store,
+                pir_durable::JsonlStorageOptions { fsync: true },
+            )
+            .await?,
+        );
         let runner = Arc::new(EnginePhaseRunner::new(
             config.session.clone(),
             config.pause.clone(),
@@ -955,6 +1003,10 @@ impl TaskHost {
     }
 
     pub async fn resume_task(&self, id: TaskId) -> Result<TaskRunOutcome, TaskHostError> {
+        // The interrupted attempt's phase prompt is already in the transcript.
+        // Arm the notice so the phase that `resume` re-dispatches is labelled
+        // as a repeat instead of silently arriving twice.
+        self.runner.arm_resume_notice();
         self.guard.harness.resume()?;
         let record = self.guard.harness.scheduler().wait_for_task(id).await?;
         let view = TaskRecordView::read(&record)
@@ -1011,5 +1063,38 @@ pub async fn run_task(
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod phase_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_prompt_keeps_the_historical_shape() {
+        let phase = TaskPhase::new("p1", "do the thing");
+        assert_eq!(
+            phase_prompt(&phase, &[], false),
+            "Phase `p1`:\ndo the thing"
+        );
+        let checks = [CheckSpec::new("test -f phase.log", ".")];
+        let with_checks = phase_prompt(&phase, &checks, false);
+        assert!(with_checks.starts_with("Phase `p1`:\ndo the thing\n\n"));
+        assert!(with_checks.contains("- `test -f phase.log` (in .)"));
+        assert!(!with_checks.contains("Resuming"));
+    }
+
+    #[test]
+    fn resumed_prompt_labels_the_repeat_and_keeps_the_phase_text() {
+        let phase = TaskPhase::new("p2", "append phase2");
+        let checks = [CheckSpec::new("test -f phase.log", ".")];
+        let fresh = phase_prompt(&phase, &checks, false);
+        let resumed = phase_prompt(&phase, &checks, true);
+        assert!(resumed.starts_with("Resuming phase `p2` after an interrupted run."));
+        assert!(
+            resumed.contains(&fresh),
+            "the phase prompt itself is still present: {resumed}"
+        );
+        assert!(resumed.contains("inspect the current state before repeating"));
     }
 }

@@ -1362,11 +1362,7 @@ pub fn build_session_context_json<E: Borrow<FileEntry>>(
         .enumerate()
         .map(|(index, source_entry)| {
             let entry: &FileEntry = (*source_entry).borrow();
-            if matches!(entry, FileEntry::Compaction(_)) && index > 0 {
-                0
-            } else {
-                projected_message_count(entry, context_edit_for(entry, edits.as_ref()))
-            }
+            projected_entry_count(index, entry, context_edit_for(entry, edits.as_ref()))
         })
         .sum();
     let mut out: Vec<JsonValue> = Vec::with_capacity(capacity);
@@ -1375,35 +1371,206 @@ pub fn build_session_context_json<E: Borrow<FileEntry>>(
     let mut scratch: Vec<Message> = Vec::new();
     for (index, source_entry) in context_entries.iter().enumerate() {
         let entry: &FileEntry = (*source_entry).borrow();
-        if matches!(entry, FileEntry::Compaction(_)) && index > 0 {
-            continue;
-        }
-        let edit = context_edit_for(entry, edits.as_ref());
-        if edit.is_some_and(|edit| edit.replacement.is_none()) {
-            continue;
-        }
-        if edit.is_none() {
-            if let FileEntry::Message(inner) = entry {
-                match &inner.message {
-                    // The stored payload IS the upstream message object for
-                    // these roles; serialize it by reference.
-                    StoredMessage::Assistant(_)
-                    | StoredMessage::ToolResult(_)
-                    | StoredMessage::User(_) => {
-                        out.push(message_json_value_from_stored(&inner.message));
-                        continue;
-                    }
-                    // A `!!` bash record stays out of the model context.
-                    StoredMessage::BashExecution(bash) if bash.excluded() => continue,
-                    _ => {}
-                }
-            }
-        }
-        scratch.clear();
-        push_context_entry_messages(entry, edit, &mut scratch);
-        out.extend(scratch.iter().map(message_json_value));
+        push_projected_entry_json(
+            index,
+            entry,
+            context_edit_for(entry, edits.as_ref()),
+            &mut out,
+            &mut scratch,
+        );
     }
     out
+}
+
+/// Number of JSON messages one projected entry contributes.
+///
+/// The skip rules (a stale compaction after the first, a `replacement: null`
+/// context edit) must match [`push_projected_entry_json`]; the normal count is
+/// the shared [`projected_message_count`] contract.
+fn projected_entry_count(
+    index: usize,
+    entry: &FileEntry,
+    edit: Option<&ContextEditEntry>,
+) -> usize {
+    if matches!(entry, FileEntry::Compaction(_)) && index > 0 {
+        return 0;
+    }
+    if edit.is_some_and(|edit| edit.replacement.is_none()) {
+        return 0;
+    }
+    projected_message_count(entry, edit)
+}
+
+/// Append one projected entry's JSON messages. Shared by the whole-history
+/// and windowed builders so the two walks cannot drift.
+fn push_projected_entry_json(
+    index: usize,
+    entry: &FileEntry,
+    edit: Option<&ContextEditEntry>,
+    out: &mut Vec<JsonValue>,
+    scratch: &mut Vec<Message>,
+) {
+    if matches!(entry, FileEntry::Compaction(_)) && index > 0 {
+        return;
+    }
+    if edit.is_some_and(|edit| edit.replacement.is_none()) {
+        return;
+    }
+    if edit.is_none() {
+        if let FileEntry::Message(inner) = entry {
+            match &inner.message {
+                // The stored payload IS the upstream message object for these
+                // roles; serialize it by reference.
+                StoredMessage::Assistant(_)
+                | StoredMessage::ToolResult(_)
+                | StoredMessage::User(_) => {
+                    out.push(message_json_value_from_stored(&inner.message));
+                    return;
+                }
+                // A `!!` bash record stays out of the model context.
+                StoredMessage::BashExecution(bash) if bash.excluded() => return,
+                _ => {}
+            }
+        }
+    }
+    scratch.clear();
+    push_context_entry_messages(entry, edit, scratch);
+    out.extend(scratch.iter().map(message_json_value));
+}
+
+/// Which end of the absolute message index space a
+/// [`build_session_context_json_page`] call anchors at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEnd {
+    /// The page ends at this absolute index, clamped to the projection total
+    /// (`Before(0)` is the empty prefix).
+    Before(usize),
+    /// The page ends this many messages before the newest message —
+    /// `FromTail(0)` is the trailing window, `FromTail(skip)` equals
+    /// `Before(total - skip)`.
+    FromTail(usize),
+}
+
+/// One page of [`build_session_context_json`]'s output, in the absolute
+/// message index space callers page through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextJsonPage {
+    /// The whole projected message count.
+    pub total: usize,
+    /// First message index (inclusive) of `messages`.
+    pub start: usize,
+    /// End index (exclusive) of `messages`; `end - start == messages.len()`.
+    pub end: usize,
+    /// The serialized page, byte-identical to `full[start..end]`.
+    pub messages: Vec<JsonValue>,
+}
+
+/// [`build_session_context_json`] for ONE `[start, end)` window, without
+/// serializing the whole projection.
+///
+/// The first pass walks entry metadata only (counts, no message JSON); the
+/// second serializes only the entries that INTERSECT the window. An entry
+/// whose model view has several messages and straddles a page boundary (a
+/// compaction replay or a context edit) is emitted into a small scratch and
+/// its outside messages are dropped, so the result is byte-identical to
+/// `build_session_context_json(...)[start..end]`.
+///
+/// `end` is [`PageEnd::Before`] (an explicit older end, clamped to the total)
+/// or [`PageEnd::FromTail`] (`total - skip`); `start` is
+/// `end.saturating_sub(limit.max(1))`, so a page always carries at least one
+/// message when the index space is non-empty.
+pub fn build_session_context_json_page<E: Borrow<FileEntry>>(
+    entries: &[E],
+    leaf_id: Option<&str>,
+    bridge_missing_parents: bool,
+    end: PageEnd,
+    limit: usize,
+) -> ContextJsonPage {
+    let (_path, context_entries, edits) =
+        retained_context(entries, leaf_id, bridge_missing_parents, None);
+    // Pass 1: entry counts and the whole projected message total.
+    let mut counts: Vec<usize> = Vec::with_capacity(context_entries.len());
+    let mut total = 0usize;
+    for (index, source_entry) in context_entries.iter().enumerate() {
+        let entry: &FileEntry = (*source_entry).borrow();
+        let count = projected_entry_count(index, entry, context_edit_for(entry, edits.as_ref()));
+        counts.push(count);
+        total = total.saturating_add(count);
+    }
+    let end = match end {
+        PageEnd::Before(before) => before.min(total),
+        PageEnd::FromTail(skip) => total.saturating_sub(skip),
+    };
+    let start = end.saturating_sub(limit.max(1));
+    // Pass 2: serialize only the entries intersecting `[start, end)`.
+    let mut out: Vec<JsonValue> = Vec::with_capacity(end - start);
+    let mut scratch: Vec<Message> = Vec::new();
+    let mut boundary: Vec<JsonValue> = Vec::new();
+    let mut cumulative = 0usize;
+    for (index, source_entry) in context_entries.iter().enumerate() {
+        let entry_end = cumulative.saturating_add(counts[index]);
+        if entry_end <= start {
+            cumulative = entry_end;
+            continue;
+        }
+        if cumulative >= end {
+            break;
+        }
+        let entry: &FileEntry = (*source_entry).borrow();
+        let edit = context_edit_for(entry, edits.as_ref());
+        let skip = start.saturating_sub(cumulative);
+        // Messages of this entry that land inside the page.
+        let want = counts[index].min(end.saturating_sub(cumulative));
+        if skip == 0 && want == counts[index] {
+            push_projected_entry_json(index, entry, edit, &mut out, &mut scratch);
+        } else {
+            boundary.clear();
+            push_projected_entry_json(index, entry, edit, &mut boundary, &mut scratch);
+            let from = skip.min(boundary.len());
+            let to = want.min(boundary.len()).max(from);
+            out.extend(boundary.drain(from..to));
+        }
+        cumulative = entry_end;
+    }
+    debug_assert_eq!(
+        out.len(),
+        end.saturating_sub(start),
+        "the serialized page must match the metadata count contract"
+    );
+    ContextJsonPage {
+        total,
+        start,
+        end,
+        messages: out,
+    }
+}
+
+/// [`build_session_context_json`] for the trailing `limit` messages, without
+/// serializing the whole projection.
+///
+/// Delegates to [`build_session_context_json_page`] with
+/// [`PageEnd::FromTail(0)`](PageEnd::FromTail), so the windowed and full
+/// builders cannot drift. Returns `(total, tail)` where `total` is the whole
+/// projected message count — the absolute index space callers use for paging.
+/// `limit == 0` is the empty suffix (`total`, `[]`) — the plain meaning of "no
+/// messages", not a sneaky one-message window.
+pub fn build_session_context_json_tail<E: Borrow<FileEntry>>(
+    entries: &[E],
+    leaf_id: Option<&str>,
+    bridge_missing_parents: bool,
+    limit: usize,
+) -> (usize, Vec<JsonValue>) {
+    // The page helper's `limit.max(1)` guarantees at least one message; the
+    // tail contract needs the empty suffix for `limit == 0`, so that request
+    // asks for the empty prefix instead (same index space, same total).
+    let end = if limit == 0 {
+        PageEnd::Before(0)
+    } else {
+        PageEnd::FromTail(0)
+    };
+    let page =
+        build_session_context_json_page(entries, leaf_id, bridge_missing_parents, end, limit);
+    (page.total, page.messages)
 }
 
 /// The model-visible messages of one projected entry, borrowed from the walk

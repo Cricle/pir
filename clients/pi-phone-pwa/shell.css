@@ -68,7 +68,7 @@
   --space-6: 32px;
   --control-h: 36px;
   --touch-min: 44px;
-  --content-max: 780px;
+  --content-max: 860px;
   --composer-max: 168px;
 }
 
@@ -285,7 +285,7 @@ body {
 }
 
 .page-content {
-  max-width: 740px;
+  max-width: 820px;
 }
 
 .theme-options {
@@ -1311,6 +1311,25 @@ html[data-theme="light"] .toast.error {
   display: grid;
   gap: 8px;
   padding: 0 10px 10px;
+  min-width: 0;
+}
+
+/* A long command line or JSON blob must not size the whole panel: grid and
+   flex children default to min-width:auto, which used to push a 2.3k-px
+   result past a 700-px panel where overflow-x:hidden made it unreadable. */
+.subagent-result-body > *,
+.subagent-message,
+.subagent-message-text,
+.subagent-tool-call,
+.subagent-tool-call code {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.subagent-tool-result {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .subagent-message {
@@ -1600,6 +1619,89 @@ html[data-theme="light"] .toast.error {
 .switcher-search::placeholder {
   color: var(--shell-dim);
 }
+
+.picker-clear {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--shell-dim);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.picker-clear:hover {
+  background: var(--surface-2);
+  color: var(--shell-text);
+}
+
+.tree-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--shell-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.todo-group { margin-top: 12px; }
+.todo-group h4 {
+  margin: 0 0 6px;
+  color: var(--shell-dim);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.todo-mark { flex: 0 0 auto; width: 16px; color: var(--shell-dim); }
+.todo-row.in_progress .todo-mark { color: var(--shell-accent); }
+.todo-row.completed .todo-subject { color: var(--shell-dim); text-decoration: line-through; }
+.todo-active { margin-left: auto; color: var(--shell-muted); font-size: 11px; }
+
+/* UX review: table prose wraps, phone touch targets meet the floor. */
+.message-body td { white-space: normal; overflow-wrap: anywhere; }
+.message-body th { white-space: nowrap; }
+.thinking-chip { min-height: 36px; padding: 7px 11px; font-size: 12px; }
+.message details[data-detail-title] > summary {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+}
+.message-copy, .code-copy { min-width: 36px; min-height: 36px; }
+.sidebar-plus { width: 32px; height: 32px; border-radius: 9px; }
+.picker-clear { width: 28px; height: 28px; }
+/* Group-note thinking summaries sit outside `.message`, so the earlier
+   `.message details…` selector did not reach them. */
+.toolgroup-wrap .group-note.thinking-note > summary {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  font-size: 12px;
+}
+.toolgroup-wrap .group-note.thinking-note { margin: 8px 0; }
+/* Inline code inside a table cell must wrap too, or it forces the whole
+   table wider than the phone and defeats the prose wrap. */
+.message-body td code { white-space: normal; overflow-wrap: anywhere; }
+/* The title column is short (device ids); give the model meta the room it
+   needs instead of clipping the only useful datum. */
+.sidebar-session-meta { max-width: 62%; }
+.page-inner { padding-bottom: 88px; }
+.page-content .secondary, .page-content .primary { min-height: 40px; }
+.session-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pref-row small { color: var(--shell-text); font-weight: 500; }
 
 .picker-list {
   flex: 1;
@@ -2136,6 +2238,25 @@ html[data-theme="light"] .message.user .message-body {
   background: #e9ecf1; border-color: #dfe2e8; color: #17191d; box-shadow: none;
 }
 .message-actions { margin-top: 8px; opacity: 0.45; }
+/* Automation directives (lane/mode transitions) read as a system note, not a
+   user bubble: centered, muted, and clearly not authored by the user. */
+.message.notice {
+  max-width: min(100%, 660px);
+  margin: 12px auto 16px;
+  padding: 0;
+}
+.message.notice .message-body {
+  padding: 8px 12px;
+  border: 1px dashed var(--shell-border);
+  border-radius: 10px;
+  background: var(--shell-bg-soft);
+  color: var(--shell-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.message.notice .message-body p { margin: 0 0 4px; }
+.message.notice .message-body p:last-child { margin-bottom: 0; }
+.message.notice .role-badge { display: none; }
 .message-copy, .code-copy {
   background: rgba(255, 255, 255, 0.045); border-radius: 8px; padding: 4px 7px;
 }
@@ -2185,6 +2306,19 @@ html[data-theme="light"] .message-code-head {
   background: #eff1ec; border-bottom-color: #e1e4e9;
 }
 .message-code-block { font-size: 12.8px; line-height: 1.6; padding: 12px 14px; }
+/* A faint inner edge shadow is the only cue that a long line continues past
+   the right edge; without it the block looked complete while hiding 60-180px
+   of the line behind overflow-x:auto. */
+pre.message-code-block,
+.tool-code-block,
+.tool-terminal-block {
+  box-shadow: inset -14px 0 12px -12px rgba(0, 0, 0, 0.75);
+}
+html[data-theme="light"] pre.message-code-block,
+html[data-theme="light"] .tool-code-block,
+html[data-theme="light"] .tool-terminal-block {
+  box-shadow: inset -14px 0 12px -12px rgba(31, 41, 55, 0.16);
+}
 .code-lang { font-size: 9.5px; letter-spacing: 0.09em; color: var(--shell-dim); }
 
 /* Tool cards */
@@ -2228,11 +2362,11 @@ html[data-theme="light"] .tool-group-body { background: #f6f8f4; }
 html[data-theme="light"] .tool-terminal-block {
   border-color: #e2e5eb; background: #ffffff;
 }
-.tool-diff-block { border-radius: 8px; overflow: hidden; }
+.tool-diff-block { border-radius: 8px; overflow-x: auto; overflow-y: hidden; }
 
 /* Tables */
 .message-body table {
-  border-color: #262c34; border-radius: 10px; overflow: hidden;
+  border-color: #262c34; border-radius: 10px; overflow-x: auto;
 }
 .message-body th, .message-body td { border-color: #262c34; padding: 7px 10px; }
 .message-body thead th {
@@ -2714,3 +2848,272 @@ html[data-theme="light"] .quota-pill.quota-context-pill {
     height: 40px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Live visual pass (2026-12-30): depth, hierarchy, touch targets.
+   Kept as a final override block so the earlier cascade stays readable.
+   --------------------------------------------------------------------------- */
+.chat-view {
+  background:
+    radial-gradient(1100px 520px at 50% -120px, rgba(79, 140, 255, 0.10), transparent 62%),
+    var(--shell-bg);
+}
+html[data-theme="light"] .chat-view {
+  background:
+    radial-gradient(1100px 520px at 50% -120px, rgba(47, 111, 237, 0.07), transparent 62%),
+    var(--shell-bg);
+}
+.app-shell { padding-top: 30px; }
+
+.topbar-title { font-size: 15.5px; letter-spacing: -0.012em; }
+.connection-label { color: var(--shell-muted); font-weight: 500; }
+.topbar-device { font-size: 11px; }
+
+.sidebar-session {
+  min-height: 42px;
+  padding: 8px 10px;
+  border-radius: 11px;
+}
+.sidebar-session + .sidebar-session { margin-top: 2px; }
+.sidebar-session-title { font-size: 13px; font-weight: 560; letter-spacing: -0.004em; }
+.sidebar-session-meta { font-size: 10.8px; }
+.sidebar-session.current {
+  background: linear-gradient(90deg, rgba(79, 140, 255, 0.16), rgba(79, 140, 255, 0.05));
+  border-color: rgba(79, 140, 255, 0.30);
+  box-shadow: inset 3px 0 0 var(--shell-accent);
+}
+html[data-theme="light"] .sidebar-session.current {
+  background: rgba(47, 111, 237, 0.07);
+  border-color: rgba(47, 111, 237, 0.22);
+  box-shadow: inset 3px 0 0 var(--shell-accent);
+}
+
+.empty-state h2 { font-size: 25px; }
+.empty-state p { color: var(--shell-muted); }
+.empty-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 18px;
+  border: 1px solid rgba(79, 140, 255, 0.28);
+  border-radius: 20px;
+  background: linear-gradient(145deg, rgba(79, 140, 255, 0.22), rgba(79, 140, 255, 0.05));
+  color: var(--shell-text);
+  font-size: 38px;
+}
+html[data-theme="light"] .empty-mark {
+  border-color: rgba(47, 111, 237, 0.22);
+  background: linear-gradient(145deg, rgba(47, 111, 237, 0.12), rgba(47, 111, 237, 0.03));
+}
+.empty-actions button {
+  transition: transform 150ms ease, background-color 150ms ease, border-color 150ms ease;
+}
+.empty-actions button:hover { transform: translateY(-1px); }
+@media (max-width: 520px) {
+  .empty-state { margin-top: 12vh; }
+  .empty-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    width: 100%;
+    max-width: 320px;
+    margin: 20px auto 0;
+  }
+  .empty-actions button {
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: 12px;
+    font-size: 12.5px;
+  }
+}
+
+.composer-box {
+  border-radius: 20px;
+  background: linear-gradient(180deg, #171b21, #12151a);
+}
+html[data-theme="light"] .composer-box { background: #ffffff; }
+.composer-footer { align-items: center; gap: 8px; }
+.model-quick { height: 32px; font-size: 12px; }
+.quota-pill { font-size: 11px; color: var(--shell-muted); }
+.quota-context-pill {
+  max-width: 64%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 520px) {
+  .composer-footer { flex-wrap: wrap; row-gap: 4px; }
+  #model-button.model-quick { order: 1; }
+  #quota-row { order: 2; flex: 1 1 100%; justify-content: flex-start; }
+  .composer-actions { order: 3; margin-left: auto; }
+  .quota-pill.quota-context-pill { max-width: none; }
+}
+
+.tool-panel-summary, .tool-group-head { padding: 10px 12px; }
+.tool-panel-path { font-size: 12px; }
+.message-code-block { font-size: 13px; line-height: 1.65; }
+.message-code-head { padding: 6px 10px; }
+
+.banner { padding: 9px 11px; border-radius: 12px; line-height: 1.45; }
+.message-alert { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; }
+.message-alert > span { flex: 1 1 auto; min-width: 0; }
+.message-alert .message-retry {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* Settings rows read as toggles rather than key/value text. */
+.pref-row { min-height: 44px; }
+.pref-row small {
+  flex: 0 0 auto;
+  min-width: 58px;
+  padding: 3px 8px;
+  border: 1px solid var(--shell-border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--shell-muted);
+  font-size: 11px;
+  text-align: center;
+}
+.pref-row[aria-pressed="true"] small {
+  border-color: var(--shell-accent);
+  background: var(--accent-soft);
+  color: var(--shell-text);
+}
+.picker-search::-webkit-search-cancel-button,
+.switcher-search::-webkit-search-cancel-button {
+  -webkit-appearance: searchfield-cancel-button;
+}
+/* Toasts belong above the composer, not over the title and first message. */
+.toast-host {
+  top: auto;
+  bottom: calc(var(--composer-reserve) + env(safe-area-inset-bottom) + 12px);
+  left: 12px;
+  right: 12px;
+  padding: 0;
+}
+.toast { max-width: min(92vw, 420px); }
+/* A page view has no composer, so anchor toasts to the viewport bottom. */
+.page-open .toast-host {
+  bottom: calc(env(safe-area-inset-bottom) + 20px);
+}
+.page-view { overflow-x: hidden; }
+.tree-preview { min-width: 0; }
+/* `.sheet-list button` stretches list rows to 100%; compact action groups
+   inside a list must keep their content width instead. */
+.button-row.compact > * { width: auto; }
+/* Tables: real table layout inside a scroll wrapper. A table fills the
+   transcript column and prose cells wrap; only unbreakable content (long code
+   tokens) can exceed the column width, and the wrapper scrolls then. */
+.message-body table {
+  display: table;
+  width: 100%;
+}
+.table-scroll {
+  max-width: 100%;
+  margin: 10px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.table-scroll table { margin: 0; }
+.toolgroup-wrap .group-note.thinking-note {
+  margin: 4px 0;
+  color: var(--shell-muted);
+  font-size: 12.5px;
+}
+.toolgroup-wrap .group-note.thinking-note summary {
+  cursor: pointer;
+  color: var(--shell-dim);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+/* Light theme secondary text was ~3.8:1; lift the muted ramps. The sidebar
+   meta uses --shell-dim directly, so lift that token too. */
+html[data-theme="light"] {
+  --muted: rgba(21, 23, 26, 0.76);
+  --dim: rgba(21, 23, 26, 0.60);
+  --shell-dim: #5f646e;
+}
+
+/* Jump-to-latest is docked in the composer footer, so it never covers a tool
+   card or the transcript. */
+.composer-footer .jump-to-latest-button {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  transform: none;
+  margin-left: auto;
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--shell-muted);
+  border: 1px solid var(--shell-border);
+  box-shadow: none;
+  order: 1;
+}
+html[data-theme="light"] .composer-footer .jump-to-latest-button {
+  background: #f4f5f1;
+  color: #33363c;
+  border-color: #d8dbe2;
+}
+@media (max-width: 520px) {
+  .composer-actions { order: 4; }
+}
+
+/* Light theme: ANSI colors come from the tool and are tuned for a dark
+   terminal, so keep that block dark instead of washing it out. */
+html[data-theme="light"] .tool-terminal-block {
+  background: #14171b;
+  color: #e9ecf1;
+}
+
+/* Final overrides for rules that appear later than the visual pass above. */
+.toolgroup-wrap .group-note.thinking-note > summary { font-size: 12px; }
+.sidebar-session-meta { max-width: 62%; }
+
+/* ---------------------------------------------------------------------------
+   Round 1510 UX fixes (banner wrap, mobile composer inset, code shadow gate).
+   --------------------------------------------------------------------------- */
+
+/* P1-1: a gateway error payload is one unbreakable JSON token. Wrap it so the
+   banner stays inside the transcript column instead of widening the document. */
+.banner {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.banner > * { min-width: 0; }
+
+/* P2-3: at phone widths the composer box sat 2px wider than #messages
+   (356@x12 vs 352@x14); inset it so both edges line up. Desktop unaffected. */
+@media (max-width: 900px) {
+  .composer { width: calc(100% - 4px); margin: 0 auto; }
+}
+
+/* P2-1: the right-edge shadow means "there is more code to the right", so it
+   is only painted once messages.js marks the block as horizontally scrollable. */
+pre.message-code-block:not([data-scrollable="true"]) { box-shadow: none; }
+pre.message-code-block[data-scrollable="true"] {
+  box-shadow: inset -14px 0 12px -12px rgba(0, 0, 0, 0.75);
+}
+html[data-theme="light"] pre.message-code-block[data-scrollable="true"] {
+  box-shadow: inset -14px 0 12px -12px rgba(31, 41, 55, 0.16);
+}
+/* Flex children of the transcript column must be allowed to shrink under an
+   unbreakable payload (belt to the banner's braces). */
+.chat-view > .app-shell { min-width: 0; }

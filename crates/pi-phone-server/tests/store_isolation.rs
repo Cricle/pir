@@ -75,8 +75,10 @@ fn tenant_isolation_and_session_pagination() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `user list` reads every account back in creation order with its display
-/// name, so the CLI can print them without reaching for a per-user API.
+/// `user list` reads every account back in deterministic `(created_at, id)`
+/// order with its display name, so the CLI can print them without reaching
+/// for a per-user API. Two users created in the same millisecond fall back to
+/// the id tie-break instead of insertion order.
 #[test]
 fn list_users_returns_all_users_sorted() -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("pir-phone-users-{}", uuid::Uuid::new_v4()));
@@ -85,12 +87,34 @@ fn list_users_returns_all_users_sorted() -> anyhow::Result<()> {
     let second = store.create_user("bob", None)?;
     let users = store.list_users()?;
     assert_eq!(users.len(), 2, "both users must be listed");
-    assert_eq!(users[0].username, "alice");
-    assert_eq!(users[0].display_name.as_deref(), Some("Alice A"));
-    assert_eq!(users[0].id, first.id);
-    assert_eq!(users[1].username, "bob");
-    assert_eq!(users[1].display_name, None);
-    assert_eq!(users[1].id, second.id);
+    let mut expected = [first.clone(), second.clone()];
+    expected.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    assert_eq!(
+        users
+            .iter()
+            .map(|user| user.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|user| user.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    let alice = users
+        .iter()
+        .find(|user| user.id == first.id)
+        .expect("alice is listed");
+    assert_eq!(alice.username, "alice");
+    assert_eq!(alice.display_name.as_deref(), Some("Alice A"));
+    let bob = users
+        .iter()
+        .find(|user| user.id == second.id)
+        .expect("bob is listed");
+    assert_eq!(bob.username, "bob");
+    assert_eq!(bob.display_name, None);
     assert!(users.iter().all(|user| user.disabled_at.is_none()));
     let _ = std::fs::remove_dir_all(dir);
     Ok(())

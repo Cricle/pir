@@ -28,6 +28,7 @@ pir-core = { workspace = true, features = [
     "print",
     "ui-support",
 ] }
+pir-keymap = { workspace = true }
 anyhow = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -36,7 +37,10 @@ tracing = "0.1"
 regex = "1.13.1"
 base64 = "0.23"
 semver = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+# No TLS backend is named here: `tls-native` / `tls-rustls` below add one and
+# forward the same choice to `pir-core`. `default` carries `tls-native`, so the
+# shipped graph is unchanged.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
 unicode-width = "0.2.2"
@@ -75,11 +79,18 @@ windows-sys = { version = "0.52", features = [
 # The TUI's own compile-time toggles. The engine features it follows are
 # forwarded to `pir-core`; the facade forwards the user-facing names here.
 #
-# The default is EMPTY on purpose: `pir-sdk` enables what its own `tui` /
-# `image-protocol` features ask for, and a directly-built `pir-tui` consumer
-# (a test binary, a future front end) should not silently link the codecs.
-# `pir-sdk`'s `full` turns both on, so the shipped binary is unchanged.
-default = []
+# The default is ["tls-native"] rather than empty so a directly-built
+# `pir-tui` keeps the exact TLS graph it had when `reqwest` named
+# `native-tls` unconditionally. The image codecs stay opt-in: `pir-sdk`
+# enables what its own `tui` / `image-protocol` features ask for, and a
+# directly-built consumer (a test binary, a future front end) should not
+# silently link them. `pir-sdk`'s `full` turns both on, so the shipped binary
+# is unchanged.
+default = ["tls-native"]
+# TLS backend (mutually exclusive; exactly one is required). Forwarded to
+# `pir-core` so the engine and this front end always agree on one backend.
+tls-native = ["reqwest/native-tls", "pir-core/tls-native"]
+tls-rustls = ["reqwest/rustls", "pir-core/tls-rustls"]
 # Image codecs: PNG encode for the clipboard path and decode for a pasted
 # JPEG/GIF/WebP (they are re-encoded to PNG before reaching the model). Off:
 # a pasted image that is not already PNG is dropped, and the previews below

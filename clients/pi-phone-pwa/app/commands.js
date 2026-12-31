@@ -325,6 +325,26 @@ export function tryHandleLocalCommand(text, { hasAttachments = false } = {}) {
     return "blocked";
   }
 
+  // TUI panels that have no phone overlay: route to the nearest useful
+  // surface instead of leaving a silent no-op (the composer used to clear and
+  // nothing happened).
+  if (name === "todos") {
+    openSheet("todos");
+    return "handled";
+  }
+  if (name === "subagents") {
+    showToast("Subagent runs are shown as tool cards in the transcript; the TUI list is not available on the phone.", "error");
+    return "handled";
+  }
+  if (name === "plan" && args.trim() === "panel") {
+    sendLocalCommand({ type: "slash-command", text: "/plan status" });
+    return "handled";
+  }
+  if (name === "foreman" && args.trim() === "panel") {
+    sendLocalCommand({ type: "slash-command", text: "/foreman status" });
+    return "handled";
+  }
+
   if (name === "new") {
     sendRpc({ type: "new_session" });
     return "handled";
@@ -346,6 +366,12 @@ export function tryHandleLocalCommand(text, { hasAttachments = false } = {}) {
     return "handled";
   }
   if (name === "commands") {
+    openSheet("commands");
+    return "handled";
+  }
+  if (name === "help") {
+    // /help is a terminal command in pir; on the phone the equivalent is the
+    // commands page. Keep it local so it never costs a model turn.
     openSheet("commands");
     return "handled";
   }
@@ -467,12 +493,31 @@ export async function submitPrompt({ steer = false } = {}) {
     }
   }
 
+  // A slash word is a command, never prose. Sending an unrecognised one as a
+  // prompt let the model answer "Plan mode enabled" while the mode plugin had
+  // not switched anything — a dangerous illusion. Wait for the catalogue after
+  // a reload and reject unknown names instead of forwarding them.
+  const slashWord = message.match(/^\/([A-Za-z][\w-]*)(?:\s|$)/);
+  if (slashWord && !steer) {
+    if (!(state.commands || []).length) {
+      sendRpc({ type: "get_commands" });
+      showToast("The command list is still loading. Try again in a moment.", "info");
+      return;
+    }
+    showToast(`Unknown command /${slashWord[1]}. Type /help to see the command list.`, "error");
+    return;
+  }
+
   const streaming = Boolean(state.status?.isStreaming || state.snapshotState?.isStreaming);
   // A queued message will be echoed back by the server (both as a pending chip
   // and, once delivered, as a real message). Inserting it optimistically here
   // as well would show it twice.
   const willQueue = steer || streaming;
-  const sent = sendRpc({
+  // The relay only accepts a prompt after it has acknowledged this socket's
+  // selection (`sessions/selected`). Sending before that is rejected as
+  // `no-session`, so keep the text in the offline queue instead.
+  const selectedOnSocket = state.selectionSocket === state.socket;
+  const sent = selectedOnSocket && sendRpc({
     type: "prompt",
     message,
     ...(steer ? { streamingBehavior: "steer" } : streaming ? { streamingBehavior: "followUp" } : {}),
@@ -618,6 +663,32 @@ export function startNewSessionTask(workspacePath, model, mode) {
   const modeLabel = String(mode || "").trim().toLowerCase();
   state.pendingPreferredMode = modeLabel && modeLabel !== "normal" ? modeLabel : null;
   state.socket.send(JSON.stringify({ kind: "session-spawn", workspace }));
+  // The relay's spawn acknowledgement can race the catalog upsert: the
+  // `session-spawned` handler then finds no row and keeps waiting, and the
+  // catalog path could clear its pending flag without a confirmed selection.
+  // Watch the catalog briefly and select the newest session this device added,
+  // so Start task lands in the new session instead of staying on the old one.
+  const before = new Set((state.activeSessions || []).map((session) => session.id));
+  const deviceId = String(state.activeSessionId || "").split(":")[0];
+  let attempts = 0;
+  const watcher = window.setInterval(() => {
+    attempts += 1;
+    const added = (state.activeSessions || []).filter((session) =>
+      !before.has(session.id) &&
+      (!deviceId || String(session.id).startsWith(`${deviceId}:`)) &&
+      session.online !== false);
+    const target = added.slice(-1)[0];
+    if (target) {
+      window.clearInterval(watcher);
+      if (target.id !== state.activeSessionId) {
+        state.pendingNewSession = false;
+        state.pendingSpawnedLocalId = null;
+        prepareSessionSelection(target.id);
+      }
+      return;
+    }
+    if (attempts >= 10) window.clearInterval(watcher);
+  }, 800);
   window.setTimeout(() => {
     if (!state.pendingNewSession) return;
     state.pendingNewSession = false;

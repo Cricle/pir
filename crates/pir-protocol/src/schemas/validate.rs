@@ -179,21 +179,26 @@ pub(crate) fn validate_model_ref(v: &Value, path: &str) -> Result<(), SchemaErro
     Ok(())
 }
 
+/// Validate a `usage` object (with its nested `cost`).
+///
+/// The wire shape mirrors the canonical `pir_ai_types::{Usage, Cost}` — see the
+/// deprecation note on the same-named structs in [`super::types`]. That crate
+/// owns the field set, so this validator deliberately stays a SUPERSET of it:
+///
+/// - the core counters (`input`, `output`, `cacheRead`, `cacheWrite`,
+///   `totalTokens`) are required and non-negative;
+/// - the optional counters `cacheWrite1h` (the Anthropic 1h-retention subset of
+///   `cacheWrite`) and `reasoning` are type-checked when present;
+/// - `cost.totalFromProvider` (optional bool) is type-checked when present;
+/// - unknown ADDITIVE fields are tolerated, not rejected. A hand-maintained
+///   allowlist is exactly what let the two copies diverge: before this it
+///   rejected every payload built from a real `pir_ai_types::AssistantMessage`,
+///   whose `calculate_cost` always sets `cost.totalFromProvider` and whose
+///   `Usage` carries `cacheWrite1h`. Tolerance keeps the mirrored value type
+///   forward-compatible until the copies are unified (`TODO(unify-usage)`),
+///   when this validator can delegate to the canonical type instead.
 pub(crate) fn validate_usage(v: &Value, path: &str) -> Result<(), SchemaError> {
     let obj = require_object(v, path)?;
-    validate_strict(
-        obj,
-        &[
-            "input",
-            "output",
-            "cacheRead",
-            "cacheWrite",
-            "reasoning",
-            "totalTokens",
-            "cost",
-        ],
-        path,
-    )?;
     require_uint(field(obj, "input", path)?, &format!("{path}.input"))?;
     require_uint(field(obj, "output", path)?, &format!("{path}.output"))?;
     require_uint(field(obj, "cacheRead", path)?, &format!("{path}.cacheRead"))?;
@@ -205,16 +210,14 @@ pub(crate) fn validate_usage(v: &Value, path: &str) -> Result<(), SchemaError> {
         field(obj, "totalTokens", path)?,
         &format!("{path}.totalTokens"),
     )?;
+    if let Some(opt) = field_opt(obj, "cacheWrite1h") {
+        require_uint(opt, &format!("{path}.cacheWrite1h"))?;
+    }
     if let Some(opt) = field_opt(obj, "reasoning") {
         require_uint(opt, &format!("{path}.reasoning"))?;
     }
     let cost = field(obj, "cost", path)?;
     let cost_obj = require_object(cost, &format!("{path}.cost"))?;
-    validate_strict(
-        cost_obj,
-        &["input", "output", "cacheRead", "cacheWrite", "total"],
-        &format!("{path}.cost"),
-    )?;
     require_num_nonneg(
         field(cost_obj, "input", &format!("{path}.cost"))?,
         &format!("{path}.cost.input"),
@@ -235,6 +238,9 @@ pub(crate) fn validate_usage(v: &Value, path: &str) -> Result<(), SchemaError> {
         field(cost_obj, "total", &format!("{path}.cost"))?,
         &format!("{path}.cost.total"),
     )?;
+    if let Some(opt) = field_opt(cost_obj, "totalFromProvider") {
+        require_bool(opt, &format!("{path}.cost.totalFromProvider"))?;
+    }
     Ok(())
 }
 
@@ -250,6 +256,32 @@ pub(crate) fn require_num_nonneg(v: &Value, path: &str) -> Result<(), SchemaErro
         }
         _ => Err(SchemaError::new(format!("{path}: expected number"))),
     }
+}
+
+/// The single protocol-version rule, shared by BOTH hello directions and by
+/// the typed hello builders (`ClientHello::current` / `ClientHello::new`).
+///
+/// The supported range is exactly [`PROTOCOL_VERSION`]: the wire this crate
+/// speaks has one version, so a hello carrying any other value is rejected
+/// with the same error on send and on receipt. Previously only the server
+/// direction enforced this, so a typed client encoder could emit (and a
+/// foreign client could send) a v9 hello the client channel accepted as v8.
+/// Returns the checked version.
+pub(crate) fn check_protocol_version(version: i64, path: &str) -> Result<i64, SchemaError> {
+    if version != PROTOCOL_VERSION {
+        return Err(SchemaError::new(format!(
+            "{path}: expected {PROTOCOL_VERSION}, got {version}"
+        )));
+    }
+    Ok(version)
+}
+
+/// [`check_protocol_version`] over a JSON value: an integer that must equal
+/// [`PROTOCOL_VERSION`]. A non-integer, a negative value and a foreign version
+/// all fail (the first two with the pre-existing messages).
+pub(crate) fn require_protocol_version(v: &Value, path: &str) -> Result<i64, SchemaError> {
+    let version = require_uint(v, path)?;
+    check_protocol_version(version, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -380,14 +412,19 @@ fn validate_server_event(v: &Value, path: &str) -> Result<(), SchemaError> {
 ///
 /// The v8 envelope (`hello` / `request {id, target, call}` / `cancel`) is the
 /// live protocol; the concrete v1 `request {id, request}` shape is still
-/// accepted for the stdio RPC transition.
+/// accepted for the stdio RPC transition. A `hello` must carry exactly
+/// [`PROTOCOL_VERSION`] (the same rule `parse_server_message` applies), so a
+/// foreign version is rejected here instead of being accepted as ours.
 pub fn parse_client_message(value: &Value) -> Result<(), SchemaError> {
     let obj = require_object(value, "")?;
     let t = require_string(field(obj, "type", "")?, ".type")?;
     match t {
         "hello" => {
             validate_strict(obj, &["type", "version"], "")?;
-            require_uint(field(obj, "version", "")?, ".version")?;
+            // Same rule as the server direction (`parse_server_message`): the
+            // supported range is exactly `PROTOCOL_VERSION`, so a foreign
+            // client version is not silently accepted as ours.
+            require_protocol_version(field(obj, "version", "")?, ".version")?;
             Ok(())
         }
         "request" => {
@@ -432,23 +469,13 @@ pub fn parse_server_message(value: &Value) -> Result<(), SchemaError> {
             if obj.contains_key("serverId") {
                 // v8 server hello.
                 validate_strict(obj, &["type", "version", "serverId"], "")?;
-                let version = require_uint(field(obj, "version", "")?, ".version")?;
-                if version != PROTOCOL_VERSION {
-                    return Err(SchemaError::new(format!(
-                        ".version: expected {PROTOCOL_VERSION}, got {version}"
-                    )));
-                }
+                require_protocol_version(field(obj, "version", "")?, ".version")?;
                 require_id(field(obj, "serverId", "")?, ".serverId")?;
                 Ok(())
             } else {
                 // Legacy server hello (stdio RPC transition).
                 validate_strict(obj, &["type", "version", "connectionId", "snapshot"], "")?;
-                let version = require_uint(field(obj, "version", "")?, ".version")?;
-                if version != PROTOCOL_VERSION {
-                    return Err(SchemaError::new(format!(
-                        ".version: expected {PROTOCOL_VERSION}, got {version}"
-                    )));
-                }
+                require_protocol_version(field(obj, "version", "")?, ".version")?;
                 require_id(field(obj, "connectionId", "")?, ".connectionId")?;
                 validate_server_snapshot(field(obj, "snapshot", "")?, ".snapshot")?;
                 Ok(())
@@ -506,5 +533,175 @@ pub fn parse_server_message(value: &Value) -> Result<(), SchemaError> {
         _ => Err(SchemaError::new(
             "server message: expected type \"hello\"/\"hello_error\"/\"response\"/\"service_update\"/\"attachment\"",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A `usage` object exactly as `pir_ai_types::Usage` serializes one: the
+    /// optional Anthropic 1h cache counter and the `totalFromProvider` cost
+    /// flag that `calculate_cost` always sets are present.
+    fn usage_with_ai_types_fields() -> Value {
+        json!({
+            "input": 10,
+            "output": 20,
+            "cacheRead": 30,
+            "cacheWrite": 40,
+            "cacheWrite1h": 5,
+            "reasoning": 3,
+            "totalTokens": 100,
+            "cost": {
+                "input": 0.001,
+                "output": 0.002,
+                "cacheRead": 0.0005,
+                "cacheWrite": 0.0004,
+                "total": 0.0039,
+                "totalFromProvider": false
+            }
+        })
+    }
+
+    /// P1 regression: the strict allowlist used to reject `cacheWrite1h` and
+    /// `cost.totalFromProvider`, so a payload built from a real
+    /// `pir_ai_types::AssistantMessage` failed validation.
+    #[test]
+    fn validate_usage_accepts_the_ai_types_field_set() {
+        validate_usage(&usage_with_ai_types_fields(), "usage")
+            .expect("usage carrying cacheWrite1h/totalFromProvider must be accepted");
+    }
+
+    /// The canonical producer owns the field set, so additive counters and
+    /// flags are tolerated (the strict allowlist is what let the copies
+    /// diverge); the required core counters are still enforced.
+    #[test]
+    fn validate_usage_tolerates_additive_fields() {
+        let mut usage = usage_with_ai_types_fields();
+        usage
+            .as_object_mut()
+            .expect("usage object")
+            .insert("cacheWrite5m".into(), json!(1));
+        validate_usage(&usage, "usage").expect("additive usage field tolerated");
+    }
+
+    #[test]
+    fn validate_usage_still_rejects_a_missing_core_or_a_bad_optional() {
+        let mut missing = usage_with_ai_types_fields();
+        missing
+            .as_object_mut()
+            .expect("usage object")
+            .remove("cacheWrite");
+        assert!(
+            validate_usage(&missing, "usage").is_err(),
+            "a missing core counter is still an error"
+        );
+
+        let mut bad_flag = usage_with_ai_types_fields();
+        bad_flag["cost"]["totalFromProvider"] = json!("yes");
+        assert!(
+            validate_usage(&bad_flag, "usage").is_err(),
+            "totalFromProvider must be a boolean"
+        );
+
+        let mut bad_1h = usage_with_ai_types_fields();
+        bad_1h["cacheWrite1h"] = json!(-1);
+        assert!(
+            validate_usage(&bad_1h, "usage").is_err(),
+            "cacheWrite1h must be a non-negative integer"
+        );
+    }
+
+    /// End-to-end: the wire payload a host builds from a real assistant
+    /// message must pass the public snapshot validator.
+    #[test]
+    fn session_snapshot_with_ai_types_usage_is_accepted() {
+        let snapshot = json!({
+            "id": "s1",
+            "cwd": "C:/work",
+            "createdAt": 1,
+            "updatedAt": 2,
+            "phase": "idle",
+            "model": {"provider": "gjl", "id": "deepseek-v4.1-flash-1017"},
+            "thinkingLevel": "off",
+            "attached": true,
+            "locked": false,
+            "revision": 0,
+            "transcript": [{
+                "id": "m1",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "hi"}],
+                "model": {"provider": "gjl", "id": "deepseek-v4.1-flash-1017"},
+                "usage": usage_with_ai_types_fields(),
+                "status": "complete",
+                "stopReason": "stop",
+                "timestamp": 3
+            }],
+            "queuedSteer": [],
+            "queuedSteerCount": 0
+        });
+        validate_session_snapshot(&snapshot, "snapshot")
+            .expect("snapshot with ai-types usage must be accepted");
+    }
+
+    /// P2 regression: the client channel used to accept ANY non-negative
+    /// `hello.version` (only `parse_server_message` compared it to
+    /// `PROTOCOL_VERSION`), so a v9 client was accepted as v8.
+    #[test]
+    fn client_hello_enforces_the_supported_version() {
+        // Supported version passes.
+        parse_client_message(&json!({ "type": "hello", "version": PROTOCOL_VERSION }))
+            .expect("the supported version is accepted");
+
+        // Every version outside the supported range is rejected with the same
+        // rule (and message) the server direction uses.
+        for version in [
+            0,
+            1,
+            PROTOCOL_VERSION - 1,
+            PROTOCOL_VERSION + 1,
+            9,
+            99,
+            i64::MAX,
+        ] {
+            if version == PROTOCOL_VERSION {
+                continue;
+            }
+            let error = parse_client_message(&json!({ "type": "hello", "version": version }))
+                .expect_err("a foreign version must be rejected client-side");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("expected {PROTOCOL_VERSION}, got {version}")),
+                "unexpected error for version {version}: {error}"
+            );
+        }
+
+        // Non-integer and negative values keep their pre-existing errors.
+        assert!(parse_client_message(&json!({ "type": "hello", "version": "8" })).is_err());
+        assert!(parse_client_message(&json!({ "type": "hello", "version": 8.5 })).is_err());
+        assert!(parse_client_message(&json!({ "type": "hello", "version": -1 })).is_err());
+    }
+
+    /// The server direction keeps the identical rule through the shared helper
+    /// (v8 hello and legacy hello).
+    #[test]
+    fn server_hello_uses_the_same_version_rule() {
+        let server_id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        parse_server_message(
+            &json!({ "type": "hello", "version": PROTOCOL_VERSION, "serverId": server_id }),
+        )
+        .expect("the supported version is accepted");
+        let error = parse_server_message(
+            &json!({ "type": "hello", "version": PROTOCOL_VERSION + 1, "serverId": server_id }),
+        )
+        .expect_err("a foreign server version is rejected");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("expected {PROTOCOL_VERSION}")),
+            "unexpected error: {error}"
+        );
     }
 }

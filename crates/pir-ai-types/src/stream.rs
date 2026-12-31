@@ -100,6 +100,24 @@ impl Usage {
             (Some(left), None) => Some(left),
             (None, right) => right,
         };
+        // Cost is money, not a counter: `f64 +` is already the saturating form
+        // (a finite price sum overflows to `inf`, never wraps or panics).
+        // Summing matches the sibling aggregator `combine_usage`, and a sum is
+        // provider-billed only when every folded part is. Dropping `cost` here
+        // used to make aggregated usage indistinguishable from "no pricing
+        // configured" (`cost == 0`).
+        let total_from_provider = Some(
+            self.cost.total_from_provider == Some(true)
+                && other.cost.total_from_provider == Some(true),
+        );
+        self.cost = Cost {
+            input: self.cost.input + other.cost.input,
+            output: self.cost.output + other.cost.output,
+            cache_read: self.cost.cache_read + other.cost.cache_read,
+            cache_write: self.cost.cache_write + other.cost.cache_write,
+            total: self.cost.total + other.cost.total,
+            total_from_provider,
+        };
     }
 }
 
@@ -1208,3 +1226,58 @@ impl std::fmt::Display for AbortedError {
 }
 
 impl std::error::Error for AbortedError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cost, Usage};
+
+    /// A usage row with priced fields set; `cost.total` mirrors `cost.input`
+    /// plus `extra` so the two are distinguishable in failures.
+    fn priced(input: u64, cost: f64) -> Usage {
+        Usage {
+            input,
+            total_tokens: input,
+            cost: Cost {
+                input: cost,
+                total: cost,
+                ..Cost::default()
+            },
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn saturating_add_assign_merges_cost() {
+        let mut acc = priced(1_000, 0.01);
+        acc.saturating_add_assign(&priced(2_000, 0.02));
+        assert_eq!(acc.input, 3_000);
+        assert!(
+            (acc.cost.input - 0.03).abs() < 1e-12,
+            "cost.input dropped: {}",
+            acc.cost.input
+        );
+        assert!(
+            (acc.cost.total - 0.03).abs() < 1e-12,
+            "cost.total dropped: {}",
+            acc.cost.total
+        );
+    }
+
+    #[test]
+    fn saturating_add_assign_cost_from_provider_is_all_or_nothing() {
+        // Same rule as `combine_usage`: a sum is provider-billed only when
+        // every folded part is.
+        let mut provider = priced(1, 0.1);
+        provider.cost.total_from_provider = Some(true);
+        let mut estimated = priced(1, 0.2);
+        estimated.cost.total_from_provider = Some(false);
+
+        let mut acc = provider;
+        acc.saturating_add_assign(&estimated);
+        assert_eq!(acc.cost.total_from_provider, Some(false));
+
+        let mut acc = provider;
+        acc.saturating_add_assign(&provider);
+        assert_eq!(acc.cost.total_from_provider, Some(true));
+    }
+}

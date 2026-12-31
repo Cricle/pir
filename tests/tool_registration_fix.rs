@@ -45,11 +45,12 @@ fn no_flag_registry_declares_the_full_core_set() {
     let registry = core_registry();
     assert_eq!(registry_names(&registry), sorted(tools(CORE_TOOL_NAMES)));
     // The REGISTRY holds every core tool, but the no-flag ACTIVE set is
-    // upstream pi's default: only `DEFAULT_TOOL_NAMES` (read, bash, edit,
-    // write). grep/find/ls and powershell stay registered but undeclared
-    // unless a selection names them.
+    // `DEFAULT_TOOL_NAMES` (read, bash, edit, write, grep — grep is a
+    // deliberate deviation so a search never falls back to a shell grep that
+    // bypasses .gitignore). find/ls and powershell stay registered but
+    // undeclared unless a selection names them.
     let active = registry.active_names(None);
-    assert_eq!(active, vec!["read", "bash", "edit", "write"]);
+    assert_eq!(active, vec!["read", "bash", "edit", "write", "grep"]);
 }
 
 #[test]
@@ -75,11 +76,11 @@ fn exclude_bash_keeps_the_rest_of_the_core_registry() {
         selection.enabled
     );
     // Upstream's exclude-only base is DEFAULT_TOOL_NAMES (sdk.ts:292-303), not
-    // every registered core tool: grep/find/ls stay registered but undeclared.
+    // every registered core tool: find/ls stay registered but undeclared.
     assert_eq!(
         sorted(selection.enabled.clone()),
-        sorted(tools(&["read", "edit", "write"])),
-        "the exclude-only base must be the four defaults minus the excluded name"
+        sorted(tools(&["read", "edit", "write", "grep"])),
+        "the exclude-only base must be the defaults minus the excluded name"
     );
 
     // Applying the selection like the print host does (drop non-enabled from
@@ -100,7 +101,7 @@ fn exclude_bash_keeps_the_rest_of_the_core_registry() {
 }
 
 #[test]
-fn modifier_list_base_stays_the_four_defaults() {
+fn modifier_list_base_stays_the_defaults() {
     let registry = core_registry();
     let available = registry_names(&registry);
     let selection = resolve_tool_selection(
@@ -115,12 +116,12 @@ fn modifier_list_base_stays_the_four_defaults() {
     .expect("valid selection")
     .expect("a modifier list requests a selection");
 
-    // Modifiers apply to DEFAULT_TOOL_NAMES, not the full registry: the
-    // upstream sdk.ts modifier base stays read/bash/edit/write, and `-bash`
-    // removes bash from that base (read/edit/write remain).
+    // Modifiers apply to DEFAULT_TOOL_NAMES, not the full registry: the base
+    // is read/bash/edit/write plus pir's default grep, and `-bash` removes
+    // bash from that base (read/edit/write/grep remain).
     assert_eq!(
         sorted(selection.enabled.clone()),
-        sorted(tools(&["read", "edit", "write"]))
+        sorted(tools(&["read", "edit", "write", "grep"]))
     );
     assert!(selection.enabled.iter().any(|name| name == "read"));
     assert!(!selection.enabled.iter().any(|name| name == "bash"));
@@ -128,7 +129,7 @@ fn modifier_list_base_stays_the_four_defaults() {
         !selection
             .enabled
             .iter()
-            .any(|name| name == "grep" || name == "find" || name == "ls" || name == "powershell"),
+            .any(|name| name == "find" || name == "ls" || name == "powershell"),
         "modifier base must not pull in the non-default core tools: {:?}",
         selection.enabled
     );

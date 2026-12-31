@@ -127,10 +127,12 @@ impl SessionWriterLock {
     /// as a second layer and keeps diagnostics honest. Best-effort: a failed
     /// touch must not fail the transcript write.
     ///
-    /// Throttled to `LOCK_REFRESH_INTERVAL` through the file's own mtime: one
-    /// `stat` decides whether the open+verify+`set_times` below is due, so a
-    /// lock older than the cadence is refreshed immediately while
-    /// back-to-back appended rows no longer rewrite it.
+    /// A lock whose on-disk mtime is younger than `LOCK_REFRESH_INTERVAL` is
+    /// left alone; an older one is refreshed through a handle whose token is
+    /// verified, so a lock replaced between the two operations is never
+    /// refreshed by this owner. The decision reads the file's mtime on every
+    /// append (an in-memory-clock throttle would miss a lock that went stale
+    /// underneath the writer, which the retention tests pin).
     pub(crate) fn touch(&self) {
         if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
             let young = metadata
@@ -147,10 +149,9 @@ impl SessionWriterLock {
             .write(true)
             .open(&self.path)
         else {
+            // No lock to refresh (externally removed): the next append retries.
             return;
         };
-        // Read and touch through the same handle: a lock replaced between the
-        // two operations must not have its mtime refreshed by this owner.
         let mut content = String::new();
         if std::io::Read::read_to_string(&mut &file, &mut content).is_err()
             || !content.contains(&format!("token={}", self.token))

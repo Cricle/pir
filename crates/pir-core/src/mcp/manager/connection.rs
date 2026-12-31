@@ -424,22 +424,44 @@ impl ServerConnection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let message = match stderr {
-            // A server that died during `initialize` usually says why on
-            // stderr; upstream `connectFailed` appends the tail (bounded by
-            // `STDERR_TAIL_CHARS`).
-            Some(stderr) => format!(
-                "MCP server \"{}\" failed to connect: {}\n{}",
-                entry.name,
-                error,
-                stderr_tail_chars(&stderr, STDERR_TAIL_CHARS)
-            ),
-            None => format!("MCP server \"{}\" failed to connect: {}", entry.name, error),
+        // A server that died during `initialize` usually says why on stderr
+        // (and always says it through its exit status, folded into the tail by
+        // `connect_once`). The state message keeps the FIRST tail line inline
+        // so a one-line consumer (`/mcp`, the startup warning) names the cause;
+        // `mcp.log` keeps the whole bounded tail.
+        let (message, log_message) = match stderr {
+            Some(stderr) => {
+                let tail = stderr_tail_chars(&stderr, STDERR_TAIL_CHARS);
+                let first = tail
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                let message = if first.is_empty() {
+                    format!("MCP server \"{}\" failed to connect: {}", entry.name, error)
+                } else {
+                    format!(
+                        "MCP server \"{}\" failed to connect: {} ({first})",
+                        entry.name, error
+                    )
+                };
+                (
+                    message,
+                    format!(
+                        "MCP server \"{}\" failed to connect: {}\n{}",
+                        entry.name, error, tail
+                    ),
+                )
+            }
+            None => {
+                let message = format!("MCP server \"{}\" failed to connect: {}", entry.name, error);
+                (message.clone(), message)
+            }
         };
         self.set_state(ConnectionState::Failed {
             error: message.clone(),
         });
-        self.log.write_event(&entry.name, &message);
+        self.log.write_event(&entry.name, &log_message);
         Err(error)
     }
 
@@ -464,6 +486,7 @@ impl ServerConnection {
                 let connection =
                     crate::mcp::stdio::spawn(options, Some(Arc::clone(&self.log)), &entry.name)?;
                 let tail = Arc::clone(&connection.stderr_tail);
+                let exit_status = Arc::clone(&connection.exit_status);
                 // v1.8.0 `protocol`: the entry's policy reaches the handshake.
                 let client_options = McpClientOptions {
                     protocol: override_protocol
@@ -481,6 +504,21 @@ impl ServerConnection {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     String::from_utf8_lossy(&bytes).trim().to_string()
+                };
+                // A server that exited during `initialize` says why through
+                // its exit status even when it wrote nothing to stderr; fold
+                // it into the connect-failure tail so the startup warning and
+                // `mcp.log` name the cause instead of "connection closed".
+                let tail = match (
+                    tail.is_empty(),
+                    exit_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ) {
+                    (true, Some(status)) => status,
+                    (false, Some(status)) => format!("{tail}\n{status}"),
+                    (_, None) => tail,
                 };
                 *self
                     .stderr_tail

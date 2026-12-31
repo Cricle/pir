@@ -415,13 +415,30 @@ pub fn resolve_session_plan(
 /// every host had before paging landed). A file the full loader also cannot
 /// read keeps the PAGED error, so the refusal text still names the paged mode.
 pub fn open_session_tail_first(path: &Path) -> crate::Result<SessionManager> {
-    match SessionManager::open_paged(
+    open_session_tail_first_with(path, None)
+}
+
+/// [`open_session_tail_first`] with an explicit storage directory: the
+/// directory the manager's LATER writes (entry fork/branch, new session)
+/// land in, exactly like [`SessionManager::open_with`]'s `session_dir`.
+///
+/// A host that was given a custom session directory (`--session-dir`, the
+/// settings/env session dir) must pass it here: without it the open derives
+/// the HEADER cwd's default store, so a `--session <file> --session-dir <dir>`
+/// resume forked into `~/.pi/agent/sessions/...` instead of `<dir>`.
+/// `None` keeps the v1.8.0 rule (the header cwd's default directory).
+pub fn open_session_tail_first_with(
+    path: &Path,
+    session_dir: Option<&Path>,
+) -> crate::Result<SessionManager> {
+    match SessionManager::open_paged_with(
         path,
         crate::session_manager::DEFAULT_TAIL_PAGE_BYTES,
         crate::session_manager::DEFAULT_TAIL_PAGE_ENTRIES,
+        session_dir,
     ) {
         Ok(manager) => Ok(manager),
-        Err(paged_error) => match SessionManager::open(path) {
+        Err(paged_error) => match SessionManager::open_with(path, session_dir, None) {
             Ok(manager) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -452,6 +469,26 @@ pub fn ensure_full_transcript(manager: &mut SessionManager) -> crate::Result<boo
     Ok(true)
 }
 
+/// The storage directory a RESUMED session's manager must keep writing into:
+/// the host's configured session directory when it is CUSTOM for `cwd`,
+/// `None` when it is the cwd's own default store.
+///
+/// Upstream's constructor treats a directory equal to the default as default
+/// storage, so a default store stays omitted and the plain `--session <path>`
+/// resume keeps the v1.8.0 rule (storage follows the header cwd's default
+/// dir). A custom directory (`--session-dir`, the settings/env session dir)
+/// must be passed to the open: opening the file WITHOUT it derives the header
+/// cwd's global store, so the resumed session's entry fork / branch /
+/// new-session writes landed in `~/.pi/agent/sessions/...` instead of the
+/// requested directory.
+pub fn session_storage_dir_for_open<'a>(session_dir: &'a Path, cwd: &str) -> Option<&'a Path> {
+    if crate::session_manager::is_default_session_dir(session_dir, cwd) {
+        None
+    } else {
+        Some(session_dir)
+    }
+}
+
 /// Materialize a resolved plan into session storage (`None` for ephemeral).
 pub fn open_session_manager(
     plan: &SessionPlan,
@@ -472,8 +509,13 @@ pub fn open_session_manager(
         // `run_print` (`paged_requires_widening`), so semantics are unchanged
         // for every session that fits. A legacy (v1/v2) file falls back to the
         // full load, which migrates it (see `open_session_tail_first`).
+        //
+        // The custom `--session-dir` rides along: a resumed session must keep
+        // forking/branching into the directory it was resumed from, not the
+        // header cwd's global store.
         SessionPlan::Open(path) => {
-            let mut manager = open_session_tail_first(path)?;
+            let mut manager =
+                open_session_tail_first_with(path, session_storage_dir_for_open(session_dir, cwd))?;
             manager.ensure_exclusive_writer()?;
             Some(manager)
         }

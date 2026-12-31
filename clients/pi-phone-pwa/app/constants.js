@@ -9,6 +9,7 @@ export const LOCAL_COMMAND_DEFINITIONS = [
   { name: "model", description: "Open model picker" },
   { name: "thinking", description: "Open thinking level picker" },
   { name: "commands", description: "Browse commands, skills, and prompts" },
+  { name: "help", description: "Browse commands and phone shortcuts" },
   { name: "sessions", description: "Browse saved sessions" },
   { name: "tree", description: "Browse the current session tree" },
   { name: "refresh", description: "Refresh snapshot" },

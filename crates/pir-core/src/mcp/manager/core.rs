@@ -749,20 +749,58 @@ impl McpManager {
         self: &Arc<Self>,
         budget: Duration,
     ) -> StartupDiscoveryReport {
-        let names: Vec<String> = self
+        let entries: Vec<McpServerEntry> = self
             .registry
             .list()
             .into_iter()
             .filter(|entry| entry.config.is_enabled())
-            .map(|entry| entry.name)
             .collect();
+        // Startup failures are remembered for a bounded window
+        // (`mcp-fail-cache.json`, [`MCP_FAILURE_CACHE_TTL`]): a server whose
+        // command does not exist must not pay the spawn/exit diagnostic on
+        // every start, and its warning should carry the recorded reason
+        // immediately. The cache is keyed by name + config fingerprint, so an
+        // edited entry is retried; explicit discovery and lazy tool-call waits
+        // always attempt the real connect.
+        let now_ms = failure_cache::now_ms();
+        let mut cache = McpFailureCache::load(&self.agent_dir());
+        let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
+        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        let mut cached_failures: BTreeMap<String, String> = BTreeMap::new();
+        let mut runnable: Vec<String> = Vec::new();
+        for entry in &entries {
+            let fingerprint = McpFailureCache::fingerprint(&entry.config);
+            if let Some(reason) = cache.lookup(&entry.name, &fingerprint, now_ms) {
+                cached_failures.insert(entry.name.clone(), reason);
+            } else {
+                runnable.push(entry.name.clone());
+            }
+            fingerprints.insert(entry.name.clone(), fingerprint);
+            sources.insert(entry.name.clone(), source_of(entry));
+        }
         let started = Instant::now();
         let deadline = started + budget;
         let mut report = StartupDiscoveryReport::default();
-        let mut unfinished: std::collections::BTreeSet<String> = names.iter().cloned().collect();
+        let mut unfinished: std::collections::BTreeSet<String> = runnable.iter().cloned().collect();
+        // A cached failure is a KNOWN failed server: publish it as such (so
+        // `/mcp` and the prompt section show the reason) and report it without
+        // opening a transport.
+        for (server, reason) in &cached_failures {
+            if let Ok(connection) = self.connection(server).await {
+                connection.set_state(ConnectionState::Failed {
+                    error: format!("MCP server \"{server}\" failed to connect: {reason}"),
+                });
+            }
+            report.failed.push(StartupDiscoveryProblem {
+                server: server.clone(),
+                message: reason.clone(),
+                source: sources.get(server).cloned(),
+                cached: true,
+            });
+        }
         let mut tasks: tokio::task::JoinSet<(String, Result<(), McpError>)> =
             tokio::task::JoinSet::new();
-        for name in names {
+        for name in runnable {
             let manager = Arc::clone(self);
             // `ensure_server_ready` is the PUBLISHING path (the lazy wait's
             // own), so a server that finishes after the first prompt still
@@ -777,6 +815,7 @@ impl McpManager {
                 match result {
                     Ok((name, Ok(()))) => {
                         unfinished.remove(&name);
+                        cache.clear(&name);
                     }
                     Ok((name, Err(error))) => {
                         unfinished.remove(&name);
@@ -789,9 +828,25 @@ impl McpManager {
                             self.forget_discovered(&name);
                             self.tools_dirty.store(true, Ordering::SeqCst);
                         }
+                        // The connection state carries the RICH message (the
+                        // stderr tail and the exit status `connect_once`
+                        // recorded); the bare `McpError` text is only the
+                        // fallback. This is what makes the warning name the
+                        // cause instead of collapsing to "connection closed".
+                        let detail = self
+                            .connection_states_snapshot()
+                            .get(&name)
+                            .and_then(|state| state.error().map(str::to_owned));
+                        let message =
+                            startup_failure_reason(&name, detail.as_deref(), &error.to_string());
+                        if let Some(fingerprint) = fingerprints.get(&name) {
+                            cache.record(&name, fingerprint, &message, now_ms);
+                        }
                         report.failed.push(StartupDiscoveryProblem {
+                            source: sources.get(&name).cloned(),
                             server: name,
-                            message: bounded_reason(&error.to_string()),
+                            message,
+                            cached: false,
                         });
                     }
                     // A panicked task (or one cancelled by a concurrent teardown):
@@ -819,6 +874,10 @@ impl McpManager {
             record(result);
         }
         drop(record);
+        // Persist this batch's outcomes (a no-op when the cache is disabled or
+        // nothing changed). Best-effort: a read-only agent directory only
+        // costs the next start's retry.
+        cache.save();
         // Still running at the deadline: cancel them (dropping the future
         // drops the transport it opened, killing a spawned child) and hand
         // them to the background continuation.
@@ -1353,5 +1412,91 @@ impl McpManager {
             self.tools_dirty.store(true, Ordering::SeqCst);
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod startup_cache_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-mcp-startup-cache-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn broken_entry(dir: &Path, command: &str) -> McpServerEntry {
+        McpServerEntry {
+            name: "probe".to_owned(),
+            config: McpServerConfig::Stdio(McpStdioServerConfig {
+                command: command.to_owned(),
+                ..McpStdioServerConfig::default()
+            }),
+            source: McpServerSource::ProjectConfig(dir.join(".pi").join("mcp.json")),
+        }
+    }
+
+    /// Regression for the misleading startup diagnostic + the missing
+    /// negative cache: the first start reports the real spawn cause and the
+    /// config path, the second start is a cache hit that does not re-spawn, and
+    /// an edited command invalidates the cache.
+    #[tokio::test]
+    async fn broken_server_reports_spawn_cause_then_is_served_from_the_cache() {
+        let dir = scratch("spawn");
+        let manager = McpManager::new(&dir, &dir);
+        manager
+            .registry
+            .register(broken_entry(&dir, "definitely-not-a-real-cmd-xyz"));
+
+        let first = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(first.failed.len(), 1, "{first:?}");
+        let problem = &first.failed[0];
+        assert!(!problem.cached, "the first attempt must be a real connect");
+        assert!(
+            problem.message.contains("failed to spawn"),
+            "the warning must name the spawn failure: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("definitely-not-a-real-cmd-xyz"),
+            "the warning must name the configured command: {}",
+            problem.message
+        );
+        let source = problem.source.as_deref().unwrap_or_default();
+        assert!(
+            source.ends_with("mcp.json"),
+            "config path in the warning: {source}"
+        );
+        assert!(problem.diagnostic_line().contains("config:"));
+
+        let second = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(second.failed.len(), 1, "{second:?}");
+        assert!(
+            second.failed[0].cached,
+            "a known-broken server must not be re-attempted on the next start"
+        );
+        assert_eq!(second.failed[0].message, first.failed[0].message);
+
+        // Editing the entry changes the fingerprint, so the next start tries
+        // the new command again (and reports ITS cause).
+        manager
+            .registry
+            .register(broken_entry(&dir, "another-missing-command"));
+        manager.disconnect("probe").await;
+        let third = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(third.failed.len(), 1, "{third:?}");
+        assert!(!third.failed[0].cached);
+        assert!(
+            third.failed[0].message.contains("another-missing-command"),
+            "edited config is retried: {}",
+            third.failed[0].message
+        );
     }
 }

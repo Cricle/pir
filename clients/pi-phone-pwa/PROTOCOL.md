@@ -71,11 +71,11 @@ served tree, so it is embedded and served as `text/plain`.
 
 ## 1. Mount path and boot
 
-- `index.html:18` contains the placeholder `window.PI_PHONE_BASE = "/";`.
-  The server rewrites this line per request to the reverse-proxy prefix
-  (`/phone-<port>`) before serving; direct access keeps `/`.
-- Every client URL goes through `BASE_PATH`/`apiUrl()`
-  (`app/transport.js:9-13`).
+- The base path comes from `document.baseURI` (`app/config.js`); the relay
+  serves the PWA at `/`, and a reverse proxy that mounts it under a prefix
+  must strip that prefix before forwarding (or route the prefixed paths to the
+  same handler). There is no `window.PI_PHONE_BASE` server rewrite.
+- Every client URL goes through `apiUrl()` (`app/transport.js:9-13`).
 - Static subresources are relative (`styles.css`, `app/*.js`, etc.), so they
   inherit the document's mount path. Query strings are cache-busters
   (`?v=20260323-2` at `index.html:20,23`; `?v=20260323-20` at
@@ -701,16 +701,18 @@ Reconnect flow:
    `session-select` with `afterSeq` and `epoch`.
 3. If both match and the ring covers `afterSeq + 1`, the relay first sends
    `sessions/selected`, then the missed frames in order.
-4. The relay always then sends the cached status and asks the agent for a
-   fresh snapshot (`resync`, `reason: "client-joined"`). The snapshot is
-   authoritative; replay makes the gap visible immediately while the
-   snapshot is being produced.
-5. If the epoch differs, `afterSeq` is ahead, or the gap predates the ring,
-   the relay sends
+4. When no replay frames were queued (fresh, caught-up, or after a gap), the
+   relay then sends the cached status; a non-empty replay supersedes it. It
+   also asks the agent for a fresh snapshot (`resync`,
+   `reason: "client-joined"`). The snapshot is authoritative; replay makes the
+   gap visible immediately while the snapshot is being produced.
+5. If the epoch differs, `afterSeq` is ahead, the gap predates the ring, or
+   the attach batch does not fit the outbound queue, the relay sends
    `{ "channel": "server", "event": "error", "data": { "code": "resume-gap",
    "message": "resume cursor is stale; a fresh snapshot follows" } }`.
    The PWA clears the stored cursor and refreshes; it does not retry the old
-   cursor.
+   cursor. A queue-budget gap keeps the subscription when the
+   `selected` and `resume-gap` control frames still fit.
 
 The PWA drops a received frame whose `(epoch, seq)` is not newer than its
 stored cursor, so a duplicated replay or a late frame cannot append the same
@@ -745,8 +747,9 @@ reload) shows exactly one user bubble and one assistant reply.
 1. Serve `assets::lookup` for GET/HEAD; `/` -> `index.html`; ignore query
    strings; return 304 on matching ETag; gzip is optional but expected for
    text assets.
-2. Rewrite `window.PI_PHONE_BASE = "/";` (`index.html:18`) to the mount prefix
-   before sending HTML.
+2. Serve `index.html` as-is; its relative subresources resolve under the
+   document base. A reverse proxy that mounts the relay under a prefix must
+   strip the prefix before forwarding.
 3. `GET /api/health` returns at least `hasToken` (the only field this client
    requires). The relay health payload is server-oriented; `isStreaming`,
    `cwd`, `controlOwner`, `host`, `port`, `pendingMessages`, `theme` are
@@ -754,7 +757,7 @@ reload) shows exactly one user bubble and one assistant reply.
    empty `pendingMessages`; `theme` is optional and absent on the relay.
 4. `GET /api/quota` parses `provider`, `modelId`, `force`; non-GPT/codex
    models should return `{visible:false}` without upstream calls.
-5. Upgrade `/ws` (and `/phone-<port>/ws`); authenticate via
+5. Upgrade `/ws` (a prefixed mount is rewritten by the proxy); authenticate via
    `Sec-WebSocket-Protocol: pi-phone.v1, bearer.<b64url(token)>` (or
    `Authorization: Bearer` / one-use `?ticket=`). Invalid/missing auth is
    rejected with HTTP **401 before the upgrade** (the browser surfaces 1006).
@@ -764,5 +767,5 @@ reload) shows exactly one user bubble and one assistant reply.
    `rpc` with `response` frames and stream the repo event payloads above.
 7. Accept all four `local-command` forms, including the bare `"reload"`
    string.
-8. Snapshot images must be rewritten to `previewUrl`/`url` values (normally
-   `/api/image/<key>`); raw base64 is also acceptable but heavy.
+8. Snapshot images arrive as inline data URLs (`previewUrl`/`url` may carry
+   them); the relay has no `/api/image/<key>` route.

@@ -7,9 +7,11 @@ impl AgentTool for BashTool {
         "bash"
     }
     fn description(&self) -> &str {
-        // Upstream `bash.ts:295` wording (no `prefer $PIR_BIN grep|sed` hint:
-        // a measured 20-turn task read files through `sed -n` instead of
-        // `read` when that hint was present).
+        // Upstream `bash.ts:295` wording (the DESCRIPTION carries no
+        // `prefer $PIR_BIN grep|sed` hint: a measured 20-turn task read files
+        // through `sed -n` instead of `read` when that broad hint was present;
+        // the narrower repository-search guideline lives in
+        // `prompt_guidelines` instead).
         &self.description
     }
     fn prompt_snippet(&self) -> Option<String> {
@@ -18,6 +20,13 @@ impl AgentTool for BashTool {
     fn prompt_guidelines(&self) -> Vec<String> {
         vec![
             "You can inspect PI_* environment variables for current model and session details."
+                .to_owned(),
+            // Repository-wide shell searches bypass the ignore rules a plain
+            // `grep -r` does not know about: measured, `grep -rn <tok> .` from
+            // the repo root walked 166 GB of `target/` for 29 minutes. The
+            // bundled CLI honors .gitignore/.ignore (`--no-ignore` opts out),
+            // so steering there is the bounded equivalent of `rg`.
+            "For content search use the `grep` tool (honors .gitignore); avoid `grep -r`, which walks ignored build directories such as target/."
                 .to_owned(),
         ]
     }
@@ -45,7 +54,7 @@ impl AgentTool for BashTool {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute" },
-                "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" }
+                "timeout": { "type": "number", "description": "Timeout in seconds (optional; without it the tools.commandTimeoutMs setting applies, 120 s unless configured, 0 = unlimited)" }
             },
             "required": ["command"]
         }))

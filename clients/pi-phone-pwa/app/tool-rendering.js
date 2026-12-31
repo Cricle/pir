@@ -9,6 +9,7 @@ import {
   escapeHtml,
   formatBytes,
   formatDuration,
+  friendlyProviderError,
   normalizeNewlines,
   renderTerminalHtml,
 } from "./formatters.js";
@@ -680,14 +681,14 @@ function renderSubagentToolContent(item) {
     const usage = asRecord(record.usage);
     const status = pending ? "running" : failed ? "failed" : "done";
     return `
-      <details class="subagent-result" ${pending || failed ? "open" : ""}>
+      <details class="subagent-result" ${pending ? "open" : ""}>
         <summary class="subagent-result-head">
           <span class="subagent-agent">${escapeHtml(record.agent || `subagent ${index + 1}`)}</span>
-          <span class="subagent-task">${escapeHtml(String(record.task || "").slice(0, 180))}</span>
+          <span class="subagent-task" title="${escapeAttribute(String(record.task || ""))}">${escapeHtml(String(record.task || "").slice(0, 180))}</span>
           <span class="subagent-status ${status}">${status}</span>
         </summary>
         <div class="subagent-result-body">
-          ${record.errorMessage ? `<div class="subagent-error">${escapeHtml(record.errorMessage)}</div>` : ""}
+          ${record.errorMessage ? `<div class="subagent-error">${escapeHtml(friendlyProviderError(record.errorMessage))}</div>` : ""}
           ${transcript || '<div class="subagent-empty">No child messages captured.</div>'}
           ${usage ? `<div class="subagent-usage">${Number(usage.input || 0).toLocaleString()} in · ${Number(usage.output || 0).toLocaleString()} out · ${Number(usage.turns || 0)} turns</div>` : ""}
         </div>
@@ -704,7 +705,10 @@ function renderSubagentToolContent(item) {
     content: `<div class="subagent-results">${resultRows}</div>`,
     defaultOpen: results.some((result) => {
       const record = asRecord(result) || {};
-      return record.pending === true || record.exitCode === -1 || record.exitCode === 1 || Boolean(record.errorMessage);
+      // Failed children keep their raw child transcript collapsed; the
+      // humanized error line above the transcript is enough until the reader
+      // chooses to expand.
+      return record.pending === true || record.exitCode === -1;
     }),
   });
 }

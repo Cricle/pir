@@ -117,9 +117,11 @@ impl AgentTool for WriteTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        // Read-before-edit: overwriting an existing regular file requires a
-        // full, unchanged read in this session. Creating a new file is always
-        // allowed (the gate helper stats the target and skips missing paths).
+        // Read-before-edit: when the ledger is ENABLED (opt-in via
+        // `PIR_READ_BEFORE_EDIT`; the default is `off`, matching upstream pi),
+        // overwriting an existing regular file requires a full, unchanged read
+        // in this session. Creating a new file is always allowed (the gate
+        // helper stats the target and skips missing paths).
         let gate_warning = match super::util::read_before_edit_gate(ctx, &path, "write") {
             crate::agent::read_ledger::EditGate::Allowed => None,
             crate::agent::read_ledger::EditGate::Warn(warning) => Some(warning),

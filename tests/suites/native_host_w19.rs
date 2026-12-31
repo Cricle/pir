@@ -642,7 +642,9 @@ async fn native_session_host_reports_unsupported_without_a_registered_session() 
 
 fn tiny_window_session(temp: &TempDir, provider: Arc<CompactionProvider>) -> Arc<AgentSession> {
     let mut model = fake_model();
-    model.context_window = 64;
+    // 8192 is the smallest window the summarizer accepts; 8192 - 8129 keeps
+    // the original 63-token threshold, so the turn-2 compaction still fires.
+    model.context_window = 8_192;
     let mut config = session_config(
         temp,
         compaction_registry(provider),
@@ -650,7 +652,7 @@ fn tiny_window_session(temp: &TempDir, provider: Arc<CompactionProvider>) -> Arc
         None,
         Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_129,
             keep_recent_tokens: 8,
         }),
     );

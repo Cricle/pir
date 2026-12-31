@@ -548,7 +548,7 @@ impl<'a> RegistrationContext<'a> {
         description: Option<&str>,
         handler: Option<CommandBackend>,
     ) {
-        self.register_command_with_completions(name, description, false, handler);
+        self.register_command_full(name, description, None, false, handler);
     }
 
     /// [`Self::register_command`] with the `argument_completions` marker
@@ -566,6 +566,23 @@ impl<'a> RegistrationContext<'a> {
         argument_completions: bool,
         handler: Option<CommandBackend>,
     ) {
+        self.register_command_full(name, description, None, argument_completions, handler);
+    }
+
+    /// Full command registration: description, the argument syntax shown in
+    /// the slash menu, the `argumentCompletions` marker and the handler.
+    ///
+    /// Native plugins pass the hint their handler actually accepts; the TUI
+    /// forwards it through the native command snapshot instead of guessing
+    /// from a fixed table.
+    pub fn register_command_full(
+        &mut self,
+        name: &str,
+        description: Option<&str>,
+        argument_hint: Option<&str>,
+        argument_completions: bool,
+        handler: Option<CommandBackend>,
+    ) {
         self.register_command_def(
             CommandDef {
                 name: name.to_owned(),
@@ -573,6 +590,7 @@ impl<'a> RegistrationContext<'a> {
                 source: "extension".to_owned(),
                 source_info: Default::default(),
                 argument_completions,
+                argument_hint: argument_hint.map(String::from),
                 ext_id: None,
             },
             handler,
@@ -606,20 +624,34 @@ impl<'a> RegistrationContext<'a> {
     }
 
     /// Register a keyboard shortcut. A `None` backend is a JS shortcut.
+    ///
+    /// `key` is the raw combo string the handler was registered under; the
+    /// keymap layer parses it through [`pir_keymap::Contribution::parse`] and
+    /// derives the stable `plugin:<owner>:<canonical-key>` id, so the spelling
+    /// here only has to be a chord the shared grammar accepts.
     pub fn register_shortcut(
         &mut self,
         key: &str,
         description: Option<&str>,
         handler: Option<ShortcutBackend>,
     ) {
-        self.registrations.shortcuts.push((
+        self.register_shortcut_def(
             ShortcutDef {
                 key: key.to_owned(),
                 description: description.map(String::from),
                 source_info: Default::default(),
             },
             handler,
-        ));
+        );
+    }
+
+    /// Register a fully-formed shortcut definition.
+    ///
+    /// The JS adapter uses this to preserve the wire `sourceInfo` (the
+    /// extension's own path), which namespaces the shortcut's keymap id when
+    /// several extensions register bindings through the one JS plugin.
+    pub fn register_shortcut_def(&mut self, def: ShortcutDef, handler: Option<ShortcutBackend>) {
+        self.registrations.shortcuts.push((def, handler));
     }
 
     /// Register a provider definition (`{id, config}` JSON as upstream).

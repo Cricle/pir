@@ -72,7 +72,11 @@ jobs:
           # off for the whole script — the diagnostic pipelines may exit
           # non-zero (grep with no match) and must not abort the annotations.
           set +e
-          cargo clippy --workspace --exclude pir-native-shell --all-targets --all-features --locked -- -D warnings 2>&1 | tee /tmp/clippy.log
+          # TLS is a mutually exclusive axis (`tls-native` | `tls-rustls`; both and
+          # neither are compile errors), so `--all-features` cannot be used here.
+          # This step lints the default (tls-native) profile; the rustls profile is
+          # linted explicitly in the next step.
+          cargo clippy --workspace --exclude pir-native-shell --all-targets --locked -- -D warnings 2>&1 | tee /tmp/clippy.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             {
@@ -111,6 +115,16 @@ jobs:
             echo "::error title=Clippy env::$(cat /tmp/clippy-env.txt)"
           fi
           exit "$status"
+      - name: Clippy (rustls backend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The TLS features are mutually exclusive, so `--all-features` would
+          # enable both backends and trip the compile_error guards. Lint the
+          # rustls profile explicitly instead: the root's `tls-rustls` forwards
+          # to pir-core / pir-tui / pir-js-runtime / pi-phone-server.
+          cargo clippy -p pir-sdk --all-targets --no-default-features --locked \
+            --features "full,tls-rustls" -- -D warnings
       - name: SDK feature matrix (no-default-features)
         shell: bash
         run: |
@@ -119,7 +133,7 @@ jobs:
           # This is the shape examples/ and external SDK consumers use; it
           # caught the `tail_page`/print-only helpers that leaked into the
           # no-session build.
-          for features in "sdk" "sdk,session" "sdk,print" "sdk,session,print"; do
+          for features in "sdk,tls-native" "sdk,session,tls-native" "sdk,print,tls-native" "sdk,session,print,tls-native"; do
             echo "==> --no-default-features --features $features"
             cargo check --lib --locked --no-default-features --features "$features"
           done

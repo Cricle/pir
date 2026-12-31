@@ -272,17 +272,21 @@ fn print_default_wire_surface_is_the_core_four() {
     let _ = std::fs::remove_dir_all(&dir);
     write_agent(&dir, port, "{}");
     let tools = wire_tools(&dir, &bodies, &[]);
-    // Upstream pi's default surface: read, bash, edit, write. No builtin is
-    // loaded by default, so no builtin tool can be declared.
+    // Upstream pi's default surface was read, bash, edit, write; pir's
+    // DEFAULT_TOOL_NAMES adds the native `grep` (it honors .gitignore instead
+    // of walking target/ like a bash `grep -r`). No builtin is loaded by
+    // default, so no builtin tool can be declared.
+    let mut expected = vec![
+        "read".to_owned(),
+        "bash".to_owned(),
+        "edit".to_owned(),
+        "write".to_owned(),
+    ];
+    #[cfg(feature = "grep-find")]
+    expected.push("grep".to_owned());
     assert_eq!(
-        tools,
-        vec![
-            "read".to_owned(),
-            "bash".to_owned(),
-            "edit".to_owned(),
-            "write".to_owned()
-        ],
-        "the default print wire surface must be the core four: {tools:?}"
+        tools, expected,
+        "the default print wire surface must be the default tool set: {tools:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

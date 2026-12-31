@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use pir::ai::types::{ContentBlock, Message, TextContent, UserMessage, UserRole};
+use pir::ai::types::{
+    ContentBlock, Message, TextContent, ToolResultMessage, ToolResultRole, UserMessage, UserRole,
+};
 use pir::session_manager::SessionManager;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -45,6 +47,29 @@ fn user_message(text: &str) -> Message {
         tools_removed: None,
         timestamp: pir::ai::util::now_ms(),
         sections: None,
+    })
+}
+
+/// A transcript-sized tool result: the row class whose serialized body pays
+/// the most for the persistence write buffer (a tool result carries whole
+/// file contents).
+fn tool_result_message(text: &str) -> Message {
+    Message::ToolResult(ToolResultMessage {
+        role: ToolResultRole::ToolResult,
+        tool_call_id: "call-1".into(),
+        tool_name: "bash".into(),
+        content: vec![ContentBlock::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        structured_content: None,
+        nested_calls: None,
+        is_error: false,
+        duration_ms: Some(7),
+        timestamp: pir::ai::util::now_ms(),
     })
 }
 
@@ -99,10 +124,10 @@ fn one_jsonl_row_is_emitted_by_a_single_write_call() {
     assert_eq!(writer.writes[0], b"{\"type\":\"message\"}\n");
 }
 
-/// The seam above only proves `write_json_line` is one `write_all`; this test
-/// proves the REAL `persist_entry` append path calls it exactly once per
-/// entry (the append path used to inline the row buffer, so a regression back
-/// to `write_all(line)` + `write_all(b"\n")` would not have been caught).
+/// The seam above only proves the string-shaped row write is one `write_all`;
+/// this test proves the REAL `persist_entry` append path counts exactly once
+/// per entry (the append path used to inline the row buffer, so a regression
+/// back to two writes — JSON then newline — would not have been caught).
 #[test]
 fn persist_entry_emits_one_row_write_per_append() {
     let dir = guard_temp_dir("single-row-write");
@@ -118,7 +143,7 @@ fn persist_entry_emits_one_row_write_per_append() {
     assert_eq!(
         pir::session_manager::session_json_line_writes(),
         1,
-        "the real append path must emit exactly ONE row through write_json_line"
+        "the real append path must emit exactly ONE row write"
     );
 
     let after = std::fs::read_to_string(&path).unwrap();
@@ -132,6 +157,56 @@ fn persist_entry_emits_one_row_write_per_append() {
         "the JSON and its newline are one row, not two writes"
     );
     drop(session);
+}
+
+/// Regression for the direct-to-buffer row encoder (`encode_entry_row`):
+/// the bytes on disk must stay EXACTLY `serde_json::to_string(entry)` plus
+/// `'\n'` for every line — the shape upstream pi and every reader expect —
+/// including a large tool-result row (the row whose serialized body used to
+/// be copied once more by `json_row`).
+#[test]
+fn persisted_rows_are_byte_identical_to_to_string_plus_newline() {
+    let dir = guard_temp_dir("row-bytes");
+    let mut session = SessionManager::create("C:/repo", &dir.0).unwrap();
+    // The first append runs the CREATE path (header + entry); the second runs
+    // the already-flushed APPEND path. Both must emit the same row shape.
+    session.append_message(user_message("first")).unwrap();
+    let output = "fn main() { println!(\"row\"); }\n".repeat(10_000);
+    session
+        .append_message(tool_result_message(&output))
+        .unwrap();
+    let path = session.path().to_path_buf();
+    drop(session);
+
+    let content = std::fs::read(&path).unwrap();
+    assert!(content.ends_with(b"\n"), "the file ends on a completed row");
+
+    let mut expected = Vec::with_capacity(content.len());
+    let mut largest = 0usize;
+    for line in content
+        .split(|byte| *byte == b'\n')
+        .filter(|row| !row.is_empty())
+    {
+        let entry: pir::session_manager::FileEntry =
+            serde_json::from_slice(line).expect("every row is a complete entry");
+        let encoded = serde_json::to_string(&entry).expect("re-serialize the entry");
+        assert_eq!(
+            line,
+            encoded.as_bytes(),
+            "the on-disk row must be exactly to_string + newline"
+        );
+        expected.extend_from_slice(encoded.as_bytes());
+        expected.push(b'\n');
+        largest = largest.max(line.len());
+    }
+    assert_eq!(
+        content, expected,
+        "the file is the concatenation of to_string rows + newlines"
+    );
+    assert!(
+        largest > 200_000,
+        "the tool-result row must stay the large case, got {largest} bytes"
+    );
 }
 
 #[test]

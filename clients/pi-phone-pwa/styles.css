@@ -445,12 +445,37 @@ code {
   border-radius: var(--radius-md);
   color: var(--warning);
   font-size: var(--text-sm);
+  /* Provider error payloads arrive as one long unbreakable JSON token; without
+     these the line box widens the document and the phone page pans sideways. */
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.banner > * {
+  min-width: 0;
 }
 
 .banner.error {
   background: var(--danger-soft);
   border-color: rgba(248, 113, 113, 0.3);
   color: var(--danger);
+}
+
+/* Marks the failed copy of a prompt that the user retried; the retry itself is
+   a new user message, so both bubbles stay in the transcript. */
+.retried-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--shell-border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.6;
+  letter-spacing: 0.02em;
 }
 
 .widget-stack {
@@ -547,14 +572,14 @@ code {
   padding: 0;
   background: transparent;
   border: 0;
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-xs);
   font-weight: 500;
   text-align: center;
 }
 
 .load-earlier-button:hover:not(:disabled) {
-  color: var(--muted);
+  color: var(--text);
 }
 
 /* --------------------------------------------------------------------------
@@ -624,6 +649,26 @@ code {
 /* Assistant replies read as plain prose. */
 .message.assistant {
   padding: 0;
+}
+
+/* A failed or aborted assistant turn has no prose; this row is its body. */
+.message-alert {
+  margin: 0 0 6px;
+  padding: 7px 10px;
+  border-left: 2px solid var(--danger);
+  border-radius: var(--radius-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-alert.aborted {
+  border-left-color: var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
 }
 
 /* Tool output and system notes sit slightly back. */
@@ -1146,12 +1191,18 @@ code {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 2px;
   align-items: baseline;
   gap: 8px;
 }
 
 .tool-group-head-title {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--role-tool);
   font-size: var(--text-2xs);
   font-weight: 700;
@@ -1160,7 +1211,7 @@ code {
 }
 
 .tool-group-head-sub {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   color: var(--dim);
   font-size: var(--text-xs);

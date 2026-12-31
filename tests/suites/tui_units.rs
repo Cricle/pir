@@ -145,6 +145,21 @@ fn slash_argument_completions_follow_the_command() {
         "enable"
     );
 
+    // Native plugin command vocabularies (static base; the live `/mode`
+    // provider replaces it with the registry's labels when it answers).
+    let mode = provider
+        .suggestions(&["/mode nor".to_string()], 0, 9, false)
+        .expect("mode arguments");
+    assert_eq!(mode.items[0].value, "normal");
+    let plan = provider
+        .suggestions(&["/plan app".to_string()], 0, 9, false)
+        .expect("plan arguments");
+    assert_eq!(plan.items[0].value, "approve");
+    let login = provider
+        .suggestions(&["/login ".to_string()], 0, 7, false)
+        .expect("login provider names");
+    assert!(!login.items.is_empty());
+
     // A command without a completer (or an unknown command) stays closed.
     assert!(provider
         .suggestions(&["/clear now".to_string()], 0, 10, false)

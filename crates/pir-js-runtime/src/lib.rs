@@ -23,6 +23,19 @@
 //! `pir-core` depends on this crate and re-exports what it used to own, so
 //! `use pir::extensions::…` and `crate::pir_node::…` keep resolving unchanged.
 
+// TLS backend selection (mirrors the `pir-core` guard): Cargo features are
+// additive, so "exactly one of `tls-native` / `tls-rustls`" needs this check.
+#[cfg(all(feature = "tls-native", feature = "tls-rustls"))]
+compile_error!(
+    "pir-js-runtime: features `tls-native` and `tls-rustls` are mutually \
+     exclusive. Enable exactly one; `pir-core` forwards its own choice here."
+);
+#[cfg(not(any(feature = "tls-native", feature = "tls-rustls")))]
+compile_error!(
+    "pir-js-runtime: no TLS backend selected. Enable exactly one of \
+     `tls-native` (default) or `tls-rustls`; `pir-core` forwards its choice."
+);
+
 pub mod diagnostics;
 pub mod event_coverage;
 pub mod host_seams;

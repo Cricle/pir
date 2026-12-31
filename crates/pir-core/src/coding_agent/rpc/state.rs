@@ -699,7 +699,17 @@ impl RpcServerState {
                 )?
             }
         };
-        let mut manager = crate::coding_agent::session_resolve::open_session_tail_first(&path)?;
+        let mut manager = crate::coding_agent::session_resolve::open_session_tail_first_with(
+            &path,
+            // A resumed session keeps writing into the host's CUSTOM session
+            // directory: the RPC `fork {entryId}` branches through the
+            // manager's own storage dir, which without this derives the
+            // header cwd's global store.
+            crate::coding_agent::session_resolve::session_storage_dir_for_open(
+                &self.session_dir,
+                &current_cwd_string(),
+            ),
+        )?;
         manager.ensure_exclusive_writer()?;
         // Upstream `assertSessionCwdExists` (session-cwd.ts:54-59): a stored
         // cwd that no longer exists is a hard error for the headless RPC host.
@@ -736,23 +746,6 @@ impl RpcServerState {
         // before the manager is moved into the factory.
         let session_cwd = session.as_ref().map(|manager| manager.cwd().to_owned());
         let agent_session = (self.factory)(session).map_err(|error| error.to_string())?;
-        // Release the prompt claim on the session's idle edge, BEFORE the
-        // `agent_settled` line is forwarded below. `agent_end` is emitted
-        // while the run is still settling; a client that reacts to it may
-        // send the next prompt immediately, and the claim must be free by the
-        // time the terminal session event reaches that client. The run-task
-        // guard remains the fallback for a run that fails before settling.
-        {
-            let prompt_claim = Arc::clone(&self.prompt_claim);
-            agent_session.on_session_event(Arc::new(move |event| {
-                if matches!(
-                    event,
-                    crate::agent_session::SessionEvent::AgentSettled { .. }
-                ) {
-                    prompt_claim.store(false, Ordering::SeqCst);
-                }
-            }));
-        }
         // Session-event → stdout bridge: a bounded std channel (blocking send
         // = backpressure, mirroring the prompt event bridge) feeds a
         // forwarder thread that awaits the bounded stdout channel. The
@@ -775,22 +768,28 @@ impl RpcServerState {
             .session_event_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&line_tx));
-        let weak_line_tx = Arc::downgrade(&line_tx);
-        agent_session.on_session_event(Arc::new(move |event| {
-            let Some(line_tx) = weak_line_tx.upgrade() else {
-                return;
-            };
-            let line = session_event_wire(&event);
-            if line_tx.send(line).is_err() {
-                // The forwarder is gone (writer died): drop further events.
-            }
-        }));
-        // Host-level shutdown (`ctx.shutdown`, upstream `shutdownHandler` +
-        // `checkShutdownRequested` at `agent_settled`, rpc-mode.ts:345-358):
-        // the session consumer recorded the request during the settling run,
-        // so wake the serve loop once the run is over. The request never
-        // aborts the run; the loop exits through the normal teardown.
+        // ONE subscriber owns the RPC host's three session-event duties, so
+        // the fan-out hands this handler the moved event instead of deep-
+        // cloning it for two extra `All` watchers that only match
+        // `AgentSettled`:
+        //   1. release the prompt claim on the idle edge, BEFORE the
+        //      `agent_settled` line is forwarded below. `agent_end` is
+        //      emitted while the run is still settling; a client that reacts
+        //      to it may send the next prompt immediately, and the claim must
+        //      be free by the time the terminal session event reaches that
+        //      client. The run-task guard remains the fallback for a run that
+        //      fails before settling;
+        //   2. forward the event to stdout;
+        //   3. AFTER forwarding, check the host-level shutdown request
+        //      (`ctx.shutdown`, upstream `shutdownHandler` +
+        //      `checkShutdownRequested` at `agent_settled`, rpc-mode.ts:
+        //      345-358): the session consumer recorded the request during the
+        //      settling run, so wake the serve loop once the run is over. The
+        //      request never aborts the run; the loop exits through the
+        //      normal teardown.
         {
+            let prompt_claim = Arc::clone(&self.prompt_claim);
+            let weak_line_tx = Arc::downgrade(&line_tx);
             // `Weak`: this handler lives in the session's own subscriber
             // list, so a strong handle would be a reference cycle and keep
             // the session (and its event-forwarder thread, which holds an
@@ -800,10 +799,20 @@ impl RpcServerState {
             let shutdown_session = Arc::downgrade(&agent_session);
             let shutdown_signal = Arc::clone(&self.shutdown_signal);
             agent_session.on_session_event(Arc::new(move |event| {
-                if matches!(
-                    event,
+                let settled = matches!(
+                    &event,
                     crate::agent_session::SessionEvent::AgentSettled { .. }
-                ) {
+                );
+                if settled {
+                    prompt_claim.store(false, Ordering::SeqCst);
+                }
+                if let Some(line_tx) = weak_line_tx.upgrade() {
+                    let line = session_event_wire(&event);
+                    if line_tx.send(line).is_err() {
+                        // The forwarder is gone (writer died): drop further events.
+                    }
+                }
+                if settled {
                     if let Some(session) = shutdown_session.upgrade() {
                         if take_session_shutdown_request(&session) {
                             shutdown_signal.notify_one();
@@ -1881,21 +1890,37 @@ impl RpcServerState {
         // clone to `to_value`, which this command — polled by clients with
         // `since` — paid per call. The header filter and the JSON bytes are
         // the same (r2b per-worker row R6).
-        let mut entries: Vec<Value> = manager
+        // Resolve `since` on the entry metadata BEFORE serializing: with a cursor,
+        // only the entries after it are needed. Then move the serialized
+        // values into the response map (a `json!` wrapper deep-clones the
+        // whole Vec<Value>).
+        let resident: Vec<_> = manager
             .resident_entries()
             .iter()
             .filter(|entry| !entry.is_header())
+            .collect();
+        let skip = if let Some(since) = value.get("since").and_then(Value::as_str) {
+            let index = resident
+                .iter()
+                .position(|entry| entry.id() == Some(since))
+                .ok_or_else(|| format!("Entry not found: {since}"))?;
+            index + 1
+        } else {
+            0
+        };
+        let entries: Vec<Value> = resident
+            .into_iter()
+            .skip(skip)
             .filter_map(|entry| serde_json::to_value(&**entry).ok())
             .collect();
-        if let Some(since) = value.get("since").and_then(Value::as_str) {
-            let index = entries
-                .iter()
-                .position(|entry| entry.get("id").and_then(Value::as_str) == Some(since))
-                .ok_or_else(|| format!("Entry not found: {since}"))?;
-            entries.drain(..=index);
-        }
         let leaf = manager.leaf_id().map(str::to_owned);
-        Ok(Some(json!({ "entries": entries, "leafId": leaf })))
+        let mut data = serde_json::Map::new();
+        data.insert(String::from("entries"), Value::Array(entries));
+        data.insert(
+            String::from("leafId"),
+            leaf.map_or(Value::Null, Value::String),
+        );
+        Ok(Some(Value::Object(data)))
     }
 
     pub(super) async fn handle_get_tree(&self) -> CommandOutcome {
@@ -1968,59 +1993,44 @@ impl RpcServerState {
         // The read covers the resident entries: widen a paged session so the
         // client receives the whole conversation.
         ensure_full_session(&session).await?;
-        match value.get("view").and_then(Value::as_str).unwrap_or("full") {
-            "full" => Ok(Some(
-                json!({ "messages": session.full_messages_json().await }),
-            )),
-            "llm" => Ok(Some(json!({ "messages": session.transcript_json().await }))),
-            other => Err(format!(
-                "invalid 'view' value: {other} (expected \"full\" or \"llm\")"
-            )),
-        }
+        let messages = match value.get("view").and_then(Value::as_str).unwrap_or("full") {
+            "full" => session.full_messages_json().await,
+            "llm" => session.transcript_json().await,
+            other => {
+                return Err(format!(
+                    "invalid 'view' value: {other} (expected \"full\" or \"llm\")"
+                ))
+            }
+        };
+        // Move the array into the response; `json!` would deep-clone it.
+        let mut data = serde_json::Map::new();
+        data.insert(String::from("messages"), Value::Array(messages));
+        Ok(Some(Value::Object(data)))
     }
 
-    /// Upstream `getUserMessagesForForking`: the user text messages on the
-    /// current branch, each as `{ entryId, text }`.
+    /// Upstream `getUserMessagesForForking`: the user text messages of the
+    /// whole session's RAW entries, each as `{ entryId, text }`.
     ///
     /// Walks the RAW entry list, like upstream
     /// (`agent-session.ts:4378-4397`: `sessionManager.getEntries()` →
     /// `entry.type === "message"` → `entry.message.role === "user"`). The
     /// projected context is the wrong source here: after a compaction it
     /// starts at the cut point, so every user turn the summary replaced
-    /// silently stopped being a fork point (PIR-BIN-139).
+    /// silently stopped being a fork point (PIR-BIN-139). The walk itself is
+    /// shared with the phone passthrough
+    /// (`crate::agent_session::fork_messages`) so both hosts answer the same
+    /// list.
     pub(super) async fn handle_get_fork_messages(&self) -> CommandOutcome {
         let session = self.attached()?;
         // The branch covers the whole session, not just its tail window.
         ensure_full_session(&session).await?;
         let messages = session
-            .with_session_manager(|sm| {
-                sm.resident_entries()
-                    .iter()
-                    .filter_map(|entry| {
-                        let crate::session_manager::FileEntry::Message(message) = &**entry else {
-                            return None;
-                        };
-                        let Message::User(user) = Message::from(message.message.clone()) else {
-                            return None;
-                        };
-                        let text = user
-                            .content
-                            .iter()
-                            .filter_map(|block| match block {
-                                ContentBlock::Text(text) => Some(text.text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        // Upstream keeps only entries with non-empty text
-                        // (`if (text)`).
-                        (!text.is_empty()).then(|| json!({ "entryId": message.id, "text": text }))
-                    })
-                    .collect::<Vec<Value>>()
-            })
+            .with_session_manager(|sm| crate::agent_session::fork_messages(sm))
             .await
             .unwrap_or_default();
-        Ok(Some(json!({ "messages": messages })))
+        let mut data = serde_json::Map::new();
+        data.insert(String::from("messages"), Value::Array(messages));
+        Ok(Some(Value::Object(data)))
     }
 
     /// Upstream `get_commands`: extension commands from the attached session's

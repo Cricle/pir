@@ -12,8 +12,38 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// path stops re-reading and re-parsing the file for every HTTP client.
 struct GlobalSettingsCache {
     agent_dir: PathBuf,
+    /// The project scope the snapshot was parsed for (`<cwd>/.pi`).
+    ///
+    /// The loaded snapshot depends on the working directory — the project
+    /// scope path is derived from it and the manager records the cwd — so a
+    /// process that changes directory must not hit an entry parsed for the
+    /// previous one. Keying on the agent dir + file stamp alone did exactly
+    /// that.
+    project_dir: PathBuf,
     stamp: Option<FileStamp>,
     settings: Settings,
+}
+
+/// Test-only count of actual parses, proving the steady-state stamp hit still
+/// short-circuits and that a cwd change misses.
+#[cfg(test)]
+static CACHE_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Drop the cached snapshot (and the parse counter) so a test starts clean.
+#[doc(hidden)]
+pub fn clear_global_settings_cache_for_tests() {
+    *global_settings_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    #[cfg(test)]
+    CACHE_PARSES.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Parses performed by [`cached_global_settings`] in this process (tests).
+#[doc(hidden)]
+#[cfg(test)]
+pub fn global_settings_cache_parses_for_tests() -> usize {
+    CACHE_PARSES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn global_settings_cache() -> &'static Mutex<Option<GlobalSettingsCache>> {
@@ -24,23 +54,30 @@ fn global_settings_cache() -> &'static Mutex<Option<GlobalSettingsCache>> {
 /// The global-scope settings snapshot, cached by file stamp. Global-only and
 /// trust-independent, matching [`current_http_proxy`]'s contract.
 fn cached_global_settings(agent_dir: &Path, cwd: &Path) -> Settings {
+    let project_dir = cwd.join(".pi");
     let stamp = file_stamp(&agent_dir.join("settings.json"));
     {
         let cache = global_settings_cache()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = cache.as_ref() {
-            if entry.agent_dir == agent_dir && entry.stamp == stamp {
+            if entry.agent_dir == agent_dir
+                && entry.project_dir == project_dir
+                && entry.stamp == stamp
+            {
                 return entry.settings.clone();
             }
         }
     }
-    let manager = SettingsManager::load(agent_dir, &cwd.join(".pi"), cwd, false);
+    let manager = SettingsManager::load(agent_dir, &project_dir, cwd, false);
     let settings = manager.settings.clone();
+    #[cfg(test)]
+    CACHE_PARSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *global_settings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(GlobalSettingsCache {
         agent_dir: agent_dir.to_path_buf(),
+        project_dir,
         stamp,
         settings: settings.clone(),
     });
@@ -121,13 +158,19 @@ impl Default for ShellPrefs {
 }
 
 impl ShellPrefs {
-    /// The effective `tools.commandTimeoutMs` cap. Unset means no default
-    /// timeout (upstream pi semantics); `Some(0)` disables it explicitly and
-    /// `Some(ms)` sets the cap. An explicit per-call `timeout` always wins.
+    /// The effective `tools.commandTimeoutMs` cap. Unset applies the pir
+    /// default ([`DEFAULT_COMMAND_TIMEOUT_MS`], a deliberate deviation from
+    /// upstream's no-default-timeout: a harness that kills a run at its own
+    /// ceiling otherwise loses the whole run to one hung command — measured,
+    /// a recursive `grep -rn` over the repo root ran 29 minutes with no
+    /// deadline and only an external taskkill stopped it); `Some(0)` disables
+    /// it explicitly (upstream semantics) and `Some(ms)` sets the cap. An
+    /// explicit per-call `timeout` always wins.
     pub fn command_timeout(&self) -> Option<std::time::Duration> {
         match self.command_timeout_ms {
-            None | Some(0) => None,
+            Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
+            None => Some(std::time::Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS)),
         }
     }
 
@@ -310,4 +353,57 @@ pub fn expand_tilde_in_pattern(pattern: &str, home: Option<&Path>) -> String {
             .into_owned();
     }
     pattern.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cached snapshot is parsed for ONE working directory: a process that
+    /// changes directory must not read a snapshot whose project scope came
+    /// from the previous cwd, while a repeated read of the same cwd keeps the
+    /// stamp fast path (no re-parse).
+    #[test]
+    fn the_global_snapshot_is_not_shared_across_working_directories() {
+        static GUARD: Mutex<()> = Mutex::new(());
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "pir-settings-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let agent = root.join("agent");
+        let project_a = root.join("proj-a");
+        let project_b = root.join("proj-b");
+        for dir in [&agent, &project_a, &project_b] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+        std::fs::write(agent.join("settings.json"), "{}").expect("global settings");
+
+        clear_global_settings_cache_for_tests();
+        let _ = cached_global_settings(&agent, &project_a);
+        assert_eq!(global_settings_cache_parses_for_tests(), 1);
+
+        // Same cwd: the stamp hit answers without a parse.
+        let _ = cached_global_settings(&agent, &project_a);
+        assert_eq!(
+            global_settings_cache_parses_for_tests(),
+            1,
+            "a repeated read of the same cwd must keep the fast path"
+        );
+
+        // Different cwd, same agent dir: the snapshot is NOT reusable.
+        let _ = cached_global_settings(&agent, &project_b);
+        assert_eq!(
+            global_settings_cache_parses_for_tests(),
+            2,
+            "a different cwd must re-parse instead of reusing another project's snapshot"
+        );
+
+        clear_global_settings_cache_for_tests();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -132,67 +132,22 @@ pub fn powershell_save_png_script(path: &str) -> String {
 /// non-empty PNG.
 #[cfg(windows)]
 pub(super) fn read_windows_png_image() -> Option<ClipboardImage> {
-    use std::time::{Duration, Instant};
-
     let temp_path =
         std::env::temp_dir().join(format!("pir-clipboard-{}.png", uuid::Uuid::new_v4()));
     let temp_text = temp_path.to_string_lossy().into_owned();
     let result = (|| {
         let script = powershell_save_png_script(&temp_text);
-        let mut command = std::process::Command::new("powershell.exe");
-        command
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        // CREATE_NO_WINDOW: no console flash while Ctrl+V runs on the reader
-        // thread.
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(0x0800_0000);
-        }
-        let mut child = command.spawn().ok()?;
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        };
-        let reader = match std::thread::Builder::new()
-            .name("pir-clipboard-image".to_owned())
-            .spawn(move || {
-                use std::io::Read as _;
-                let mut output = String::new();
-                let mut handle = stdout.take(64 * 1024);
-                handle.read_to_string(&mut output).ok()?;
-                Some(output)
-            }) {
-            Ok(reader) => reader,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-            }
-        };
-        let output = reader.join().ok()??;
-        if !status.success() || output.trim() != "ok" {
+        // One capture helper for every clipboard child process: stdin null,
+        // stdout capped + read on a side thread, stderr null,
+        // `current_dir("/")` (an unwritable cwd must not fail the helper) and
+        // CREATE_NO_WINDOW on Windows. The PNG route used to carry a third
+        // copy of that loop and was missing the cwd rule.
+        let output = crate::clipboard::run_clipboard_capture(
+            "powershell.exe",
+            &["-NoProfile", "-STA", "-Command", script.as_str()],
+            std::time::Duration::from_secs(5),
+        )?;
+        if String::from_utf8_lossy(&output).trim() != "ok" {
             return None;
         }
         let bytes = std::fs::read(&temp_path).ok()?;
@@ -212,8 +167,67 @@ pub(super) fn read_windows_png_image() -> Option<ClipboardImage> {
     let _ = std::fs::remove_file(&temp_path);
     result
 }
-
 #[cfg(not(windows))]
 pub(super) fn read_windows_png_image() -> Option<ClipboardImage> {
     None
+}
+
+/// Whether the clipboard advertises a format [`read_windows_png_image`] can
+/// read: the legacy bitmap formats (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`) that
+/// `System.Windows.Forms.Clipboard::GetImage()` accepts, or the registered
+/// `PNG` payload its `GetData('PNG')` branch handles.
+///
+/// `IsClipboardFormatAvailable` answers from the clipboard's format list
+/// without opening it, so this probe is cheap enough to run on every paste.
+/// It is the gate for the PowerShell retry: spawning `powershell.exe` with
+/// `System.Windows.Forms`/`System.Drawing` costs ~1.7 s on a warm host, and a
+/// text-only clipboard made every plain `alt+v` pay that cost before the text
+/// was inserted. Formats are queried in the same order the retry reads them.
+#[cfg(windows)]
+pub(super) fn clipboard_has_image_format() -> bool {
+    mod format_probe {
+        #![allow(unsafe_code)]
+
+        #[link(name = "user32")]
+        extern "system" {
+            /// `IsClipboardFormatAvailable(format)` (winuser.h): nonzero when
+            /// the clipboard's format list contains `format`. Does NOT open
+            /// the clipboard and never blocks on its owner.
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+            /// `RegisterClipboardFormatW(name)`: the id of the registered
+            /// format `name`, creating it if needed (0 on failure).
+            fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        }
+
+        /// `CF_BITMAP` — a device-dependent `HBITMAP` handle.
+        const CF_BITMAP: u32 = 2;
+        /// `CF_DIB` — a device-independent bitmap (the common screen-copy
+        /// format).
+        const CF_DIB: u32 = 8;
+        /// `CF_DIBV5` — DIB with the v5 header (alpha-aware copies).
+        const CF_DIBV5: u32 = 17;
+
+        pub(super) fn available() -> bool {
+            // The `PNG` registered format is per-session: ask for its id once;
+            // a host with no such registration (0) cannot hold one.
+            let png = unsafe { RegisterClipboardFormatW(PNG_NAME.as_ptr()) };
+            // `IsClipboardFormatAvailable` is safe to call with any format id
+            // and does not touch a clipboard the caller does not own.
+            let is_available = |format: u32| unsafe { IsClipboardFormatAvailable(format) } != 0;
+            is_available(CF_BITMAP)
+                || is_available(CF_DIB)
+                || is_available(CF_DIBV5)
+                || (png != 0 && is_available(png))
+        }
+
+        /// `"PNG"` as a NUL-terminated UTF-16 literal.
+        const PNG_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+    }
+
+    format_probe::available()
+}
+
+#[cfg(not(windows))]
+pub(super) fn clipboard_has_image_format() -> bool {
+    false
 }

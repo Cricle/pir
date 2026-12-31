@@ -137,6 +137,13 @@ pub struct DeliveryReport {
     /// Files the workers wrote or edited, in first-seen order.
     #[serde(default)]
     pub changed_files: Vec<String>,
+    /// Files a worker CLAIMED in its own delivery text but whose write calls
+    /// were not in the persisted record (a truncated worker row omits them,
+    /// and a worker can write through `bash`). Never rendered as changed:
+    /// prose can describe a plan, not a write, so this is its own
+    /// "not verified" row.
+    #[serde(default)]
+    pub reported_files: Vec<String>,
     /// The last reviewer's verdict and evidence, when a reviewer ran.
     #[serde(default)]
     pub reviewer: Option<ReviewerLine>,
@@ -200,6 +207,25 @@ impl DeliveryReport {
                     "Changed: {} file{} — {}",
                     self.changed_files.len(),
                     if self.changed_files.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    shown
+                ),
+                width,
+            ));
+        }
+        // A worker's own file list is not proof it wrote them: it is rendered
+        // in its own labelled row so the `Changed:` line keeps meaning "the
+        // persisted record shows this write".
+        if !self.reported_files.is_empty() {
+            let shown = summarize_files(&self.reported_files, 6);
+            lines.push(clip(
+                &format!(
+                    "Reported by worker (not verified): {} file{} — {}",
+                    self.reported_files.len(),
+                    if self.reported_files.len() == 1 {
                         ""
                     } else {
                         "s"

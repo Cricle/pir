@@ -18,6 +18,7 @@ use crate::settings::{ApprovalMode, ModeSettings, RouterMode};
 /// [`tool_visible_in_definition`] — the allowlist says it.
 pub const FOREMAN_ALLOWED_TOOLS: &[&str] = &[
     "subagent",
+    "send_to_agent",
     "read",
     "grep",
     "find",
@@ -34,6 +35,8 @@ pub const FOREMAN_ALLOWED_TOOLS: &[&str] = &[
 pub const PLAN_ALLOWED_TOOLS: &[&str] = &[
     "submit_plan",
     "subagent",
+    "send_to_agent",
+    "bash",
     "read",
     "grep",
     "find",
@@ -47,8 +50,14 @@ pub const PLAN_ALLOWED_TOOLS: &[&str] = &[
 /// Hard read-only tool set for plan-mode subagents.
 pub const PLAN_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
 
-/// The tools a **small** lane declares: the upstream four
-/// (`DEFAULT_TOOL_NAMES`) plus discovery.
+/// The tools a **small** lane declares: the upstream core four (`read`,
+/// `bash`, `edit`, `write` — the subset of `DEFAULT_TOOL_NAMES` that predates
+/// the native-`grep` change) plus discovery.
+///
+/// `grep` is deliberately NOT here even though it is now default-declared: a
+/// small task gets the one-file edit surface, and `tool_search` is the way it
+/// reaches the rest. Keeping the set at five entries also holds the lane's
+/// schema budget asserted in `tests/size.rs`.
 ///
 /// `tool_search` is here on purpose, and it is the one non-obvious entry. A
 /// narrowed declaration is only safe if an undeclared tool stays reachable,
@@ -127,12 +136,16 @@ pub fn subagent_agents(input: &Value) -> Vec<&str> {
 
 /// Whether a delegation has at least one non-reviewer (worker) agent.
 pub fn has_worker(agents: &[impl AsRef<str>]) -> bool {
-    agents.iter().any(|agent| agent.as_ref() != "reviewer")
+    agents
+        .iter()
+        .any(|agent| agent.as_ref() != super::DEFAULT_JUDGE_AGENT)
 }
 
 /// Whether a delegation has at least one reviewer agent.
 pub fn has_reviewer(agents: &[impl AsRef<str>]) -> bool {
-    agents.iter().any(|agent| agent.as_ref() == "reviewer")
+    agents
+        .iter()
+        .any(|agent| agent.as_ref() == super::DEFAULT_JUDGE_AGENT)
 }
 
 /// Whether any agent in a delegation is named `name`.
@@ -198,7 +211,13 @@ pub fn scan_subagent_calls(
     last_reviewer: &mut Option<String>,
     last_worker: &mut Option<String>,
 ) {
-    scan_subagent_calls_as(message, generation, last_reviewer, last_worker, "reviewer");
+    scan_subagent_calls_as(
+        message,
+        generation,
+        last_reviewer,
+        last_worker,
+        super::DEFAULT_JUDGE_AGENT,
+    );
 }
 
 /// Stable approval id for a worker delegation input.
@@ -437,7 +456,7 @@ pub const WRITE_CAPABLE_TOOLS: &[&str] = &["write", "edit", "apply_patch"];
 /// `subagent` tool's own default), so nothing is inserted: adding a list here
 /// would override that file.
 pub fn fence_judge_subagent_tools(input: &mut Value, judge_agent: &str) {
-    if judge_agent == "reviewer" {
+    if judge_agent == super::DEFAULT_JUDGE_AGENT {
         force_reviewer_subagent_tools(input);
         return;
     }

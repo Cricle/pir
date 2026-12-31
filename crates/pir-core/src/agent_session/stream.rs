@@ -566,8 +566,9 @@ impl std::fmt::Debug for ProviderApiKey {
 /// instead of dropping" contract: a full queue makes the hook wait on the
 /// handoff, applying backpressure to the provider read loop. The wait is
 /// bounded by [`PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT`]; a worker that stays
-/// wedged past it reports an explicit failure and closes the dispatcher
-/// instead of blocking the provider stream forever.
+/// wedged past it fails the REQUEST (the run settles as aborted, which hosts
+/// see as `agent_settled { aborted: true }`) instead of blocking the provider
+/// stream forever or silently dropping the rest of the request's events.
 const PROVIDER_STREAM_EVENT_BACKLOG_BOUND: usize = 1;
 
 /// Upper bound on ONE `provider_stream_event` dispatch: the bounded mailbox
@@ -662,10 +663,13 @@ struct ProviderStreamEventJob {
 ///   a full queue blocks the handoff under the same bounded dispatch
 ///   deadline) instead of growing an unbounded fire-and-forget backlog;
 /// - the only drops are explicit: pre-handoff abort (upstream's stream is
-///   already stopping, so no later event may reach extensions), a dispatcher
-///   that could not run or stayed wedged past its handoff deadline, and a
-///   dispatcher closed after a real handler timeout — each logs a warning,
-///   never a silent loss.
+///   already stopping, so no later event may reach extensions), and a
+///   dispatcher that could not run at all. Every other failure — a wedged
+///   handler or a handoff that blew the budget — FAILS THE REQUEST visibly
+///   instead of swallowing the rest of the stream: the request's abort signal
+///   is tripped, so the run settles as aborted (`agent_settled { aborted:
+///   true }` on the session-event channel hosts consume, plus an error-level
+///   diagnostic naming the extension timeout). Nothing is dropped silently.
 ///
 /// # Why a thread, not a task
 ///
@@ -680,9 +684,11 @@ struct ProviderStreamEventJob {
 /// [`PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT`] on BOTH sides of the handshake
 /// (the worker's `plugins.emit` future and the hook's ack wait), so a wedged
 /// handler cannot pin the provider stream forever. Whichever side times out
-/// first, the event is counted failed ONCE and the dispatcher closes: later
-/// events are dropped without paying the budget again, so one stuck handler
-/// costs the stream one budget total, not one per event.
+/// first, the event is counted failed ONCE and the REQUEST is failed (see
+/// [`ProviderStreamEventDispatcher::fail_request`]): the run settles as
+/// aborted instead of continuing while later events are dropped, and the
+/// wedged handler is not handed another event, so one stuck handler costs the
+/// stream one budget total, not one per event.
 struct ProviderStreamEventDispatcher {
     plugins: Arc<PluginHost>,
     provider: JsonValue,
@@ -759,12 +765,7 @@ impl ProviderStreamEventDispatcher {
                     let now = std::time::Instant::now();
                     if now >= deadline {
                         self.stats.failed.fetch_add(1, Ordering::Relaxed);
-                        crate::ext_diag!(
-                            "[ext] provider_stream_event handoff timed out after {:?} \
-                             (dispatcher queue full); releasing the provider stream",
-                            provider_stream_event_dispatch_timeout()
-                        );
-                        self.note_unavailable();
+                        self.fail_request("handoff timed out with the dispatcher queue full");
                         return;
                     }
                     std::thread::sleep(std::cmp::min(
@@ -824,24 +825,60 @@ impl ProviderStreamEventDispatcher {
             Ok(true) => {}
             // The worker abandoned a wedged handler and reported the verdict.
             // It did NOT increment `failed` (one count per event): account
-            // for it here and close, so the next event is dropped without
-            // waiting out another dispatch budget.
+            // for it here and FAIL THE REQUEST visibly. The old behavior kept
+            // the turn running while every later event of this request was
+            // dropped, which made an observer extension's loss look like "the
+            // provider sent nothing"; a wedged handler must not silently
+            // swallow the rest of the stream.
             Ok(false) => {
                 self.stats.failed.fetch_add(1, Ordering::Relaxed);
-                self.note_unavailable();
+                self.fail_request("the handler stayed wedged past its dispatch budget");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 self.stats.failed.fetch_add(1, Ordering::Relaxed);
-                crate::ext_diag!(
-                    "[ext] provider_stream_event dispatch timed out after {:?}; releasing the \
-                     provider stream",
-                    provider_stream_event_dispatch_timeout()
-                );
-                self.note_unavailable();
+                self.fail_request("no dispatch ack within the dispatch budget");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 self.note_unavailable();
             }
+        }
+    }
+
+    /// Fail the REQUEST whose stream this hook serves after the dispatcher
+    /// could not deliver an event within its budget.
+    ///
+    /// The hook's contract is blocking dispatch (upstream `await
+    /// runner.emit`), so a handler that blows the budget means this request
+    /// can no longer deliver its `provider_stream_event` sequence. Continuing
+    /// the turn while counting the rest as dropped hid that loss from the
+    /// model, the host and the user. Instead the request's abort signal is
+    /// tripped: the run's `aborted` flag is set, so hosts see
+    /// `agent_settled { aborted: true }` on the session-event channel (the
+    /// same channel RPC/TUI/SDK consumers use) and no later event of the
+    /// request is consumed by the wedged handler. The failure reason is logged
+    /// at error level (never collapse-suppressed) so it names the extension
+    /// timeout rather than looking like a user cancel.
+    ///
+    /// The `print` host builds the hook WITHOUT a signal (it owns run
+    /// cancellation outside this module), so there the failure can only be
+    /// reported: the error-level diagnostic below is the visible signal, and
+    /// the dispatcher stops accepting later events instead of dropping them
+    /// one by one.
+    fn fail_request(&self, stage: &str) {
+        self.closed.store(true, Ordering::Relaxed);
+        crate::ext_diag_fatal!(
+            "[ext] provider_stream_event dispatch failed: {stage} (budget {:?}); failing this \
+             request instead of silently dropping the rest of its provider stream \
+             (events={}, dispatched={}, failed={}, aborted={}, unavailable={})",
+            provider_stream_event_dispatch_timeout(),
+            self.stats.events.load(Ordering::Relaxed),
+            self.stats.dispatched.load(Ordering::Relaxed),
+            self.stats.failed.load(Ordering::Relaxed),
+            self.stats.dropped_aborted.load(Ordering::Relaxed),
+            self.stats.dropped_unavailable.load(Ordering::Relaxed),
+        );
+        if let Some(signal) = &self.signal {
+            signal.abort();
         }
     }
 

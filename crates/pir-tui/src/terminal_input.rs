@@ -734,30 +734,24 @@ pub fn paste_event_data(text: &str) -> String {
 }
 
 /// Decode a handler's replacement chunk into the events the built-in path
-/// consumes. A complete escape sequence is decoded with crossterm's parser
-/// port; plain text becomes one key event per character (so it inserts like
-/// typing). An empty replacement yields no events (consumed).
+/// consumes.
+///
+/// The chunk is reassembled and decoded by the SAME machinery the raw stdin
+/// path uses ([`crate::stdin_buffer::decode_vt_input_bytes`]: one
+/// `StdinBuffer` pass plus the sequence-timeout flush), so a replacement can
+/// never disagree with typed or pasted input. That pins the shapes the editor
+/// relies on: `\r` is Enter, `\n` is ctrl+j (including the LF half of a CRLF,
+/// which this module's former second decoder spelled as a literal newline
+/// key), the other C0 bytes are their control chords, a complete escape
+/// sequence (arrow, function key, mouse report) decodes exactly as it does
+/// from stdin, and a bracketed-paste payload stays one [`Event::Paste`]
+/// instead of leaking its markers as keys. An empty replacement yields no
+/// events (consumed).
 pub fn replacement_events(data: &str) -> Vec<Event> {
     if data.is_empty() {
         return Vec::new();
     }
-    if let Some(events) = crate::stdin_buffer::decode_input_sequence(data.as_bytes()) {
-        if !events.is_empty() {
-            return events;
-        }
-    }
-    data.chars()
-        .map(|c| {
-            let code = match c {
-                '\r' => KeyCode::Enter,
-                '\t' => KeyCode::Tab,
-                '\x1b' => KeyCode::Esc,
-                '\x7f' => KeyCode::Backspace,
-                _ => KeyCode::Char(c),
-            };
-            Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
-        })
-        .collect()
+    crate::stdin_buffer::decode_vt_input_bytes(data.as_bytes())
 }
 
 /// Which bound a handler replacement violates.
@@ -877,5 +871,92 @@ fn control_byte(c: char) -> Option<u8> {
             '_' => Some(0x1f),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod replacement_decode_tests {
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    /// FIX-F25-1: the `Replace` path and the stdin path must agree for every
+    /// newline shape a handler can echo, including the LF half of a CRLF
+    /// (which the former char-loop decoder turned into a literal `Char('\n')`
+    /// — an extra key press the stdin path never produces).
+    #[test]
+    fn replacement_and_stdin_agree_on_newline_shapes() {
+        for data in ["\r\n", "\n", "\r", "a\r\nb\nc", "\r\n\r\n"] {
+            assert_eq!(
+                replacement_events(data),
+                crate::stdin_buffer::decode_vt_input_bytes(data.as_bytes()),
+                "replacement and stdin disagree for {data:?}"
+            );
+        }
+        assert_eq!(
+            replacement_events("\r\n"),
+            vec![
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            ],
+            "CRLF must decode as Enter + ctrl+j, not Enter + a literal newline"
+        );
+        assert_eq!(
+            replacement_events("\n"),
+            vec![key(KeyCode::Char('j'), KeyModifiers::CONTROL)]
+        );
+        assert_eq!(
+            replacement_events("\r"),
+            vec![key(KeyCode::Enter, KeyModifiers::NONE)]
+        );
+        assert!(
+            !replacement_events("\r\n").contains(&key(KeyCode::Char('\n'), KeyModifiers::NONE)),
+            "the literal newline key the old second decoder produced is back"
+        );
+    }
+
+    /// A paste holding both newline shapes stays ONE `Event::Paste` with the
+    /// payload untouched — exactly what the same bytes produce on stdin.
+    #[test]
+    fn replacement_and_stdin_agree_on_a_paste_holding_both_newlines() {
+        let data = "\x1b[200~a\r\nb\nc\x1b[201~";
+        let expected = vec![Event::Paste("a\r\nb\nc".to_owned())];
+        assert_eq!(replacement_events(data), expected);
+        assert_eq!(
+            replacement_events(data),
+            crate::stdin_buffer::decode_vt_input_bytes(data.as_bytes())
+        );
+    }
+
+    /// Complete escape sequences, C0 controls and plain text keep the shapes
+    /// the stdin decoder gives them.
+    #[test]
+    fn replacement_keeps_escape_and_text_shapes() {
+        assert!(replacement_events("").is_empty());
+        assert_eq!(
+            replacement_events("ab"),
+            vec![
+                key(KeyCode::Char('a'), KeyModifiers::NONE),
+                key(KeyCode::Char('b'), KeyModifiers::NONE)
+            ]
+        );
+        assert_eq!(
+            replacement_events("\x1b[A"),
+            vec![key(KeyCode::Up, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            replacement_events("\t"),
+            vec![key(KeyCode::Tab, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            replacement_events("\x7f"),
+            vec![key(KeyCode::Backspace, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            replacement_events("\x1b"),
+            vec![key(KeyCode::Esc, KeyModifiers::NONE)]
+        );
     }
 }

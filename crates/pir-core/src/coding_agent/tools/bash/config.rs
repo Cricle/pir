@@ -107,17 +107,36 @@ pub fn broad_search_violation(command: &str) -> Option<String> {
                 ));
             }
         }
-        // Only bare `/`, `/tmp`, `~`, or the drive root are refused. A
-        // project may legitimately live under `/tmp/<workdir>`; that must not
-        // be confused with a whole-filesystem scan.
+        // Only the whole filesystem, a bare home-wide root, or a drive root
+        // are refused. `/tmp` (and scratch dirs under it — tests, sandboxes
+        // and one-off work live there) is NOT one of them: `cd /tmp` alone
+        // opens no search, so rejecting it was a false positive. The real
+        // protection stays where the scan is expressed: `find /tmp`,
+        // `rg pattern /` and `grep -R foo /home` are still refused above.
         if program == "cd" {
             if let Some(target) = words.get(1).copied() {
                 if matches!(
                     target,
-                    "/" | "/*" | "/**" | "/tmp" | "~" | "$home" | "${home}" | "c:" | "c:/" | "c:\\"
+                    "/" | "/*"
+                        | "/**"
+                        | "~"
+                        | "~/"
+                        | "$home"
+                        | "${home}"
+                        | "$HOME"
+                        | "${HOME}"
+                        | "c:"
+                        | "c:/"
+                        | "c:\\"
+                        | "/home"
+                        | "/home/"
+                        | "/root"
+                        | "/root/"
+                        | "/users"
+                        | "/users/"
                 ) {
                     return Some(
-                        "Refusing to switch to /tmp or / and search for project files. Stay in the current working directory and use relative paths."
+                        "Refusing to switch to the filesystem or home root and search for project files. Stay in the current working directory (or a scratch subdirectory) and use relative paths."
                             .to_owned(),
                     );
                 }
@@ -618,5 +637,46 @@ pub fn apply_command_prefix(prefix: Option<&str>, command: &str) -> String {
     match prefix {
         Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n{command}"),
         _ => command.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::broad_search_violation;
+
+    /// Both directions of the broad-search guard: a SCRATCH directory cwd is
+    /// not a whole-filesystem search, while the roots and the scan forms are
+    /// still refused.
+    #[test]
+    fn scratch_cd_is_allowed_but_wide_scans_are_refused() {
+        for allowed in [
+            "cd /tmp",
+            "cd /tmp && node --test",
+            "cd /tmp/pir-project && rg foo .",
+            "cd /var/tmp/scratch",
+            "cd ~/project && rg foo",
+        ] {
+            assert!(
+                broad_search_violation(allowed).is_none(),
+                "false positive for {allowed:?}"
+            );
+        }
+        for refused in [
+            "find / -name '*.log'",
+            "rg pattern /",
+            "grep -R foo /tmp",
+            "find /tmp -name '*.log'",
+            "cd /",
+            "cd ~",
+            "cd $HOME",
+            "cd /home && find . -name x",
+            "cd /root",
+            "cd /* && ls",
+        ] {
+            assert!(
+                broad_search_violation(refused).is_some(),
+                "the guard must still refuse {refused:?}"
+            );
+        }
     }
 }

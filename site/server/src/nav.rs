@@ -10,11 +10,22 @@
 //! does not exist yet), every `.md` in the two trees is still listed under one
 //! fallback group, so a broken parse costs the grouping, never the pages.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Group {
     pub title: String,
     pub slugs: Vec<String>,
+}
+
+/// The files [`groups`] parses, in its own precedence order: the language's own
+/// index first, the legacy flat index second. Both are named whether or not
+/// they exist on disk, so the docs index can stamp them — a **new** page is
+/// announced by a change to one of these files, never by a page stamp.
+pub fn index_paths(docs_dir: &Path, lang: &str) -> [PathBuf; 2] {
+    [
+        docs_dir.join(lang).join("README.md"),
+        docs_dir.join("README.md"),
+    ]
 }
 
 /// `[name](cli.md)` → `Some("cli")`; anything with a path (`../README.md`) or
@@ -53,11 +64,7 @@ fn first_link(cell: &str) -> Option<&str> {
 /// Navigation for one language: its own index first, the legacy flat index
 /// second, and a filesystem listing as the last resort.
 pub fn groups(docs_dir: &Path, lang: &str) -> Vec<Group> {
-    let candidates = [
-        docs_dir.join(lang).join("README.md"),
-        docs_dir.join("README.md"),
-    ];
-    for index in candidates {
+    for index in index_paths(docs_dir, lang) {
         let parsed = std::fs::read_to_string(index)
             .ok()
             .map(|source| parse(&source))

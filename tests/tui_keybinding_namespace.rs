@@ -7,8 +7,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use pir::tui::keybindings::{
-    parse_key, tui_default_keys_for, tui_keybinding_definition, Keybindings, TuiAction,
-    TUI_KEYBINDING_DEFINITIONS,
+    parse_key, tui_default_keys_for, tui_keybinding_definition, DiagnosticKind, Keybindings,
+    ResolveSource, TuiAction, KEYMAP_DEFINITIONS, TUI_KEYBINDING_DEFINITIONS,
 };
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -257,11 +257,15 @@ fn default_dispatch_equivalent_to_upstream_id_defaults() {
     assert!(kb.matches_id("tui.select.confirm", &event));
     assert!(kb.matches_id("tui.input.submit", &event));
     assert!(kb.matches_id("tui.select.cancel", &key(KeyCode::Esc, KeyModifiers::NONE)));
-    // Empty upstream history defaults: registered, but no default chord.
+    // History is a real editor binding in the unified registry (alt+up/down);
+    // `app.message.dequeue` moved to alt+q so the two no longer collide.
     assert!(kb
         .keys_for_id("tui.editor.historyPrevious")
-        .is_some_and(|combos| combos.is_empty()));
-    assert!(!kb.matches_id("tui.editor.historyPrevious", &event));
+        .is_some_and(|combos| !combos.is_empty()));
+    assert!(kb.matches_id(
+        "tui.editor.historyPrevious",
+        &key(KeyCode::Up, KeyModifiers::ALT)
+    ));
 }
 
 #[test]
@@ -345,7 +349,10 @@ fn unowned_ids_ignored_and_unwired_ids_queryable_per_id() {
         "tui.editor.yank",
         &key(KeyCode::Char('y'), KeyModifiers::CONTROL)
     ));
-    assert!(kb.keys_for_id("tui.altScreen.top").is_none());
+    // The alt-screen viewport family is part of the unified registry now.
+    assert!(kb
+        .keys_for_id("tui.altScreen.top")
+        .is_some_and(|combos| !combos.is_empty()));
     // Registered but unwired: stored per id, no action is disturbed.
     let ctrl_q = key(KeyCode::Char('q'), KeyModifiers::CONTROL);
     assert!(kb.matches_id("tui.editor.cursorLeft", &ctrl_q));
@@ -369,6 +376,132 @@ fn unowned_ids_ignored_and_unwired_ids_queryable_per_id() {
             action.name()
         );
     }
+}
+
+/// Every id the schema publishes must accept a settings override. This is the
+/// acceptance contract between `KEYMAP_DEFINITIONS`, `/keys` and the loader:
+/// the loader used to gate on three frozen legacy tables, so canonical ids
+/// such as `tui.autocomplete.close` were advertised and silently ignored.
+#[test]
+fn every_registry_id_accepts_a_settings_override() {
+    for definition in KEYMAP_DEFINITIONS {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            definition.id.to_owned(),
+            serde_json::Value::String("f1".to_owned()),
+        );
+        let kb = Keybindings::from_settings(Some(&serde_json::Value::Object(settings)))
+            .expect("valid object");
+        let binding = kb
+            .keymap_binding(definition.id)
+            .unwrap_or_else(|| panic!("`{}` must resolve", definition.id));
+        assert_eq!(
+            binding.source,
+            ResolveSource::User,
+            "`{}` must accept a settings override",
+            definition.id
+        );
+        assert_eq!(
+            binding.chords.len(),
+            1,
+            "`{}` must keep the single override chord",
+            definition.id
+        );
+        assert_eq!(
+            binding.chords[0].canonical_text(),
+            "f1",
+            "`{}` must resolve the override chord `f1`",
+            definition.id
+        );
+    }
+}
+
+/// The settings/file loader must accept exactly the shared grammar (the one
+/// the schema, plugin registration and event matching use). These spellings
+/// used to be filtered out by the second `parse_key` grammar.
+#[test]
+fn settings_accept_the_shared_chord_grammar() {
+    for (spec, expected) in [
+        ("pgup", "pageup"),
+        ("+", "+"),
+        ("ctrl++", "ctrl++"),
+        ("PageUp", "pageup"),
+        ("return", "enter"),
+    ] {
+        let settings = serde_json::json!({ "tui.editor.pageUp": spec });
+        let kb = Keybindings::from_settings(Some(&settings)).expect("valid object");
+        assert_eq!(
+            kb.key_text_for("tui.editor.pageUp"),
+            expected,
+            "`{spec}` must survive the settings loader"
+        );
+    }
+}
+
+/// Camel-case aliases resolve for ids that have no `TuiAction` (select,
+/// cursor, …), and the canonical id still wins when both are present.
+#[test]
+fn legacy_aliases_accept_overrides_and_canonical_wins() {
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "selectCancel": "f1",
+        "cursorUp": "f2",
+        "tui.editor.cursorUp": "f3"
+    })))
+    .expect("valid object");
+    assert_eq!(kb.key_text_for("tui.select.cancel"), "f1");
+    assert_eq!(kb.key_text_for("tui.editor.cursorUp"), "f3");
+}
+
+/// A display-only id (no TUI handler) resolves its override but reports why it
+/// cannot work instead of dropping the entry silently.
+#[test]
+fn display_only_override_is_diagnosed() {
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "tui.input.copy": "f1"
+    })))
+    .expect("valid object");
+    assert_eq!(
+        kb.keymap_binding("tui.input.copy").map(|b| b.source),
+        Some(ResolveSource::User)
+    );
+    assert!(
+        kb.diagnostics().iter().any(
+            |diagnostic| diagnostic.kind == DiagnosticKind::UnsupportedId
+                && diagnostic.id.as_deref() == Some("tui.input.copy")
+        ),
+        "expected an unsupported-id diagnostic, got {:?}",
+        kb.diagnostics()
+    );
+}
+
+/// Load-time problems reach `/keys check` instead of disappearing before the
+/// snapshot: an unknown id is diagnosed by the resolver, an invalid chord by
+/// the shared parser.
+#[test]
+fn unknown_and_invalid_settings_entries_are_diagnosed() {
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "tui.no.such.id": "f1",
+        "tui.input.submit": "ctrl+ctrl+x"
+    })))
+    .expect("valid object");
+    assert!(
+        kb.diagnostics().iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::UnknownId
+                && diagnostic.id.as_deref() == Some("tui.no.such.id")
+        }),
+        "unknown ids must be diagnosed: {:?}",
+        kb.diagnostics()
+    );
+    assert!(
+        kb.diagnostics().iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::InvalidChord
+                && diagnostic.id.as_deref() == Some("tui.input.submit")
+        }),
+        "invalid chords must be diagnosed: {:?}",
+        kb.diagnostics()
+    );
+    // A typo must not unbind the default.
+    assert!(kb.matches(TuiAction::Submit, &key(KeyCode::Enter, KeyModifiers::NONE)));
 }
 
 /// Same key-sequence guarantee as the suites contract: with no settings and
@@ -510,4 +643,263 @@ fn the_tool_output_pager_is_bound_to_alt_o_and_its_alias() {
     assert!(kb.matches(TuiAction::ToolExpand, &ctrl_o));
     assert!(!kb.matches(TuiAction::ToolOutput, &ctrl_o));
     assert_eq!(TuiAction::ToolOutput.name(), "toolOutput");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2d: scope-aware dispatch
+//
+// `handle_key` no longer walks a `matches` if-chain: it builds the active
+// surface's scope chain, resolves ONE binding id and matches on it. These
+// tests drive the REAL routing helpers (`editor_dispatch`,
+// `dialog_key_from_event`) so a test cannot pass while the live path uses a
+// different rule.
+// ---------------------------------------------------------------------------
+
+use pir::tui::keybindings::{BindingKind, KeyContext, KeyScope, SelectKey};
+use pir::tui::terminal::{
+    editor_dispatch, editor_key_binding, EDITOR_BINDING_IDS, EDITOR_PATH_DELEGATED_IDS,
+};
+
+/// [`key`] from a chord spec.
+fn event_for(chord: &str) -> KeyEvent {
+    let combo = parse_key(chord).unwrap_or_else(|| panic!("chord {chord:?} must parse"));
+    key(combo.code, modifiers_of(&combo))
+}
+
+/// The editor dispatch table covers every registered id the editor path can
+/// resolve — a registered editor/global chord can never lose its handler
+/// silently — and every entry is a real registry id.
+#[test]
+fn the_editor_dispatch_table_covers_every_editor_and_global_id() {
+    let mut missing: Vec<&str> = Vec::new();
+    for definition in KEYMAP_DEFINITIONS {
+        if definition.kind == BindingKind::DisplayOnly {
+            continue;
+        }
+        let in_scope = definition
+            .scopes
+            .iter()
+            .any(|scope| matches!(scope, KeyScope::Editor | KeyScope::Global));
+        if !in_scope {
+            continue;
+        }
+        if EDITOR_BINDING_IDS.contains(&definition.id)
+            || EDITOR_PATH_DELEGATED_IDS.contains(&definition.id)
+        {
+            continue;
+        }
+        missing.push(definition.id);
+    }
+    assert!(
+        missing.is_empty(),
+        "editor-path ids without a dispatch arm: {missing:?}"
+    );
+    for id in EDITOR_BINDING_IDS
+        .iter()
+        .chain(EDITOR_PATH_DELEGATED_IDS.iter())
+    {
+        assert!(
+            KEYMAP_DEFINITIONS
+                .iter()
+                .any(|definition| definition.id == *id),
+            "{id} is not a registered keybinding id"
+        );
+    }
+}
+
+/// Every default chord of every editor/global id resolves back to its OWN id
+/// through the scope-aware lookup and the dispatch helper `handle_key` uses.
+#[test]
+fn every_editor_default_chord_resolves_to_its_dispatch_id() {
+    let kb = Keybindings::new();
+    for definition in KEYMAP_DEFINITIONS {
+        if definition.kind == BindingKind::DisplayOnly {
+            continue;
+        }
+        let in_scope = definition
+            .scopes
+            .iter()
+            .any(|scope| matches!(scope, KeyScope::Editor | KeyScope::Global));
+        if !in_scope || EDITOR_PATH_DELEGATED_IDS.contains(&definition.id) {
+            continue;
+        }
+        let chords = kb
+            .keys_for_id(definition.id)
+            .unwrap_or_else(|| panic!("{} must resolve", definition.id));
+        for combo in chords {
+            let event = key(combo.code, modifiers_of(&combo));
+            assert_eq!(
+                kb.lookup(KeyScope::Editor, &event),
+                Some(definition.id),
+                "{} must win for its own default chord",
+                definition.id
+            );
+            assert_eq!(
+                editor_dispatch(&kb, KeyContext::editor(), &event),
+                Some(definition.id),
+                "{} must dispatch through the editor table",
+                definition.id
+            );
+        }
+    }
+}
+
+/// The autocomplete popup sits ABOVE the editor: the same arrows and Enter
+/// resolve to the generic selection ids there, while the editor keeps its own
+/// meanings with the popup closed.
+#[test]
+fn the_autocomplete_chain_puts_the_select_ids_above_the_editor() {
+    let kb = Keybindings::new();
+    let popup = KeyContext::editor().with_autocomplete(true);
+    assert_eq!(popup.lookup(&kb, &event_for("up")), Some("tui.select.up"));
+    assert_eq!(
+        popup.lookup(&kb, &event_for("down")),
+        Some("tui.select.down")
+    );
+    assert_eq!(
+        popup.lookup(&kb, &event_for("enter")),
+        Some("tui.select.confirm")
+    );
+    assert_eq!(
+        popup.lookup(&kb, &event_for("escape")),
+        Some("tui.autocomplete.close")
+    );
+    assert_eq!(popup.lookup(&kb, &event_for("tab")), Some("tui.input.tab"));
+    // Closed popup: the editor's own ids.
+    assert_eq!(
+        editor_key_binding(&kb, &event_for("up")),
+        Some("tui.editor.cursorUp")
+    );
+    assert_eq!(
+        editor_key_binding(&kb, &event_for("enter")),
+        Some("tui.input.submit")
+    );
+    assert_eq!(
+        editor_key_binding(&kb, &event_for("escape")),
+        Some("app.interrupt")
+    );
+}
+
+/// Dialog Enter resolves to `tui.select.confirm`; rebinding that id really
+/// moves the list confirm (a text dialog keeps its own Enter-submit).
+#[test]
+fn dialog_enter_resolves_to_select_confirm_and_a_rebind_moves_it() {
+    use pir::tui::dialogs::{dialog_key_from_event, DialogKey};
+
+    let dialog_chain = KeyContext::editor().with_dialog(true).scope_chain();
+    let kb = Keybindings::new();
+    let enter = event_for("enter");
+    assert_eq!(
+        kb.lookup_chain(dialog_chain, &enter),
+        Some("tui.select.confirm")
+    );
+    assert_eq!(
+        kb.select_action(dialog_chain, &enter),
+        Some(SelectKey::Confirm)
+    );
+    assert_eq!(
+        dialog_key_from_event(&kb, &enter, true),
+        Some(DialogKey::Enter)
+    );
+    assert_eq!(
+        dialog_key_from_event(&kb, &event_for("escape"), true),
+        Some(DialogKey::Esc)
+    );
+    assert_eq!(
+        dialog_key_from_event(&kb, &event_for("ctrl+c"), true),
+        Some(DialogKey::Esc)
+    );
+
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "tui.select.confirm": "ctrl+n"
+    })))
+    .expect("valid object");
+    let ctrl_n = event_for("ctrl+n");
+    assert_eq!(
+        kb.lookup_chain(dialog_chain, &ctrl_n),
+        Some("tui.select.confirm")
+    );
+    assert_eq!(
+        dialog_key_from_event(&kb, &ctrl_n, true),
+        Some(DialogKey::Enter)
+    );
+    // The replaced default no longer confirms a LIST body...
+    assert_eq!(kb.select_action(dialog_chain, &enter), None);
+    assert_eq!(dialog_key_from_event(&kb, &enter, true), None);
+    // ...while a text dialog's editor keeps its Enter-submit, and the editor
+    // itself still submits.
+    assert_eq!(
+        dialog_key_from_event(&kb, &enter, false),
+        Some(DialogKey::Enter)
+    );
+    assert_eq!(
+        editor_dispatch(&kb, KeyContext::editor(), &enter),
+        Some("tui.input.submit")
+    );
+}
+
+/// `ctrl+tab` / `ctrl+shift+tab` are the registered `app.session.nextTab` /
+/// `prevTab` ids (BackTab normalizes to shift+tab), dispatched by the editor
+/// path like every other binding.
+#[test]
+fn session_tab_chords_dispatch_the_tab_ids() {
+    let kb = Keybindings::new();
+    let next = key(KeyCode::Tab, KeyModifiers::CONTROL);
+    let prev = key(KeyCode::Tab, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+    let prev_backtab = key(KeyCode::BackTab, KeyModifiers::CONTROL);
+    assert_eq!(editor_key_binding(&kb, &next), Some("app.session.nextTab"));
+    assert_eq!(editor_key_binding(&kb, &prev), Some("app.session.prevTab"));
+    // Terminals report ctrl+shift+tab as BackTab: the lenient pass still
+    // resolves it to the same id.
+    assert_eq!(
+        editor_key_binding(&kb, &prev_backtab),
+        Some("app.session.prevTab")
+    );
+    // Plain Tab stays the editor's completion key.
+    assert_eq!(
+        editor_key_binding(&kb, &key(KeyCode::Tab, KeyModifiers::NONE)),
+        Some("tui.input.tab")
+    );
+
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "app.session.nextTab": "f7",
+        "app.session.prevTab": "f8"
+    })))
+    .expect("valid object");
+    assert_eq!(
+        editor_key_binding(&kb, &key(KeyCode::F(7), KeyModifiers::NONE)),
+        Some("app.session.nextTab")
+    );
+    assert_eq!(
+        editor_key_binding(&kb, &key(KeyCode::F(8), KeyModifiers::NONE)),
+        Some("app.session.prevTab")
+    );
+    assert_ne!(editor_key_binding(&kb, &next), Some("app.session.nextTab"));
+}
+
+/// `shift+backspace` / `shift+delete` are registered DEFAULTS of the delete
+/// ids, not hardcoded aliases: rebinding the id moves both spellings.
+#[test]
+fn shift_delete_spellings_are_defaults_of_the_delete_ids() {
+    let kb = Keybindings::new();
+    assert!(kb.matches_id(
+        "tui.editor.deleteCharBackward",
+        &event_for("shift+backspace")
+    ));
+    assert!(kb.matches_id("tui.editor.deleteCharForward", &event_for("shift+delete")));
+    let kb = Keybindings::from_settings(Some(&serde_json::json!({
+        "tui.editor.deleteCharBackward": "f9",
+        "tui.editor.deleteCharForward": "f10"
+    })))
+    .expect("valid object");
+    assert_eq!(
+        editor_key_binding(&kb, &key(KeyCode::F(9), KeyModifiers::NONE)),
+        Some("tui.editor.deleteCharBackward")
+    );
+    assert!(!kb.matches_id(
+        "tui.editor.deleteCharBackward",
+        &event_for("shift+backspace")
+    ));
+    assert!(!kb.matches_id("tui.editor.deleteCharBackward", &event_for("backspace")));
+    assert!(!kb.matches_id("tui.editor.deleteCharForward", &event_for("shift+delete")));
 }

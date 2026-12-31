@@ -33,6 +33,10 @@ pub struct ForemanApproval {
     pub plan: Option<String>,
     /// The execution verification contract when `kind == "plan"`.
     pub verification: Option<String>,
+    /// The ordered plan steps (the detached decision must hand the resumed
+    /// run the same checklist the live approval does).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<pir_builtin_mode::PlanTask>,
     pub created_at_ms: u64,
 }
 
@@ -72,18 +76,36 @@ pub fn write_running_sidecar(
     Ok(())
 }
 
+/// Whether a finished run's journal says its gate never passed.
+///
+/// Every phase other than `VERIFIED` is a failure of the contract:
+/// `UNVERIFIED`/`REWORK` are the gate's own terminal states, and
+/// `PLANNING`/`DELEGATING`/`REVIEW` mean the run ended before the gate was
+/// reachable — e.g. a foreman that refused to delegate and answered directly
+/// (measured: journal `PLANNING`, exit 0, no report). Treating only
+/// `UNVERIFIED` as failure let both classes report success.
+///
+/// The one exception is a run paused on an approval: it is not finished, so
+/// `foreman run` prints the pause instructions and exits 0.
+fn run_is_unverified(phase: &str, has_pending_approval: bool) -> bool {
+    phase != "VERIFIED" && !has_pending_approval
+}
+
 /// The error message a strict foreman run must report when the journal says
-/// the reviewer gate was exhausted. `None` covers both a verified run and a
-/// run that never wrote a journal (nothing to gate on).
+/// the reviewer/evidence gate never passed. `None` covers a verified run, a
+/// run paused on an approval, and a run that never wrote a journal (nothing to
+/// gate on).
 ///
 /// Foreground `foreman run` and the detached job child (via
 /// `PIR_FOREMAN_STRICT_EXIT`) share this rule so CI sees one exit-code
 /// contract for both launch modes.
 pub fn unverified_exit_error(session_path: &Path) -> Option<String> {
     let status = read_status(session_path)?;
-    (status.phase == "UNVERIFIED").then(|| {
+    run_is_unverified(&status.phase, !status.pending.is_empty()).then(|| {
         format!(
-            "foreman run finished UNVERIFIED (reviewer gate exhausted); see {}",
+            "foreman run finished UNVERIFIED (the verification gate never passed; phase {}); \
+             see {}",
+            status.phase,
             session_path.display()
         )
     })
@@ -117,6 +139,7 @@ pub fn read_status(session_path: &Path) -> Option<ForemanStatus> {
                 kind: record.kind.label().to_owned(),
                 plan: record.plan.clone(),
                 verification: record.verification.as_ref().map(|v| v.display()),
+                tasks: record.tasks.clone(),
                 created_at_ms: record.created_at_ms,
             })
             .collect(),
@@ -195,9 +218,77 @@ pub fn decide_approval(
                     kind: record.kind.label().to_owned(),
                     plan: record.plan.clone(),
                     verification: record.verification.as_ref().map(|v| v.display()),
+                    tasks: record.tasks.clone(),
                     created_at_ms: record.created_at_ms,
                 })
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn journal_with_phase(dir: &Path, name: &str, phase: &str) -> std::path::PathBuf {
+        let session = dir.join(name);
+        let mut journal =
+            pir_builtin_mode::journal::ForemanJournal::open(&session).expect("open journal");
+        journal
+            .append(
+                pir_builtin_mode::journal::JournalEvent::Phase {
+                    phase: phase.to_owned(),
+                },
+                true,
+            )
+            .expect("append phase");
+        session
+    }
+
+    /// V5-001: a journal that ended at the gate's open phase (`REWORK`) is a
+    /// run that never verified. Reporting it as success (exit 0) let a
+    /// truncated gate — its last continuation dropped by the settle cap —
+    /// masquerade as a passing review.
+    #[test]
+    fn an_open_gate_journal_is_unverified_never_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-f5-gate-foreman-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let open = journal_with_phase(&dir, "open.jsonl", "REWORK");
+        let message = unverified_exit_error(&open).expect("REWORK must report UNVERIFIED");
+        assert!(message.contains("UNVERIFIED"), "{message}");
+        assert!(message.contains("REWORK"), "{message}");
+
+        let exhausted = journal_with_phase(&dir, "exhausted.jsonl", "UNVERIFIED");
+        assert!(unverified_exit_error(&exhausted).is_some());
+
+        // V5-009: a run that ended before it ever delegated (the model
+        // refused and answered directly) is not verified work either.
+        let planning = journal_with_phase(&dir, "planning.jsonl", "PLANNING");
+        let message = unverified_exit_error(&planning).expect("PLANNING must report UNVERIFIED");
+        assert!(message.contains("PLANNING"), "{message}");
+
+        let verified = journal_with_phase(&dir, "verified.jsonl", "VERIFIED");
+        assert!(unverified_exit_error(&verified).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The paused-run exception: an approval is still pending, so the run is
+    /// not finished and `foreman run` prints the pause instructions instead of
+    /// failing.
+    #[test]
+    fn a_run_paused_on_an_approval_is_not_unverified() {
+        assert!(!run_is_unverified("DELEGATING", true));
+        assert!(run_is_unverified("DELEGATING", false));
+        assert!(!run_is_unverified("VERIFIED", false));
+        assert!(run_is_unverified("PLANNING", false));
+    }
 }

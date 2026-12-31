@@ -69,3 +69,6 @@ pub use guards::*;
 mod config;
 #[allow(unused_imports)] // glob re-export keeps each item's own visibility
 pub use config::*;
+mod failure_cache;
+#[allow(unused_imports)] // glob re-export keeps each item's own visibility
+pub use failure_cache::*;

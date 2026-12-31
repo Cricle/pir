@@ -113,6 +113,63 @@ fn unknown_builtins_are_absent() {
     assert!(RESERVED_KEYBINDING_IDS.contains(&"tui.input.submit"));
 }
 
+/// The reserved set is DERIVED from the one keymap registry
+/// (`pir_keymap::KEYMAP_DEFINITIONS`), not a second hand-maintained TUI list:
+/// every id of the former hardcoded table is present, and the builtin default
+/// chords (what a plugin shortcut is actually checked against) resolve from
+/// the same definitions.
+#[test]
+fn reserved_keybindings_derive_from_the_keymap_registry() {
+    use pir::plugins::registry::{reserved_keybinding_ids, reserved_shortcut_chords};
+
+    for id in [
+        "app.interrupt",
+        "app.clear",
+        "app.exit",
+        "app.model.select",
+        "app.tools.expand",
+        "app.editor.external",
+        "tui.input.submit",
+        "tui.select.confirm",
+        "tui.editor.deleteToLineEnd",
+        // Not in the old hand-written list: derived entries prove the set
+        // tracks the registry instead of a frozen table.
+        "app.thinking.select",
+        "tui.altScreen.search",
+    ] {
+        assert!(
+            reserved_keybinding_ids().contains(&id),
+            "`{id}` must be reserved (derived from KEYMAP_DEFINITIONS)"
+        );
+    }
+    assert_eq!(
+        &RESERVED_KEYBINDING_IDS[..],
+        reserved_keybinding_ids(),
+        "the compatibility static and the accessor agree"
+    );
+
+    let chords = reserved_shortcut_chords();
+    assert!(
+        chords.len() >= 40,
+        "the reserved chord map must cover the builtin defaults, got {}",
+        chords.len()
+    );
+    let owners: Vec<&str> = chords.values().copied().collect();
+    // Only ids whose default chord is UNIQUE can be asserted by owner: a chord
+    // shared by several definitions (`esc` is autocomplete-close, select-cancel
+    // and interrupt) maps to the first definition that declares it.
+    for id in [
+        "app.model.select",
+        "app.tools.expand",
+        "app.editor.external",
+    ] {
+        assert!(
+            owners.contains(&id),
+            "the builtin default chords must map back to `{id}`: {owners:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // src/plugins/loader.rs
 // ---------------------------------------------------------------------------

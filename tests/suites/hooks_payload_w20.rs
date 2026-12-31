@@ -871,11 +871,13 @@ async fn threshold_append_failure_keeps_context_and_retries_next_turn() {
         registry,
         Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_129,
             keep_recent_tokens: 8,
         }),
     );
-    config.model.context_window = 64;
+    // A legal summarizer window: 8192 >= the 5632-token minimum, and the
+    // matching reserve keeps the original 63-token threshold.
+    config.model.context_window = 8_192;
     let agent = AgentSession::new_with_plugins(config, vec![plugin as Arc<dyn AgentPlugin>]);
     let trace_events = Arc::clone(&trace);
     agent.on_session_event(Arc::new(move |event| match event {
@@ -1224,12 +1226,14 @@ async fn first_threshold_compaction_precedes_before_agent_start() {
         registry,
         Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 10,
+            reserve_tokens: 7_702,
             keep_recent_tokens: 20,
         }),
     );
-    // Small window so the seeded transcript is over the threshold.
-    config.model.context_window = 500;
+    // A legal summarizer window: 8192 >= the 5632-token minimum, and the
+    // matching reserve keeps the original 490-token threshold, so the seeded
+    // transcript is still over it.
+    config.model.context_window = 8_192;
     let agent = AgentSession::new_with_plugins(config, vec![recorder as Arc<dyn AgentPlugin>]);
     let terminal = agent
         .prompt("hi", Arc::new(|_event| {}))
@@ -2311,11 +2315,13 @@ async fn native_threshold_compaction_orders_its_lifecycle_events() {
         registry,
         Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_129,
             keep_recent_tokens: 8,
         }),
     );
-    config.model.context_window = 64;
+    // A legal summarizer window: 8192 >= the 5632-token minimum, and the
+    // matching reserve keeps the original 63-token threshold.
+    config.model.context_window = 8_192;
     let agent = AgentSession::new_with_plugins(config, vec![plugin as Arc<dyn AgentPlugin>]);
 
     agent

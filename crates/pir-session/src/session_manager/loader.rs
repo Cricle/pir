@@ -102,7 +102,11 @@ pub(crate) struct LoadedSessionFile {
     /// (`None` where the line parsed or was blank). The loader no longer keeps
     /// every line: a 100 MB session used to hold a second full copy of the file
     /// in a `Vec<String>` while parsing.
-    pub(crate) unparsed_raw: Vec<Option<String>>,
+    ///
+    /// An `Arc<str>` shared with [`Self::unparsed_lines`], so a corrupt line
+    /// costs its bytes ONCE in resident heap instead of being retained twice
+    /// for the manager's life by two owned `String`s.
+    pub(crate) unparsed_raw: Vec<Option<Arc<str>>>,
     /// Parse outcome per line (`None` for blank and unparseable lines), already
     /// in the manager's final `Arc` form.
     ///
@@ -113,8 +117,10 @@ pub(crate) struct LoadedSessionFile {
     /// the time of writing) per line — a multi-hundred-KB block whose only
     /// purpose was to be walked once into `Arc::new`.
     pub(crate) parsed: Vec<Option<Arc<FileEntry>>>,
-    /// Raw text of non-blank lines that failed to parse.
-    pub(crate) unparsed_lines: Vec<String>,
+    /// Raw text of non-blank lines that failed to parse. Shares each line's
+    /// allocation with [`Self::unparsed_raw`] (an `Arc<str>` clone, not a
+    /// second copy of the bytes).
+    pub(crate) unparsed_lines: Vec<Arc<str>>,
     /// True when the final line lacked a `\n` (upstream's non-empty `pending`).
     pub(crate) torn_tail: bool,
     /// True when the first parsed entry is a session header (upstream's
@@ -141,6 +147,20 @@ impl LoadedSessionFile {
 /// silently truncated mid-line and then corrupted the file with a newline
 /// repair — the cap now errors, per line, with no truncation).
 pub(crate) const MAX_SESSION_LINE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The one error both full-session loaders raise for a line above
+/// [`MAX_SESSION_LINE_BYTES`].
+///
+/// The cap is checked BEFORE the line is decoded, parsed or retained, so an
+/// oversized (usually corrupt) line costs one `memchr` pass over the map or
+/// one read buffer, never a resident copy. Shared so the streaming and the
+/// mapped loader cannot drift apart on the message or the limit.
+fn session_line_too_long(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Session entry line exceeds {MAX_SESSION_LINE_BYTES}-byte limit: {}",
+        path.display()
+    )
+}
 
 /// Upper bound for one line while building a session listing
 /// ([`SessionManager::list_sessions`] / [`SessionManager::list_session_headers`]).
@@ -333,8 +353,8 @@ pub(crate) fn load_entries_from_file_mapped(
     // reserves exactly one slot per line, and the tail gets one more.
     let line_capacity = memchr::memchr_iter(b'\n', &map).count().saturating_add(1);
     let mut parsed: Vec<Option<Arc<FileEntry>>> = Vec::with_capacity(line_capacity);
-    let mut unparsed_raw: Vec<Option<String>> = Vec::with_capacity(line_capacity);
-    let mut unparsed_lines: Vec<String> = Vec::new();
+    let mut unparsed_raw: Vec<Option<Arc<str>>> = Vec::with_capacity(line_capacity);
+    let mut unparsed_lines: Vec<Arc<str>> = Vec::new();
     let mut header_version: Option<u32> = None;
     let mut lossy_lines = 0usize;
     let mut push_line = |raw: &[u8]| {
@@ -346,8 +366,11 @@ pub(crate) fn load_entries_from_file_mapped(
             }
         }
         if entry.is_none() && !text.trim().is_empty() {
-            let owned = text.into_owned();
-            unparsed_raw.push(Some(owned.clone()));
+            // One allocation, shared by both tables: the manager keeps the
+            // raw line for verbatim rewrites and the fork copies it, without
+            // a second owned copy of a possibly huge corrupt line.
+            let owned: Arc<str> = Arc::from(text.into_owned());
+            unparsed_raw.push(Some(Arc::clone(&owned)));
             unparsed_lines.push(owned);
         } else {
             unparsed_raw.push(None);
@@ -361,12 +384,24 @@ pub(crate) fn load_entries_from_file_mapped(
         match find_session_newline(&map[start..]) {
             Some(relative) => {
                 let end = start + relative;
+                // Same per-line cap the streaming loader enforces: a single
+                // line is the loader's memory unit, and the mapped path is the
+                // DEFAULT open for any non-empty file. Without this check the
+                // documented contract ("a longer line fails the load instead of
+                // growing memory without limit") only held for the fallback —
+                // a multi-GiB line was decoded, parsed and retained twice.
+                if end - start > MAX_SESSION_LINE_BYTES {
+                    return Err(session_line_too_long(path));
+                }
                 push_line(&map[start..end]);
                 start = end + 1;
             }
             None => {
                 // The final line has no newline: parse it exactly like the
                 // streaming loader's `pending` tail and mark it torn.
+                if map.len() - start > MAX_SESSION_LINE_BYTES {
+                    return Err(session_line_too_long(path));
+                }
                 push_line(&map[start..]);
                 torn_tail = true;
                 break;
@@ -424,8 +459,8 @@ pub(crate) fn load_entries_from_file(path: &Path) -> crate::Result<LoadedSession
     // owned, in `unparsed_raw` (aligned with `parsed` so the fork can carry
     // them verbatim); `unparsed_lines` keeps the manager's append-only list.
     let mut parsed: Vec<Option<Arc<FileEntry>>> = Vec::with_capacity(estimated_entries);
-    let mut unparsed_raw: Vec<Option<String>> = Vec::with_capacity(estimated_entries);
-    let mut unparsed_lines: Vec<String> = Vec::new();
+    let mut unparsed_raw: Vec<Option<Arc<str>>> = Vec::with_capacity(estimated_entries);
+    let mut unparsed_lines: Vec<Arc<str>> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     // Bytes at the tail of `pending` already searched for a newline. The loop
     // used to rescan `pending[line_start..]` from zero after every read, which
@@ -457,8 +492,10 @@ pub(crate) fn load_entries_from_file(path: &Path) -> crate::Result<LoadedSession
                 }
             }
             if entry.is_none() && !text.trim().is_empty() {
-                let owned = text.into_owned();
-                unparsed_raw.push(Some(owned.clone()));
+                // One allocation, shared by both tables (see the mapped
+                // loader's identical branch).
+                let owned: Arc<str> = Arc::from(text.into_owned());
+                unparsed_raw.push(Some(Arc::clone(&owned)));
                 unparsed_lines.push(owned);
             } else {
                 unparsed_raw.push(None);
@@ -472,10 +509,7 @@ pub(crate) fn load_entries_from_file(path: &Path) -> crate::Result<LoadedSession
         // has to scan the bytes it appends.
         scanned = pending.len();
         if pending.len() > MAX_SESSION_LINE_BYTES {
-            anyhow::bail!(
-                "Session entry line exceeds {MAX_SESSION_LINE_BYTES}-byte limit: {}",
-                path.display()
-            );
+            return Err(session_line_too_long(path));
         }
     }
     let torn_tail = !pending.is_empty();
@@ -486,8 +520,11 @@ pub(crate) fn load_entries_from_file(path: &Path) -> crate::Result<LoadedSession
         // first entry, which the loop above already resolved).
         let entry = parse_entry_line_with_version(&text, header_version);
         if entry.is_none() && !text.trim().is_empty() {
-            let owned = text.into_owned();
-            unparsed_raw.push(Some(owned.clone()));
+            // One allocation, shared by both tables: the manager keeps the
+            // raw line for verbatim rewrites and the fork copies it, without
+            // a second owned copy of a possibly huge corrupt line.
+            let owned: Arc<str> = Arc::from(text.into_owned());
+            unparsed_raw.push(Some(Arc::clone(&owned)));
             unparsed_lines.push(owned);
         } else {
             unparsed_raw.push(None);
@@ -529,7 +566,7 @@ pub(crate) fn unparsed_line_preview(raw: &str) -> String {
 ///
 /// `unparsed_raw` is aligned with the loader's per-line table (blank lines are
 /// `None`), so the enumerated index + 1 is the physical line number.
-pub(crate) fn warn_unparsed_lines(path: &Path, unparsed_raw: &[Option<String>]) {
+pub(crate) fn warn_unparsed_lines(path: &Path, unparsed_raw: &[Option<Arc<str>>]) {
     let skipped: Vec<(usize, &str)> = unparsed_raw
         .iter()
         .enumerate()
@@ -565,8 +602,8 @@ pub(crate) fn warn_unparsed_lines(path: &Path, unparsed_raw: &[Option<String>]) 
 pub(crate) fn finish_loaded_session(
     path: &Path,
     parsed: Vec<Option<Arc<FileEntry>>>,
-    unparsed_raw: Vec<Option<String>>,
-    unparsed_lines: Vec<String>,
+    unparsed_raw: Vec<Option<Arc<str>>>,
+    unparsed_lines: Vec<Arc<str>>,
     torn_tail: bool,
     lossy_lines: usize,
 ) -> crate::Result<LoadedSessionFile> {
@@ -610,4 +647,69 @@ pub(crate) fn finish_loaded_session(
         append.write_all(b"\n")?;
     }
     Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oversized_session(tag: &str) -> std::path::PathBuf {
+        use std::io::Write;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let directory =
+            std::env::temp_dir().join(format!("pir-session-{tag}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create fixture directory");
+        let path = directory.join("oversized.jsonl");
+        let mut file = std::fs::File::create(&path).expect("create session file");
+        // A small first line, then ONE line longer than the per-line cap,
+        // written in chunks so the test itself never materializes it.
+        file.write_all(b"{\"type\":\"session\",\"version\":3}\n")
+            .expect("first line");
+        let chunk = [b'x'; 1024 * 1024];
+        while file.metadata().expect("stat fixture").len()
+            <= MAX_SESSION_LINE_BYTES as u64 + 1024 * 1024
+        {
+            file.write_all(&chunk).expect("oversized line chunk");
+        }
+        file.write_all(b"\n").expect("terminate the oversized line");
+        file.flush().expect("flush session file");
+        path
+    }
+
+    fn assert_cap_error(path: &Path, outcome: crate::Result<()>) {
+        let error = match outcome {
+            Ok(_) => panic!("the load must refuse the oversized line"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("exceeds") && message.contains(&MAX_SESSION_LINE_BYTES.to_string()),
+            "unexpected error: {message}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("fixture dir"));
+    }
+
+    /// The mapped loader is the DEFAULT full-open path for any non-empty
+    /// session file, so it must enforce the same per-line cap the streaming
+    /// loader does. The oversized line has to be refused (never decoded,
+    /// parsed or retained) instead of being buffered, which is what the
+    /// module docs promise.
+    #[cfg(feature = "session")]
+    #[test]
+    fn mapped_loader_refuses_a_line_over_the_per_line_cap() {
+        let path = oversized_session("mmap-cap");
+        assert_cap_error(&path, load_entries_from_file_mapped(&path).map(|_| ()));
+    }
+
+    /// The streaming fallback and the mapped default must agree on the cap:
+    /// `load_entries_from_file` picks either path, and both must refuse.
+    #[test]
+    fn either_loader_refuses_a_line_over_the_per_line_cap() {
+        let path = oversized_session("loader-cap");
+        assert_cap_error(&path, load_entries_from_file(&path).map(|_| ()));
+    }
 }

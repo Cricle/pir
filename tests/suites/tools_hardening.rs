@@ -1583,7 +1583,11 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
         "no outside bytes may leak: {escape}"
     );
 
-    // The absolute spelling of the escape is refused the same way.
+    // The ABSOLUTE spelling of the same file is the read-only tools' shared
+    // reach: read/grep accept a user-named absolute path outside the cwd (a
+    // model working in a scratch dir inspects the project it was pointed at;
+    // refusing it made it fall back to bash — acc1 t4). The mutation tools
+    // below keep the confinement.
     let abs_escape = base.join("outside.txt");
     let (abs_escape_text, abs_escape_error) = run_tool_checked(
         &registry,
@@ -1593,19 +1597,16 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
     )
     .await;
     assert!(
-        abs_escape_error,
-        "the absolute escape must be refused: {abs_escape_text}"
+        !abs_escape_error,
+        "an absolute path outside the workspace is readable: {abs_escape_text}"
     );
     assert!(
-        abs_escape_text.contains("escapes the workspace root"),
-        "{abs_escape_text}"
-    );
-    assert!(
-        !abs_escape_text.contains("OUTSIDE"),
-        "no outside bytes may leak: {abs_escape_text}"
+        abs_escape_text.contains("OUTSIDE"),
+        "the absolute path must serve the file's bytes: {abs_escape_text}"
     );
 
-    // ... and the absolute spelling that climbs out through `..`.
+    // ... and the absolute spelling that climbs out through `..` resolves to
+    // the same outside file and is read the same way.
     let abs_climb = ws.join("..").join("outside.txt");
     let (abs_climb_text, abs_climb_error) = run_tool_checked(
         &registry,
@@ -1615,13 +1616,10 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
     )
     .await;
     assert!(
-        abs_climb_error,
-        "the absolute `..` escape must be refused: {abs_climb_text}"
+        !abs_climb_error,
+        "an absolute `..` spelling outside the workspace is readable: {abs_climb_text}"
     );
-    assert!(
-        abs_climb_text.contains("escapes the workspace root"),
-        "{abs_climb_text}"
-    );
+    assert!(abs_climb_text.contains("OUTSIDE"), "{abs_climb_text}");
 
     let (escape_write, is_error) = run_tool_checked(
         &registry,
@@ -1684,4 +1682,399 @@ fn grep_limit_does_not_duplicate_a_context_line() {
         limit_reached,
         "an additional match still proves the limit was reached"
     );
+}
+
+/// The grep tool runs its directory walk in parallel (`grep_engine`
+/// `search_matches`, ripgrep's walker shape); the CLI keeps the sequential
+/// walk (`search_sync`) because it renders one block per file in walk order.
+/// Both must see the same matches, the parallel path must return a
+/// deterministic `(path, line)`-sorted list (it combined files in scheduling
+/// order before the sort), and two parallel runs must be identical.
+#[test]
+fn grep_parallel_walk_matches_serial_and_is_deterministic() {
+    use std::sync::atomic::AtomicBool;
+
+    use pir::coding_agent::tools::grep_engine::{
+        search_matches, search_sync, RawMatch, SearchRequest,
+    };
+
+    let root = temp_workspace();
+    std::fs::create_dir_all(root.join("a")).expect("workspace a");
+    std::fs::create_dir_all(root.join("b").join("inner")).expect("workspace b");
+    for index in 0..24 {
+        let directory = match index % 3 {
+            0 => "a",
+            1 => "b",
+            _ => "b/inner",
+        };
+        std::fs::write(
+            root.join(directory).join(format!("f{index:02}.txt")),
+            format!("skip\nneedle {index}\nneedle again {index}\n"),
+        )
+        .expect("fixture");
+    }
+    let abort = AtomicBool::new(false);
+    let request = || SearchRequest {
+        root: &root,
+        is_directory: true,
+        pattern: "needle",
+        ignore_case: false,
+        literal: true,
+        word: false,
+        globs: &[],
+        excludes: &[],
+        respect_ignore: false,
+        limit: 100,
+        context: 0,
+        abort: &abort,
+    };
+    let key = |found: &RawMatch| {
+        (
+            found.path.clone(),
+            found.line_number,
+            found.line_text.clone(),
+            found.is_context,
+        )
+    };
+
+    // Sequential (CLI shape).
+    let (serial, serial_limit, _) = search_sync(request()).expect("serial search");
+    assert!(!serial_limit, "24 files x 2 lines stays under the limit");
+    let mut serial_keys: Vec<_> = serial.iter().map(key).collect();
+    serial_keys.sort();
+
+    // Parallel (tool shape).
+    let (parallel, parallel_limit, bytes) =
+        search_matches(request(), 8 * 1024 * 1024).expect("parallel search");
+    assert!(!parallel_limit, "the limit must not trip");
+    assert!(!bytes, "the byte budget must not trip");
+    assert_eq!(parallel.len(), 48, "24 files x 2 matching lines");
+    let first: Vec<_> = parallel.iter().map(key).collect();
+    let mut sorted_first = first.clone();
+    sorted_first.sort();
+    assert_eq!(
+        sorted_first, serial_keys,
+        "the parallel walk must see exactly the serial matches"
+    );
+    assert!(
+        first
+            .windows(2)
+            .all(|pair| (pair[0].0.clone(), pair[0].1) <= (pair[1].0.clone(), pair[1].1)),
+        "the parallel result is sorted by (path, line), not scheduling order"
+    );
+
+    // Determinism: an identical second run is byte-identical.
+    let (again, _, _) = search_matches(request(), 8 * 1024 * 1024).expect("second parallel run");
+    let second: Vec<_> = again.iter().map(key).collect();
+    assert_eq!(first, second, "two parallel runs must be identical");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Read-only reach: `read` and `grep` accept a user-named ABSOLUTE path outside
+/// the workspace cwd (the same reach a bash command has). A model working in a
+/// scratch directory must be able to inspect the project it was pointed at;
+/// refusing the absolute spelling made it fall back to `bash grep`/`cat`
+/// (measured: acc1 t4, 434 s). Relative paths stay cwd-relative, and the
+/// mutation tools (edit/write) stay confined.
+#[tokio::test]
+async fn read_and_grep_accept_absolute_paths_outside_the_workspace() {
+    let root = temp_workspace();
+    tokio::fs::create_dir_all(&root).await.expect("create root");
+    let outside = temp_workspace();
+    tokio::fs::create_dir_all(&outside)
+        .await
+        .expect("create outside");
+    let file = outside.join("outside.txt");
+    tokio::fs::write(&file, "outside needle\n")
+        .await
+        .expect("write outside fixture");
+    let context = ToolContext::new(&root);
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+
+    // read: the absolute file path is served.
+    let read = run_tool(
+        &registry,
+        "read",
+        serde_json::json!({ "path": file.to_string_lossy() }),
+        &context,
+    )
+    .await;
+    assert!(
+        read.contains("outside needle"),
+        "an absolute path outside the cwd must be readable: {read}"
+    );
+
+    // grep: the absolute directory path is searched.
+    let grep = run_tool(
+        &registry,
+        "grep",
+        serde_json::json!({ "pattern": "needle", "path": outside.to_string_lossy() }),
+        &context,
+    )
+    .await;
+    assert!(
+        grep.contains("outside.txt:1: outside needle"),
+        "an absolute directory outside the cwd must be searchable: {grep}"
+    );
+
+    // write/edit: still confined to the workspace.
+    let write = run_tool(
+        &registry,
+        "write",
+        serde_json::json!({
+            "path": outside.join("new.txt").to_string_lossy(),
+            "content": "x"
+        }),
+        &context,
+    )
+    .await;
+    assert!(
+        write.contains("escapes the workspace root"),
+        "write must stay confined: {write}"
+    );
+    let edit = run_tool(
+        &registry,
+        "edit",
+        serde_json::json!({
+            "path": file.to_string_lossy(),
+            "oldText": "needle",
+            "newText": "pin"
+        }),
+        &context,
+    )
+    .await;
+    assert!(
+        edit.contains("escapes the workspace root"),
+        "edit must stay confined: {edit}"
+    );
+
+    tokio::fs::remove_dir_all(&root).await.ok();
+    tokio::fs::remove_dir_all(&outside).await.ok();
+}
+
+/// rv-core-b: the parallel walk must not let thread scheduling decide WHICH
+/// matches survive the cap. 40 files x 5 matches = 200 candidates against a
+/// limit of 50: the kept set is the first 50 in `(path, line)` order, every
+/// run (the old sink capped in arrival order, so repeated runs could keep
+/// different subsets).
+#[test]
+fn grep_cap_selection_is_deterministic_across_runs() {
+    use std::sync::atomic::AtomicBool;
+
+    use pir::coding_agent::tools::grep_engine::{search_matches, SearchRequest};
+
+    let root = temp_workspace();
+    std::fs::create_dir_all(&root).expect("workspace");
+    for index in 0..40 {
+        let body: String = (0..5).map(|line| format!("hit {index} {line}\n")).collect();
+        std::fs::write(root.join(format!("f{index:02}.txt")), body).expect("fixture");
+    }
+    let abort = AtomicBool::new(false);
+    let run = || {
+        let request = SearchRequest {
+            root: &root,
+            is_directory: true,
+            pattern: "hit",
+            ignore_case: false,
+            literal: true,
+            word: false,
+            globs: &[],
+            excludes: &[],
+            respect_ignore: false,
+            limit: 50,
+            context: 0,
+            abort: &abort,
+        };
+        let (matches, limit_reached, byte_limit_reached) =
+            search_matches(request, 8 * 1024 * 1024).expect("search");
+        assert!(
+            limit_reached,
+            "200 matches against a limit of 50 report the cap"
+        );
+        assert!(!byte_limit_reached, "the byte budget must not trip");
+        matches
+            .into_iter()
+            .map(|found| (found.path.clone(), found.line_number, found.line_text))
+            .collect::<Vec<_>>()
+    };
+    let first = run();
+    assert_eq!(first.len(), 50, "the cap keeps exactly 50 matches");
+    for run_number in 0..7 {
+        let again = run();
+        assert_eq!(
+            first, again,
+            "run {run_number} selected a different match set than run 0"
+        );
+    }
+    // The kept set is the deterministic first 50 in (path, line) order: the
+    // ten files f00..f09, five matches each.
+    let files: std::collections::BTreeSet<String> = first
+        .iter()
+        .map(|(path, _, _)| {
+            path.file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        files.len(),
+        10,
+        "the first 50 matches span ten files: {files:?}"
+    );
+    assert!(files.contains("f00.txt") && files.contains("f09.txt"));
+    assert!(
+        !files.contains("f10.txt"),
+        "the 51st match's file must not survive"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// rv-core-b: grep/find/ls must honor the shared configured output budget
+/// (`tool_output_limits()`, the accessor read/bash/powershell already use)
+/// instead of the hard-coded 50 KB — and stay byte-identical when unset.
+#[tokio::test]
+async fn grep_find_ls_honor_the_configured_output_budget() {
+    // Process-wide env pin: only run when this process owns the variable
+    // (nextest, or a filtered single-test run with the escape var).
+    if crate::common::skip_without_nextest_output_budget(
+        "grep_find_ls_honor_the_configured_output_budget",
+    ) {
+        return;
+    }
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = temp_workspace();
+    tokio::fs::create_dir_all(&root).await.expect("create root");
+    for index in 0..12 {
+        tokio::fs::write(
+            root.join(format!("f{index:02}.txt")),
+            format!("needle {:040}\n", index),
+        )
+        .await
+        .expect("write fixture");
+    }
+    let context = ToolContext::new(&root);
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+    let cases = || {
+        [
+            (
+                "grep",
+                serde_json::json!({ "pattern": "needle", "path": "." }),
+            ),
+            (
+                "find",
+                serde_json::json!({ "pattern": "*.txt", "path": "." }),
+            ),
+            ("ls", serde_json::json!({ "path": "." })),
+        ]
+    };
+
+    // A configured budget (the same env knob read/bash honor) applies.
+    std::env::set_var("PIR_TOOL_OUTPUT_MAX_BYTES", "64");
+    for (name, args) in cases() {
+        let result = tool(&registry, name).run(&args, &context).await;
+        assert!(
+            result.content.contains("64B limit reached"),
+            "{name} must honor the configured budget: {}",
+            result.content
+        );
+        let details = result.details.expect("details");
+        assert_eq!(
+            details["truncation"]["maxBytes"],
+            serde_json::json!(64),
+            "{name} reports the configured budget: {details}"
+        );
+    }
+    std::env::remove_var("PIR_TOOL_OUTPUT_MAX_BYTES");
+
+    // Unset: the historical shared default (50 KB) applies and the same
+    // fixtures fit whole, exactly as before the change.
+    assert_eq!(
+        pir::coding_agent::truncate::tool_output_max_bytes(),
+        50 * 1024,
+        "an unset budget keeps the historical default"
+    );
+    for (name, args) in cases() {
+        let result = tool(&registry, name).run(&args, &context).await;
+        assert!(
+            !result.content.contains("limit reached"),
+            "{name} must not truncate a small result under the default budget: {}",
+            result.content
+        );
+    }
+    tokio::fs::remove_dir_all(&root).await.ok();
+}
+
+/// One walker/ignore policy (`walk_policy`) shared by `find` and `grep`: a
+/// path excluded by `.gitignore` is skipped by BOTH tools (the two used to
+/// keep separate, already-diverged walker configurations).
+#[tokio::test]
+async fn find_and_grep_skip_a_gitignored_path_the_same_way() {
+    let root = temp_workspace();
+    tokio::fs::create_dir_all(root.join("ignored"))
+        .await
+        .expect("create dir");
+    tokio::fs::write(root.join(".gitignore"), "ignored/\n")
+        .await
+        .expect("write gitignore");
+    tokio::fs::write(root.join("ignored").join("hit.txt"), "needle\n")
+        .await
+        .expect("write ignored fixture");
+    tokio::fs::write(root.join("kept.txt"), "needle\n")
+        .await
+        .expect("write kept fixture");
+    let context = ToolContext::new(&root);
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+
+    let found = run_tool(
+        &registry,
+        "find",
+        serde_json::json!({ "pattern": "*", "path": "." }),
+        &context,
+    )
+    .await;
+    assert!(
+        found.contains("kept.txt"),
+        "find lists the kept file: {found}"
+    );
+    assert!(
+        !found.contains("ignored"),
+        "find must skip the gitignored directory: {found}"
+    );
+
+    let grepped = run_tool(
+        &registry,
+        "grep",
+        serde_json::json!({ "pattern": "needle", "path": "." }),
+        &context,
+    )
+    .await;
+    assert!(
+        grepped.contains("kept.txt"),
+        "grep finds the kept file: {grepped}"
+    );
+    assert!(
+        !grepped.contains("ignored"),
+        "grep must skip the gitignored directory: {grepped}"
+    );
+
+    // Naming the ignored file explicitly must not reach it either.
+    let named = run_tool(
+        &registry,
+        "find",
+        serde_json::json!({ "pattern": "hit.txt", "path": "." }),
+        &context,
+    )
+    .await;
+    assert!(
+        named.contains("No files found"),
+        "the ignored file must stay invisible to find: {named}"
+    );
+    tokio::fs::remove_dir_all(&root).await.ok();
 }

@@ -240,6 +240,16 @@ impl ModeState {
         if !active.is_empty() && !active.iter().any(|name| name.as_ref() == "subagent") {
             return Some(ForemanUnavailable::NoSubagentTool);
         }
+        // A delegated child session is an in-process EPHEMERAL session
+        // (`AgentSessionConfig::session = None`, see `plugins::subagent::child`),
+        // so it has no transcript file and no sidecars. The foreman journal,
+        // the evidence ledger and the lane record are all suffixes of that
+        // file, so the lane has nowhere to live here. This is also the belt to
+        // `maybe_choose_lane`'s guard: even a future caller that asks about a
+        // child gets a refusal instead of a foreman lane inside a worker.
+        if session_file(context).is_none() {
+            return Some(ForemanUnavailable::HeadlessHost);
+        }
         None
     }
 
@@ -411,6 +421,18 @@ impl ModeState {
         event: &PluginEvent<'_>,
         context: &PluginContext,
     ) -> Option<LaneChoice> {
+        // A delegated child session must never size or route itself.
+        //
+        // Worker and reviewer children run as in-process EPHEMERAL sessions
+        // (`AgentSessionConfig::session = None`, see `plugins::subagent::child`):
+        // no transcript file, no sidecars, no user. Lane selection is a
+        // property of the TOP-LEVEL user task; sizing a worker brief again
+        // classifies it Large and escalates the CHILD into foreman, whose
+        // prompt then asks IT to delegate — recursion that multiplies the run's
+        // cost and hides the worker's writes behind nested transcripts
+        // (acc2 F2/F8). `foreman_unavailable` refuses the same hosts, so the
+        // lane stays unreachable even if a future caller asks directly.
+        session_file(context)?;
         if self.user_chose_mode() || self.chosen_lane().is_some() {
             return None;
         }

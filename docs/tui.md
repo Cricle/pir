@@ -98,11 +98,12 @@ Mouse behaviors beyond wheel/selection:
   the clipboard is fed through the gate as one bracketed paste into the focused component.
 
 The `tui.altScreen.*` chords (`bottom: ctrl+end`, `top: ctrl+home`, `search: ctrl+f` on native Windows/WSL else
-`ctrl+shift+f`, `searchNext: enter|ctrl+g`, `searchPrevious: shift+enter|ctrl+shift+g`, `searchClose: escape`) live
-in `ALT_SCREEN_KEYBINDINGS` in `src/tui/altscreen_search.rs`, upstream-verbatim (the platform-branched search chords
-resolve through `config/keybindings.rs` first). Routing honors a settings override for every id; the painted labels
-(`key_display_text`) resolve config layer → that table → the `tui` registry and show the default spelling, not a
-settings override (the label seam has no live map).
+`ctrl+shift+f`, `searchNext: enter|ctrl+g`, `searchPrevious: shift+enter|ctrl+shift+g`, `searchClose: escape`, plus
+half-page/line scroll and previous/next prompt) are registered ids in the keymap registry, so a settings override
+resolves through the same snapshot as every other binding and `/reload` refreshes the alt-screen router. The
+`ALT_SCREEN_KEYBINDINGS` table in `src/tui/altscreen_search.rs` keeps the upstream-verbatim default rows the router
+applies when no keymap is installed (tests, hosts without settings); painted labels (`key_display_text`) show the
+default spelling rather than a settings override (the label seam has no live map).
 
 **Legacy X10 reports** (`ESC[M` + 3 bytes) are decoded like upstream's `parse_csi_normal_mouse` and fed through
 `decode_input_sequence`. The **ESC-less** X10 tail is deliberately not claimed: `[M` + 3 bytes is indistinguishable
@@ -336,10 +337,11 @@ and the detached child carries `PIR_FOREMAN_STRICT_EXIT=1` so the print host exi
   a finished call never reads `running`. Ctrl+O still expands every tool block; the pager
   is the targeted read for one long command. With no finished call it toggles the expansion instead of doing
   nothing.
-- `/clear` starts a new session (it is `/new`, not a transcript wipe), and `/new`/`/clear` print `Starting a new
-  session aborts the current run` when a run is streaming before they reset the transcript.
+- `/clear` is a hidden alias of `/new` (it is a session switch, not a transcript wipe; the menu shows
+  only `/new`). `/new` prints `Starting a new session aborts the current run` when a run is streaming
+  before it resets the transcript. `/session` is likewise a hidden info view; `/sessions` is the menu row.
 - `/resume`, `/tree`, `/fork` (defaults to newest user message), `/clone`, `/export` (HTML), `/session`
-  (usage/cost). `/fork` and `/clone` report upstream-verbatim status text (`Forked to new session` /
+  (usage/cost, hidden; `/sessions` is the menu row). `/fork` and `/clone` report upstream-verbatim status text (`Forked to new session` /
   `Cloned to new session`, PIR-TUI-019) and seed the composer with the forked-away user message.
   `/resume` lists the session directory once and filters the current cwd in memory (Tab switches to full list); it
   does not rescan files per scope. `/export` renders the session with the active theme's colors (upstream
@@ -379,49 +381,88 @@ fallback only when the direct read cannot answer (bare setups, unusual `GIT_DIR`
 ## Keybindings
 
 pir resolves keybindings from `<agentDir>/keybindings.json` plus the settings
-`keybindings` map (settings win) over the built-in registry — upstream's `tui.*`
-namespace (32 ids) plus the `app.*` groups.
+`keybindings` map (settings win) over the single built-in registry in
+`pir-keymap` (`KEYMAP_DEFINITIONS`, 96 ids). That registry replaced the old
+per-surface tables: every id carries its scope set — the input surfaces it may
+fire in — in one row, and a lookup walks the active surface's chain from the
+innermost scope outward (`Editor → Global`,
+`Dialog → Overlay → Editor → Global`, …).
 
 ```json
 {
   "keybindings": {
     "tui.input.submit": "enter",
     "app.editor.external": "ctrl+g",
-    "tui.select.up": ["up", "k"]
+    "tui.select.up": ["up", "k"],
+    "plugin:acme.tools:ctrl+shift+k": "f7"
   }
 }
 ```
 
-Values are a chord string or an array of chord strings. Unknown ids are
-silently ignored; an explicit empty list (`[]`) unbinds an id's default.
+Values are a chord string or an array of chord strings. Unknown registry ids are
+reported as diagnostics and ignored; an explicit empty list (`[]`) unbinds an
+id's default. Plugin ids (`plugin:<owner>:<key>`) are ordinary user-layer
+entries in the same resolver, so they rebind or disable plugin shortcuts with
+the same precedence as built-ins.
 
-Chord syntax: `ctrl+` / `alt+` / `shift+` (in that order), then a named key
-(`enter`, `esc`, `tab`, `space`, `backspace`, `delete`, `home`, `end`,
-`pageUp`, `pageDown`, `up`/`down`/`left`/`right`) or a single character.
+Chord syntax: modifiers, then a key. Modifiers are `ctrl` (alias `control`),
+`alt` (aliases `meta`, `opt`), `shift`, and `super` (aliases `cmd`, `command`,
+`win`), in any order; the canonical spelling is `ctrl+alt+shift+super+key`.
+Keys are the named keys (`enter`/`return`, `esc`/`escape`, `tab`, `backtab`,
+`space`, `backspace`, `delete`/`del`, `insert`/`ins`, `home`, `end`,
+`pageUp`/`pgup`, `pageDown`/`pgdn`, `up`/`down`/`left`/`right`), `f1`–`f12`, a
+single character, or the literal `+` (`"+"`, `"ctrl++"`). `clear` is not a
+supported key, and a repeated modifier (`ctrl+ctrl+x`, including aliases such
+as `ctrl+control+x`) is rejected. `schemas/keybindings.schema.json` accepts the
+same grammar, including the `super`/`cmd`/`command`/`win` aliases and `f1`–`f12`.
 
 | Source | Precedence | Can rebind registry ids? |
 |---|---|---|
 | `settings.keybindings` | highest | yes |
 | `<agentDir>/keybindings.json` | next | yes |
-| `pi.registerShortcut` (extensions) | over built-in actions | no — registry ids are fixed |
+| `pi.registerShortcut` (extensions) | over built-in actions | own `plugin:<owner>:<key>` ids only (built-in chords are reserved) |
 | built-in registry | lowest | — |
 
-ID groups: `tui.editor.*` (movement, kill-ring, undo), `tui.input.*` (submit,
-newline, history), `tui.select.*` (up/down, page, confirm/cancel, filter),
-`tui.autocomplete.*`, `tui.altScreen.*` (search), `app.*` (interrupt, exit,
-thinking, model, clipboard, external editor), plus `models.*`, `tree.*`,
-`session.*` for the pickers.
+ID groups: `tui.editor.*` (movement, kill-ring, undo, and history as
+`tui.editor.historyPrevious` / `historyNext`), `tui.input.*` (submit, newline,
+tab), `tui.select.*` (up/down, page, confirm/cancel — shared by dialogs,
+overlays and the autocomplete popup), `tui.altScreen.*` (the whole viewport
+family: page/half-page/line scroll, previous/next prompt, search and
+search-next/previous/close, top/bottom), `tui.autocomplete.close` (the one
+autocomplete-specific id — there is no separate `tui.autocomplete.*` group),
+and the `app.*` groups (interrupt/clear/exit, thinking, model, tools, messages,
+clipboard, external editor, sessions, models, tree). `tui.input.copy` is
+display-only: it resolves and lists, but pir has no editor selection for it to
+copy.
 
 Defaults intentionally collide across ids — `ctrl+d` is both
-`tui.editor.deleteCharForward` and `exit`; `enter` is both `tui.input.submit`
-and `tui.select.confirm`. A match is resolved by focus context, which is why the
-registry is not a global chord → action table. `/hotkeys` renders the live
-table with your settings applied; extension shortcuts appear there, not in
-`--help`.
+`tui.editor.deleteCharForward` and `app.exit`; `enter` is both
+`tui.input.submit` and `tui.select.confirm`. A match is resolved by scope: each
+surface looks up its scope chain, exact chords first, then the terminal's
+lenient Shift fallback. Within one scope a same-chord collision is won by the
+higher layer (user > built-in default > plugin), and the shadowed id is
+diagnosed.
+
+`/keys` inspects the live map: `/keys` or `/keys list` lists every effective
+binding grouped by scope with its chords, source (`default` / `user` /
+`plugin`) and description, marking shadowed ids; `/keys check` reports
+conflicts, load diagnostics (invalid chords and unknown ids) and plugin-shortcut
+diagnostics (and answers "no conflicts" when clean);
+`/keys <id>` shows one id's chords, scopes, source and whether it is
+dispatchable or display-only. `/hotkeys` renders the compact shortcut table
+with your settings applied; extension shortcuts appear there, not in `--help`.
+
+`/reload` re-reads both keybinding sources and swaps the live map atomically:
+the startup header, the editor, the alt-screen router and the extension
+renderer hints all pick up the new chords without a restart.
 
 `tui.editor.undo` keeps the tui-package default (`ctrl+-`), but the
 coding-agent layer rebinds it per platform: `ctrl+z` on native Windows, `alt+z`
 on WSL, `ctrl+-` elsewhere.
+
+`app.model.cycleBackward` uses upstream's Windows default `alt+p` on every
+platform: upstream's non-Windows `ctrl+shift+p` is claimed by the thinking
+selector (`app.thinking.select`), which would leave the upstream chord dead.
 
 ## Themes
 

@@ -17,7 +17,7 @@ use pir::tui::slash::{
     action_quits, builtin_action, copy_last_assistant_message, debug_command_argument,
     exact_match_only, last_assistant_text, name_argument, name_display, parse_slash_command,
     run_diagnostics_text, CopyOutcome, DebugArgument, SlashAction, BUILTIN_ACTION_NAMES,
-    EXACT_MATCH_ONLY_COMMANDS, EXTRA_BUILTIN_COMMAND_NAMES,
+    EXACT_MATCH_ONLY_COMMANDS,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,7 +67,8 @@ fn every_upstream_required_command_routes_to_an_action() {
         ("new", SlashAction::New),
         ("compact", SlashAction::Compact),
         ("resume", SlashAction::Resume),
-        ("clear", SlashAction::Clear),
+        // `/clear` is a hidden alias of `/new`.
+        ("clear", SlashAction::New),
         ("quit", SlashAction::Quit),
         ("help", SlashAction::Help),
     ];
@@ -107,7 +108,6 @@ fn only_quit_ends_the_event_loop() {
         SlashAction::New,
         SlashAction::Compact,
         SlashAction::Resume,
-        SlashAction::Clear,
         SlashAction::Help,
     ] {
         assert!(!action_quits(action), "{action:?} must not quit");
@@ -121,8 +121,8 @@ fn autocomplete_exposes_every_routable_builtin() {
         .map(|command| command.name)
         .collect();
     for name in [
-        "settings", "model", "thinking", "copy", "name", "session", "fork", "clone", "new",
-        "compact", "export", "resume", "clear", "quit", "help",
+        "settings", "model", "thinking", "copy", "name", "sessions", "fork", "clone", "new",
+        "compact", "export", "resume", "quit", "help",
     ] {
         assert!(
             listed.iter().any(|entry| entry == name),
@@ -159,18 +159,17 @@ fn autocomplete_matches_the_executable_builtin_set_exactly() {
             "autocomplete is missing the routed builtin /{name}: {listed:?}"
         );
     }
-    for name in EXTRA_BUILTIN_COMMAND_NAMES {
-        assert!(
-            listed.iter().any(|entry| entry == name),
-            "autocomplete is missing the handled builtin /{name}: {listed:?}"
-        );
-    }
+    // Hidden aliases stay executable without occupying a menu row.
+    assert_eq!(builtin_action("clear"), Some(SlashAction::New));
+    assert_eq!(builtin_action("session"), Some(SlashAction::Session));
+    assert!(!listed.iter().any(|entry| entry == "clear"));
+    assert!(!listed.iter().any(|entry| entry == "session"));
 
-    // No phantom entries: every listed name is executable by one of the two
-    // dispatcher faces.
+    // No phantom entries: every listed name is executable.
     for name in &listed {
         assert!(
-            builtin_action(name).is_some() || EXTRA_BUILTIN_COMMAND_NAMES.contains(&name.as_str()),
+            builtin_action(name).is_some()
+                || pir::tui::slash::EXTRA_BUILTIN_COMMAND_NAMES.contains(&name.as_str()),
             "autocomplete offers /{name}, but no handler executes it"
         );
     }
@@ -368,7 +367,6 @@ fn popup_rows_match_upstream_descriptions_and_hints() {
         ("bug", "Report a bug to the Pi developers"),
         ("copy", "Copy last agent message to clipboard"),
         ("name", "Set session display name"),
-        ("session", "Show session info and stats"),
         ("new", "Start a new session"),
         ("compact", "Manually compact the session context"),
         ("resume", "Resume a different session"),

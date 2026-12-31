@@ -1,7 +1,8 @@
 use pir_phone_server::config::Config;
 use pir_phone_server::http;
+use pir_phone_server::protocol::SessionDescriptor;
 use pir_phone_server::state::AppState;
-use pir_phone_server::store::Store;
+use pir_phone_server::store::{SessionDiscardReason, SessionWriteOutcome, Store};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,6 +28,13 @@ fn get(path: &str, token: Option<&str>) -> String {
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
     format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n")
+}
+
+fn delete(path: &str, token: Option<&str>) -> String {
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    format!("DELETE {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n")
 }
 
 async fn raw_request(addr: std::net::SocketAddr, raw: String) -> (u16, String, String) {
@@ -97,6 +105,71 @@ async fn http_surface_and_device_creation() -> anyhow::Result<()> {
     let (status, devices) = request(addr, get("/api/devices", Some(&token))).await;
     assert_eq!(status, 200);
     assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_session_is_sticky_against_agent_hello() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pir-phone-http-delete-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&dir)?;
+    let user = store.create_user("alice", None)?;
+    let (token, _) = store.create_token(&user.id, "user", Some("test"), None)?;
+
+    // Seed a live catalog row exactly the way agent hello lands one: a
+    // conditional upsert fenced by the first relay connection.
+    let device_id = "device-1";
+    let local_id = "s1";
+    let session_id = format!("{device_id}:{local_id}");
+    let descriptor = SessionDescriptor {
+        id: local_id.to_owned(),
+        label: Some("seed".to_owned()),
+        ..SessionDescriptor::default()
+    };
+    let seeded =
+        store.upsert_session_if_current(&user.id, device_id, store.writer(1), &descriptor, true)?;
+    assert!(
+        matches!(seeded, SessionWriteOutcome::Written { .. }),
+        "seed upsert must land: {seeded:?}"
+    );
+    assert!(store.get_session(&user.id, &session_id)?.is_some());
+
+    let config = Config::load(dir.clone(), "127.0.0.1:0".parse()?, None, vec![])?;
+    let state = AppState::new(config, store.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = http::serve(listener, state).await;
+    });
+
+    let path = format!("/api/sessions/{session_id}");
+    let (status, body) = request(addr, delete(&path, Some(&token))).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+
+    // A user delete is idempotent at the store but reported as 404 by the
+    // HTTP surface: the row is already gone from the client's perspective.
+    let (status, body) = request(addr, delete(&path, Some(&token))).await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "session-not-found");
+
+    // Agent hello on a newer connection must not resurrect the row: the
+    // `UserDeleted` tombstone is sticky even for a writer above the fence.
+    let hello =
+        store.upsert_session_if_current(&user.id, device_id, store.writer(2), &descriptor, true)?;
+    assert!(
+        matches!(
+            hello,
+            SessionWriteOutcome::Discarded(SessionDiscardReason::Deleted)
+        ),
+        "agent hello must be discarded as Deleted: {hello:?}"
+    );
+    assert!(
+        store.get_session(&user.id, &session_id)?.is_none(),
+        "session must stay deleted in the catalog"
+    );
 
     server.abort();
     let _ = std::fs::remove_dir_all(dir);

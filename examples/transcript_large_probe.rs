@@ -121,6 +121,7 @@ fn print_mem(label: &str, before: ProcMem, after: ProcMem) {
 enum ReadKind {
     Transcript,
     TranscriptJson,
+    TranscriptJsonWindow,
     FullMessagesJson,
 }
 
@@ -128,6 +129,7 @@ async fn run_read(agent: &AgentSession, kind: ReadKind) -> usize {
     match kind {
         ReadKind::Transcript => agent.transcript().await.len(),
         ReadKind::TranscriptJson => agent.transcript_json().await.len(),
+        ReadKind::TranscriptJsonWindow => agent.transcript_json_window(60).await.1.len(),
         ReadKind::FullMessagesJson => agent.full_messages_json().await.len(),
     }
 }
@@ -284,6 +286,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &agent,
                 "transcript_json",
                 ReadKind::TranscriptJson,
+                iterations,
+            )
+            .await;
+            measure(
+                &agent,
+                "transcript_json_window60",
+                ReadKind::TranscriptJsonWindow,
                 iterations,
             )
             .await;

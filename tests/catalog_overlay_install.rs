@@ -264,6 +264,13 @@ fn catalog_overlay_install_end_to_end() {
         // its refresh task, so nothing outlives the registry it serves.
         let weak = Arc::downgrade(&registry);
         drop(registry);
+        // A refresh poll or an in-flight response may still hold a strong
+        // clone for a moment; wait for those to finish rather than racing the
+        // release. A reference that never drops is still a failure.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             weak.upgrade().is_none(),
             "the overlay's Weak back-reference must not keep the registry alive"

@@ -85,8 +85,16 @@ export const state = {
   /** Mode chosen on the new-session page, applied after the session spawns. */
   newSessionMode: "",
   pendingPreferredMode: null,
-  /** Correlation for the in-flight `/mode` request: { kind: "info" | "switch" }. */
+  /**
+   * Correlated queue of in-flight internal `/mode --json` / `/approvals
+   * --json` / switch / decision requests. Independent entries keep the two
+   * refreshes from overwriting each other (which used to loop forever).
+   */
+  pendingModeRequests: [],
+  /** Newest queue entry; kept for the session-switch reset path in commands.js. */
   pendingModeRequest: null,
+  /** Timer that injects the plan-execution follow-up after a CONFIRMED approval. */
+  planExecuteTimer: 0,
   /** Workspaces advertised by online agents via the catalog frame. */
   workspaces: [],
   /** Model chosen in the new-session page for the next session. */
@@ -292,6 +300,7 @@ export const el = {
   modelQuickLabel: document.querySelector("#model-quick-label"),
   modelPicker: document.querySelector("#model-picker"),
   modelPickerSearch: document.querySelector("#model-picker-search"),
+  modelPickerClear: document.querySelector("#model-picker-clear"),
   modelPickerList: document.querySelector("#model-picker-list"),
   modelPickerThinking: document.querySelector("#model-picker-thinking"),
   modelPickerStatus: document.querySelector("#model-picker-status"),

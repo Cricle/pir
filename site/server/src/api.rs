@@ -23,7 +23,7 @@ struct SiteInfo {
     docs_url: &'static str,
     crates_url: &'static str,
     langs: [&'static str; 2],
-    /// Provider and model counts read from the embedded catalog at startup.
+    /// Provider and model counts from the catalog embedded at build time.
     catalog: crate::stats::CatalogStats,
     /// Providers with a built-in OAuth flow.
     oauth_providers: usize,

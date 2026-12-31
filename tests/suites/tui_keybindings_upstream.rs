@@ -683,6 +683,25 @@ fn assert_raw_differences_are_aliases(what: &str, upstream: &[String], pir: &[St
     }
 }
 
+/// Intentional default changes against upstream, pinned per (id, platform
+/// label). Each row says pir DELIBERATELY resolves to these chords instead of
+/// the upstream row — unlike [`SPELLING_ALIASES`], these are different keys.
+///
+/// `app.model.cycleBackward`: upstream keeps `shift+ctrl+p` outside Windows
+/// keybindings, but `app.thinking.select` owns `ctrl+shift+p` on every
+/// platform, so the upstream non-Windows default was a dead chord (the
+/// thinking selector consumed it first). pir reuses upstream's OWN Windows
+/// default `alt+p` everywhere.
+const KNOWN_APP_DIVERGENCES: &[(&str, &str, &[&str])] =
+    &[("app.model.cycleBackward", "linux/macos", &["alt+p"])];
+
+fn pinned_divergence(id: &str, platform_label: &str) -> Option<&'static [&'static str]> {
+    KNOWN_APP_DIVERGENCES
+        .iter()
+        .find(|(row_id, row_label, _)| *row_id == id && *row_label == platform_label)
+        .map(|(_, _, intended)| *intended)
+}
+
 // ---------------------------------------------------------------------------
 // 1. Both layers are transcribed verbatim into pir's registries
 // ---------------------------------------------------------------------------
@@ -780,12 +799,22 @@ fn app_effective_defaults_match_upstream_on_every_platform() {
                 continue;
             }
             // Classified ids MUST resolve (registry or hint table) and match
-            // upstream chord-for-chord after spelling normalization.
+            // upstream chord-for-chord after spelling normalization — except
+            // the explicitly pinned divergences ([`KNOWN_APP_DIVERGENCES`]).
             let actual = canonical_keys(
                 &effective_app_keys(id, *platform)
                     .unwrap_or_else(|| panic!("{id} must resolve on {label}")),
             );
-            assert_eq!(actual, expected, "{id} on {label}");
+            if let Some(intended) = pinned_divergence(id, label) {
+                let intended = canonical_keys(&strings(intended));
+                assert_eq!(actual, intended, "{id} on {label}: documented divergence");
+                assert_ne!(
+                    expected, intended,
+                    "{id} on {label}: the divergence entry is stale (pir now matches upstream)"
+                );
+            } else {
+                assert_eq!(actual, expected, "{id} on {label}");
+            }
         }
     }
     // Every upstream app id is classified exactly once.
@@ -835,6 +864,16 @@ fn raw_tables_differ_from_upstream_only_by_documented_spelling_aliases() {
             }
             let upstream = strings(&upstream_app_effective(id, *platform));
             let pir = effective_app_keys(id, *platform).expect("app id must resolve");
+            if let Some(intended) = pinned_divergence(id, label) {
+                // The deliberate different-key change is pinned as-is; every
+                // other row must stay within the spelling aliases.
+                assert_eq!(
+                    pir,
+                    strings(intended),
+                    "{id} on {label}: documented divergence"
+                );
+                continue;
+            }
             assert_raw_differences_are_aliases(&format!("{id} on {label}"), &upstream, &pir);
         }
     }
@@ -920,9 +959,11 @@ fn action_layer_defaults_are_the_documented_table() {
         // selector: it dispatches upstream's `app.model.cycleForward` through
         // the `app.*` id table (wired in `handle_key`).
         (TuiAction::ModelSelector, &["ctrl+l"], "app.model.select"),
-        // EXTRA: upstream reaches the thinking selector via `/thinking`; on
-        // non-Windows this chord shadows upstream's unwired
-        // `app.model.cycleBackward` (shift+ctrl+p).
+        // EXTRA: upstream reaches the thinking selector via `/thinking`. On
+        // non-Windows this chord would shadow upstream's
+        // `app.model.cycleBackward` (shift+ctrl+p), so pir rebinds that id to
+        // upstream's own Windows default `alt+p` instead of leaving a dead
+        // chord (see [`KNOWN_APP_DIVERGENCES`]).
         (
             TuiAction::ThinkingSelector,
             &["ctrl+shift+p"],
@@ -1017,10 +1058,12 @@ fn editor_chords_dispatch_to_their_upstream_ids() {
             "{chord} must dispatch to {id}"
         );
     }
-    // Ctrl+D is context-split: `app.exit` on an empty editor (and the editor's
-    // deleteCharForward once there is text) — both must be wired.
+    // Ctrl+D is context-split: `app.exit` is the registry binding (the
+    // editor's delete-char-forward runs from the Exit handler when the editor
+    // has text). `tui.editor.deleteCharForward` no longer claims ctrl+d, so
+    // the same chord cannot be two ids.
     assert!(kb.matches(TuiAction::Exit, &event("ctrl+d")));
-    assert!(kb.matches_id("tui.editor.deleteCharForward", &event("ctrl+d")));
+    assert!(!kb.matches_id("tui.editor.deleteCharForward", &event("ctrl+d")));
     // Shift+backspace / shift+delete are the hardcoded upstream aliases
     // (editor.ts:841/845).
     assert!(delete_char_backward_key(&kb, &event("shift+backspace")));
@@ -1082,7 +1125,11 @@ fn app_chords_dispatch_to_their_upstream_ids() {
         assert!(kb.matches(TuiAction::FollowUp, &event("alt+enter")));
         assert!(kb.matches_app_id("app.message.dequeue", &event("alt+up")));
         assert!(kb.matches(TuiAction::Paste, &event("ctrl+v")));
-        assert!(kb.matches_app_id("app.model.cycleBackward", &event("shift+ctrl+p")));
+        // Deliberate divergence: upstream's non-Windows shift+ctrl+p is eaten
+        // by the thinking selector, so cycleBackward keeps upstream's Windows
+        // chord here too.
+        assert!(kb.matches_app_id("app.model.cycleBackward", &event("alt+p")));
+        assert!(!kb.matches_app_id("app.model.cycleBackward", &event("shift+ctrl+p")));
     }
     // `app.model.cycleForward` (ctrl+p) is dispatched through its own id now,
     // not through the selector: the wiring in `handle_key` checks it AFTER the
@@ -1294,21 +1341,35 @@ fn every_upstream_app_id_resolves_and_accepts_an_override() {
     // One override per id at once: no id is silently dropped, and the
     // canonical id always wins over the untouched default.
     let mut object = serde_json::Map::new();
-    for (id, _, _) in UPSTREAM_APP_KEYBINDINGS {
+    for (index, (id, _, _)) in UPSTREAM_APP_KEYBINDINGS.iter().enumerate() {
         object.insert(
             (*id).to_string(),
-            serde_json::Value::String("f12".to_string()),
+            serde_json::Value::String(app_override_chord(index)),
         );
     }
     let file =
         pir::config::keybindings::parse_keybindings(&serde_json::Value::Object(object).to_string());
     assert!(file.errors.is_empty(), "{:?}", file.errors);
     let kb = Keybindings::from_settings_and_file(None, Some(&file)).expect("resolve");
-    for (id, _, _) in UPSTREAM_APP_KEYBINDINGS {
+    for (index, (id, _, _)) in UPSTREAM_APP_KEYBINDINGS.iter().enumerate() {
+        let chord = app_override_chord(index);
         assert!(
-            kb.matches_app_id(id, &event("f12")),
-            "{id} must honor its keybindings.json override"
+            kb.matches_app_id(id, &event(&chord)),
+            "{id} must honor its keybindings.json override {chord}"
         );
+    }
+}
+
+/// A unique chord per id: same-scope collisions are now diagnosed and only one
+/// binding can own a chord, so the test cannot bind every id to `f12`.
+fn app_override_chord(index: usize) -> String {
+    let group = index / 12;
+    let number = index % 12 + 1;
+    match group {
+        0 => format!("f{number}"),
+        1 => format!("ctrl+f{number}"),
+        2 => format!("alt+f{number}"),
+        _ => format!("shift+f{number}"),
     }
 }
 

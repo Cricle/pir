@@ -304,3 +304,30 @@ fn clear_drops_slots_and_resets_the_active_session() {
     assert_eq!(store.active_session(), "");
     assert_eq!(store.state("s1"), TodoState::empty());
 }
+
+#[test]
+fn read_only_list_and_get_do_not_bump_the_revision() {
+    let store = store_with_session();
+    store.dispatch(&json!({ "action": "create", "subject": "a" }));
+    let after_create = store.revision("s1").expect("slot exists");
+    assert!(after_create > 0);
+
+    // `revision` drives the overlay's per-frame repaint; a read must not
+    // force one.
+    store.dispatch(&json!({ "action": "list" }));
+    assert_eq!(
+        store.revision("s1"),
+        Some(after_create),
+        "list is read-only"
+    );
+    store.dispatch(&json!({ "action": "get", "id": 1 }));
+    assert_eq!(store.revision("s1"), Some(after_create), "get is read-only");
+
+    // A same-status update changes nothing either.
+    store.dispatch(&json!({ "action": "update", "id": 1, "status": "pending" }));
+    assert_eq!(store.revision("s1"), Some(after_create), "no-op update");
+
+    // A real mutation still bumps exactly once.
+    store.dispatch(&json!({ "action": "update", "id": 1, "status": "in_progress" }));
+    assert_eq!(store.revision("s1"), Some(after_create + 1));
+}

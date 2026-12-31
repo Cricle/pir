@@ -238,6 +238,9 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<(), String> {
     let host = url
         .host_str()
         .ok_or_else(|| "push endpoint has no host".to_owned())?;
+    // A fully-qualified trailing dot is the same host (`localhost.` routes to
+    // loopback); normalize before the loopback/literal checks.
+    let host = host.strip_suffix('.').unwrap_or(host);
     match url.scheme() {
         "https" => {
             if host.eq_ignore_ascii_case("localhost") {
@@ -277,11 +280,16 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || ip.is_multicast())
         }
         std::net::IpAddr::V6(ip) => {
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local())
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return false;
+            }
+            // `::ffff:127.0.0.1` (and IPv4-compatible `::a.b.c.d`) routes to
+            // IPv4: judge the embedded address by the same private/link-local
+            // rules, otherwise an IPv4-mapped literal bypasses the SSRF guard.
+            if let Some(ipv4) = ip.to_ipv4() {
+                return is_public_ip(std::net::IpAddr::V4(ipv4));
+            }
+            !(ip.is_unique_local() || ip.is_unicast_link_local())
         }
     }
 }
@@ -297,6 +305,39 @@ fn endpoint_origin(endpoint: &str) -> Result<String, String> {
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
     Ok(format!("{}://{host}{port}", url.scheme()))
+}
+
+/// Host-only form of a push endpoint for logs and persisted `lastError`
+/// values. A push endpoint's path/query is the capability the push service
+/// accepts, so the full URL must never be written anywhere.
+#[doc(hidden)]
+pub fn redacted_endpoint(endpoint: &str) -> String {
+    match reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+    {
+        Some(host) => host,
+        None => "push endpoint (unparseable)".to_owned(),
+    }
+}
+
+/// Turn a failed POST into a message safe for logs and `lastError`.
+///
+/// `reqwest::Error`'s `Display` embeds the full request URL (including the
+/// endpoint's query capability), so only the error class and the endpoint host
+/// are kept.
+#[doc(hidden)]
+pub fn http_failure_message(endpoint: &str, error: &reqwest::Error) -> String {
+    let reason = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect failed"
+    } else if error.is_body() {
+        "body failed"
+    } else {
+        "request failed"
+    };
+    format!("{reason} contacting {}", redacted_endpoint(endpoint))
 }
 
 /// RFC 8291 payload encryption into the `aes128gcm` body the push service
@@ -394,7 +435,7 @@ pub async fn send(
         .body(body)
         .send()
         .await
-        .map_err(|error| PushError::Http(error.to_string()))?;
+        .map_err(|error| PushError::Http(http_failure_message(&subscription.endpoint, &error)))?;
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -539,9 +580,10 @@ impl PushService {
                 }
                 Err(error) => {
                     Metrics::incr(&metrics.push_failed);
+                    // Never log the capability URL: host only, like lastError.
                     tracing::debug!(
                         user_id,
-                        endpoint = row.endpoint,
+                        endpoint = redacted_endpoint(&row.endpoint),
                         "push delivery failed: {error}"
                     );
                     failed.push((row.endpoint, error.to_string()));

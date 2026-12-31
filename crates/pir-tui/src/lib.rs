@@ -14,6 +14,20 @@
 //! - user messages render as background blocks without any "You:" label;
 //! - the editor border color tracks the thinking level / bash mode.
 
+// TLS backend selection (the TUI's own reqwest plus the forwarded engine
+// choice). Cargo features are additive, so the mutual exclusion is enforced
+// here rather than by precedence.
+#[cfg(all(feature = "tls-native", feature = "tls-rustls"))]
+compile_error!(
+    "pir-tui: features `tls-native` and `tls-rustls` are mutually exclusive. \
+     Enable exactly one."
+);
+#[cfg(not(any(feature = "tls-native", feature = "tls-rustls")))]
+compile_error!(
+    "pir-tui: no TLS backend selected. Enable exactly one of `tls-native` \
+     (default) or `tls-rustls`."
+);
+
 pub mod alloc_trace;
 pub mod altscreen_search;
 pub mod ansi;

@@ -488,6 +488,53 @@ fn a_resumed_exclude_only_selection_does_not_restore_the_excluded_tool() {
     assert!(available.iter().any(|name| name == "grep"));
 }
 
+/// A paged (tail-first) resume must restore the recorded loadout from a
+/// system declaration that lives in the skipped on-disk prefix. The prefix is
+/// streamed once and only its System declarations are cloned; this pins the
+/// behavior that allocation-lean scan must preserve (a scan that only looked
+/// at the resident window would return `read` undeclared).
+#[test]
+fn a_paged_resume_restores_the_loadout_from_the_skipped_prefix() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pir-w14-paged-loadout-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let mut storage = SessionManager::create("C:\\repo", &dir).expect("create session");
+    storage
+        .append_message(declaration(&["read"]))
+        .expect("recorded declaration");
+    for index in 0..32 {
+        storage
+            .append_message(Message::User(UserMessage {
+                role: UserRole::User,
+                content: vec![pir::ai::types::ContentBlock::Text(TextContent {
+                    text: format!("turn {index} {}", "x".repeat(4096)),
+                    text_signature: None,
+                })],
+                tools_added: None,
+                tools_removed: None,
+                timestamp: index as u64 + 2,
+                sections: None,
+            }))
+            .expect("user turn");
+    }
+    let path = storage.path().to_path_buf();
+    drop(storage);
+    let paged = SessionManager::open_paged(&path, 2048, 4).expect("paged open");
+    assert!(
+        paged.is_paged(),
+        "fixture must leave the declaration in the skipped prefix"
+    );
+    let declared = session_declared(&run_registry(), None, Some(paged));
+    assert_eq!(declared, names(&["read"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A modifier-only `--tools` list already keeps its entries; adding an
 /// `--exclude-tools` list appends the exclusions after them, so the restore
 /// applies both in CLI order.

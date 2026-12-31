@@ -49,16 +49,25 @@ pir-phone-server user create alice --data-dir /var/lib/pir-phone
 pir-phone-server token create --user alice --kind user --name phone \
   --data-dir /var/lib/pir-phone
 
-# 3. 起服务。绑回环，TLS 交给前面的反向代理。
-pir-phone-server serve --data-dir /var/lib/pir-phone \
-  --listen 127.0.0.1:8787 --public-url https://phone.example.com
+# 3. 起服务。默认绑 0.0.0.0:9989，同一局域网里的手机可直接访问；
+#    --listen 可覆盖。
+pir-phone-server serve --data-dir /var/lib/pir-phone --listen 0.0.0.0:9989
 ```
+
+启动时服务端会打印实际绑定地址；绑通配地址时还会打印回环地址和局域网 URL，
+不会把 `0.0.0.0` 本身当作 URL 展示。
 
 `init` 同时会建一个 `admin` 用户并打印它的 `user` token——如果你不想另建用户，
 这就是第一个入口。重复跑 `init` 是安全的：它只报告已有的 admin id，不会再签
 发任何东西。
 
-公网部署时 TLS 不是可选项，而服务端自己不做 TLS。前面放 Caddy 或 Nginx：
+公网部署应改为绑回环，TLS 交给前面的反向代理。TLS 不是可选项，而服务端自己
+不做 TLS。前面放 Caddy 或 Nginx：
+
+```bash
+pir-phone-server serve --data-dir /var/lib/pir-phone \
+  --listen 127.0.0.1:8787 --public-url https://phone.example.com
+```
 
 ```caddy
 phone.example.com {
@@ -231,15 +240,16 @@ DOM 的 `pi-phone-custom` 事件，并在 `state.customEvents` 里保留最近 1
 
 ## 弱网、重放与离线消息
 
-中继给每一帧广播会话帧（status、snapshot、agent 事件）加上顶层 `seq` 与
-`epoch`。PWA 按会话把最新游标存进 `localStorage`，手动选择和 catalog 驱动的自动重连都在 `session-select`
+中继给除 cached status 外的每一帧广播会话帧（status、snapshot、agent 事件）加上顶层
+`seq` 与 `epoch`。cached status 是按 epoch 作用域缓存的例外：它不带 `seq`/`epoch`，
+也不进入 replay 游标。PWA 按会话把最新游标存进 `localStorage`，手动选择和 catalog 驱动的自动重连都在 `session-select`
 里带上 `afterSeq` + `epoch`。如果 agent 代次仍匹配、缺口还在每会话环形缓冲
 （256 帧 / 2 MiB）内，中继会先补发缺失帧，再走正常的 resync 快照；否则返回
 `server/error` code `resume-gap`，PWA 清掉游标并刷新。响应帧仍然只回请求方，
 不进入重放。PWA 会丢弃不新于游标的重复/旧 `seq`，而权威快照是替换而不是追加
 transcript，所以重放不会把同一条消息渲染两次。环形缓冲只在内存里；中继重启后
-回退为全新快照。`/api/metrics` 提供 `replayedFrames` / `replayGaps` 与 push
-计数，供运维观察。
+回退为全新快照。`/api/metrics` 提供 `replayedFrames` / `replayGaps` /
+`frameReorderDropped` 与 push 计数，供运维观察。
 
 断线时提交的 prompt 不会丢失，也不会自动重发，而是变成 **Pending offline**
 chip。它按会话存在 `localStorage`（`pi-phone-offline:<sessionId>`），刷新页面
@@ -277,7 +287,7 @@ token 取中继的 VAPID 公钥，在浏览器 push 服务订阅，再把订阅 
 | 参数 | 默认值 | 作用 |
 |---|---|---|
 | `--data-dir` | `./pir-phone-data` | 数据库、secret、附属文件 |
-| `--listen` | `127.0.0.1:8787` | HTTP/WS 绑定地址 |
+| `--listen` | `0.0.0.0:9989` | HTTP/WS 绑定地址 |
 | `--public-url` | 无 | PWA 与 `/api/health` 展示的规范地址 |
 | `--allowed-origin` | 同源 | 额外允许的浏览器来源（可重复） |
 
@@ -292,6 +302,7 @@ token 取中继的 VAPID 公钥，在浏览器 push 服务订阅，再把订阅 
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | `100000` | 等待智能体回复的命令数量上限 |
 | `PIR_PHONE_VAPID_PRIVATE_KEY` | `<data-dir>/vapid.json` | Web Push VAPID 私钥（base64url P-256 标量）；首次启动自动生成 |
 | `PIR_PHONE_VAPID_SUBJECT` | `mailto:admin@localhost` | 发送给推送服务的 VAPID `sub` 声明 |
+| `PI_PHONE_SERVER_URL` | 无 | `/phone-start` 的 server URL 默认值 |
 | `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` | 无 | `/phone-start` 的 device token 默认值（前者优先） |
 | `PI_PHONE_DEVICE_NAME` | 主机名 | 设备名默认值 |
 | `PI_PHONE_DEVICE_ID` | 自动生成 | 设备 id 默认值 |
@@ -365,7 +376,7 @@ bash scripts/phone_server_check.sh
 
 # mock agent：不需要 AgentSession 就能把 PWA 跑一遍。
 cargo run -p pir-phone-server --example mock_agent -- \
-  --server ws://127.0.0.1:8787 --token <device-token>
+  --server ws://127.0.0.1:9989 --token <device-token>
 
 # 真实 AgentSession + phone 插件 + 中继 + PWA，配一个脚本化的本地模型。
 cargo run --example phone_relay_demo --features phone

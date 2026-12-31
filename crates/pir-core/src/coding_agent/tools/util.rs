@@ -330,6 +330,36 @@ pub(super) fn workspace_path(cwd: &Path, requested: &str) -> Result<PathBuf, Str
     workspace_path_parts(cwd, requested).map(|parts| parts.candidate)
 }
 
+/// The ABSOLUTE filesystem path a read-only tool request names, after the
+/// same `~`/`@`/Unicode spelling pass and `.`/`..` resolution the confined
+/// resolver applies; `None` for a relative request (or a shell-substitution
+/// spelling, which [`workspace_path`] must report).
+///
+/// The read-only tools (read/grep) have the same reach as a shell command: a
+/// model working in a scratch directory routinely greps or opens a file in the
+/// project it was pointed at, and refusing the absolute spelling made it fall
+/// back to `bash grep`/`cat` (measured: acc1 t4, 434 s). The mutation tools
+/// keep the workspace confinement; this resolver is only wired into the two
+/// read-only tools.
+pub(super) fn absolute_tool_path(requested: &str) -> Option<PathBuf> {
+    if requested.contains("$(") || requested.contains("${") || requested.contains('`') {
+        return None;
+    }
+    let normalized = normalize_tool_path(requested);
+    let path = normalize_dot_segments(Path::new(&normalized));
+    path.is_absolute().then_some(path)
+}
+
+/// Resolve a READ-ONLY tool path: an absolute path is taken as-is (see
+/// [`absolute_tool_path`]), a relative one keeps the workspace-relative
+/// resolution and its escape refusal.
+pub(super) fn readable_path(cwd: &Path, requested: &str) -> Result<PathBuf, String> {
+    if let Some(absolute) = absolute_tool_path(requested) {
+        return Ok(absolute);
+    }
+    workspace_path(cwd, requested)
+}
+
 /// The three views one mutation target needs:
 /// * `root` — the canonical workspace root (the handle anchor),
 /// * `candidate` — the requested spelling joined to the root (the path the

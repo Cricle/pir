@@ -202,6 +202,13 @@ fn commit_blocking(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| sqlite_error("starting a commit", error))?;
     let (next_id, next_seq) = read_metadata(&transaction)?;
+    // The sequence ceiling is the wire-safe integer, not `i64::MAX`: a value
+    // above it cannot be read back exactly on the JSON boundary.
+    if next_seq > crate::ids::MAX_WIRE_INTEGER {
+        return Err(StorageError::Io(
+            "SQLite sequence space is exhausted".to_owned(),
+        ));
+    }
     let seq = Seq::from_raw(next_seq);
     check_global_ids(&transaction, &writes)?;
     check_document_actions(&transaction, &actions)?;
@@ -225,6 +232,10 @@ fn mint_id_blocking(connection: &mut Connection) -> Result<i64, StorageError> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| sqlite_error("starting an ID mint", error))?;
     let (next_id, _) = read_metadata(&transaction)?;
+    // IDs stop at the wire-safe integer for the same reason sequences do.
+    if next_id > crate::ids::MAX_WIRE_INTEGER {
+        return Err(StorageError::Io("SQLite ID space is exhausted".to_owned()));
+    }
     let following = next_id
         .checked_add(1)
         .ok_or_else(|| StorageError::Io("SQLite ID space is exhausted".to_owned()))?;

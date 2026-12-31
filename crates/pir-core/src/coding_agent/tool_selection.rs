@@ -623,6 +623,7 @@ const TOOL_TO_BUILTIN: &[(&str, &str)] = &[
     ("todo", builtin_names::TODO),
     ("subagent", builtin_names::SUBAGENT),
     ("send_to_agent", builtin_names::SUBAGENT),
+    ("send_to_parent", builtin_names::SUBAGENT),
     ("submit_plan", builtin_names::PLAN),
     ("plan_step", builtin_names::PLAN),
 ];
@@ -660,6 +661,15 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
                 "{}{}",
                 crate::plugins::BUILTIN_PATH_PREFIX,
                 builtin
+            )));
+        }
+        // `submit_plan` is only meaningful with the mode host that intercepts
+        // it; selecting the tool must not leave a dead tool behind.
+        if builtin == builtin_names::PLAN && seen.insert(builtin_names::MODE) {
+            paths.push(std::path::PathBuf::from(format!(
+                "{}{}",
+                crate::plugins::BUILTIN_PATH_PREFIX,
+                builtin_names::MODE
             )));
         }
     }

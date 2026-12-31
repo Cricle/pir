@@ -151,6 +151,14 @@ fn tool_policy_follows_the_definition() {
         FOREMAN_ALLOWED_TOOLS,
         "subagent"
     ));
+    assert!(
+        tool_allowed_in_definition(true, FOREMAN_ALLOWED_TOOLS, "send_to_agent"),
+        "a foreman must be able to steer its running workers"
+    );
+    assert!(
+        tool_allowed_in_definition(true, PLAN_ALLOWED_TOOLS, "send_to_agent"),
+        "a plan session must be able to steer its scouts"
+    );
 
     // Plan is read-only and does produce one.
     assert!(tool_allowed_in_definition(
@@ -169,11 +177,12 @@ fn tool_policy_follows_the_definition() {
         "edit"
     ));
 
-    // The two lists differ exactly by the plan tool, which is why neither
-    // needs a per-mode special case.
+    // The two lists differ by the plan tool plus the read-only bash surface
+    // plan mode needs to inspect repository state (the command itself is
+    // policed by `readonly_bash_violation`).
     let foreman_only: Vec<&&str> = PLAN_ALLOWED_TOOLS
         .iter()
         .filter(|tool| !FOREMAN_ALLOWED_TOOLS.contains(tool))
         .collect();
-    assert_eq!(foreman_only, vec![&"submit_plan"]);
+    assert_eq!(foreman_only, vec![&"submit_plan", &"bash"]);
 }

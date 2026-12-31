@@ -17,6 +17,12 @@ pub struct Metrics {
     pub push_pruned: AtomicU64,
     pub replayed_frames: AtomicU64,
     pub replay_gaps: AtomicU64,
+    /// Agent frames dropped at commit because they were not the direct
+    /// successor of the session's published cursor. Sequencing is single
+    /// flight, so the normal path keeps this at zero; a non-zero value means
+    /// a stray frame was rejected and the session's replay ring was cleared
+    /// (a client resync may follow).
+    pub frame_reorder_dropped: AtomicU64,
 }
 
 impl Metrics {
@@ -43,6 +49,7 @@ impl Metrics {
             push_pruned: self.push_pruned.load(Ordering::Relaxed),
             replayed_frames: self.replayed_frames.load(Ordering::Relaxed),
             replay_gaps: self.replay_gaps.load(Ordering::Relaxed),
+            frame_reorder_dropped: self.frame_reorder_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -63,6 +70,7 @@ pub struct MetricsSnapshot {
     pub push_pruned: u64,
     pub replayed_frames: u64,
     pub replay_gaps: u64,
+    pub frame_reorder_dropped: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]

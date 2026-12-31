@@ -128,6 +128,13 @@ impl RemoteStatus {
     }
 }
 
+/// Reads the host's most recently published session catalog.
+///
+/// The remote link asks for it on every connection attempt, so a reconnect
+/// advertises the pool sessions that are live now rather than the set captured
+/// when `/phone-start` ran.
+pub type CatalogProvider = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
+
 pub struct RemoteRuntime {
     pub status: RemoteStatus,
     pub token: String,
@@ -140,14 +147,19 @@ pub struct RemoteRuntime {
 }
 
 impl RemoteRuntime {
-    pub fn spawn(config: RemoteConfig, bridge: SessionBridge) -> Self {
+    pub fn spawn(config: RemoteConfig, bridge: SessionBridge, catalog: CatalogProvider) -> Self {
         let status = RemoteStatus::new(&config);
+        // The caller reads `status_text()` immediately after spawn; the loop
+        // task may not have run yet, so do not report the pre-connect "off"
+        // state for a command that just started connecting.
+        status.set(STATE_CONNECTING);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(remote_loop(
             config.clone(),
             bridge.clone(),
             status.clone(),
             shutdown_rx,
+            catalog,
         ));
         Self {
             status,
@@ -173,6 +185,7 @@ async fn remote_loop(
     bridge: SessionBridge,
     status: RemoteStatus,
     mut shutdown: watch::Receiver<bool>,
+    catalog: CatalogProvider,
 ) {
     let mut attempt = 0u32;
     loop {
@@ -186,7 +199,16 @@ async fn remote_loop(
         // stays pinned at the 30 s cap forever (attempt only reset on
         // shutdown before this).
         let mut connected_at: Option<Instant> = None;
-        match connect_once(&config, &bridge, &status, &mut shutdown, &mut connected_at).await {
+        match connect_once(
+            &config,
+            &bridge,
+            &status,
+            &mut shutdown,
+            &mut connected_at,
+            &catalog,
+        )
+        .await
+        {
             Ok(()) => {
                 attempt = 0;
             }
@@ -223,6 +245,7 @@ async fn connect_once(
     status: &RemoteStatus,
     shutdown: &mut watch::Receiver<bool>,
     connected_at: &mut Option<Instant>,
+    catalog: &CatalogProvider,
 ) -> anyhow::Result<()> {
     let mut request = config.server_url.clone().into_client_request()?;
     request.headers_mut().insert(
@@ -243,11 +266,15 @@ async fn connect_once(
 
     // The hello frame is a wire contract shared with the relay: its shape is
     // built by the engine-free crate so the client and the server-side
-    // descriptor cannot drift.
+    // descriptor cannot drift. The pool rows come from the host's LAST
+    // published catalog (read here, per connection attempt): the relay keeps
+    // every session the hello reports, so a parent-only reconnect would
+    // classify the pool children as stale and evict their phones.
     let cwd = std::env::current_dir()
         .ok()
         .map(|path| path.to_string_lossy().into_owned());
     let workspaces = build_workspaces(config, std::env::current_dir().ok().as_deref());
+    let pool_sessions = pir_builtin_phone::pool_session_descriptors(catalog().as_ref());
     let hello = pir_builtin_phone::hello_frame(
         &config.device_id,
         &config.device_name,
@@ -259,6 +286,7 @@ async fn connect_once(
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0),
         &workspaces,
+        &pool_sessions,
     );
     write.send(Message::Text(hello.to_string())).await?;
 
@@ -287,7 +315,15 @@ async fn connect_once(
             );
         }
     });
-    let mut known_pool_sessions: HashSet<String> = HashSet::new();
+    // Seed the diff baseline with the rows the hello advertised: the first
+    // catalog after a reconnect may already omit one of them (the pool child
+    // ended while the link was down), and the relay must be told to remove it
+    // instead of keeping a parallel row online.
+    let mut known_pool_sessions: HashSet<String> = pool_sessions
+        .iter()
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
 
     loop {
         tokio::select! {

@@ -151,7 +151,13 @@ export function renderMarkdownLite(text = "") {
     // An empty string is a valid result (e.g. a lone link-reference
     // definition); treating it as "not loaded" re-fires the ready event and
     // spins a full transcript repaint forever.
-    if (typeof parsed === "string") return parsed;
+    if (typeof parsed === "string") {
+      // A real table inside a scroll wrapper: narrow tables fill the column,
+      // wide ones scroll sideways instead of clipping the last columns.
+      return parsed
+        .replace(/<table>/g, '<div class="table-scroll"><table>')
+        .replace(/<\/table>/g, "</table></div>");
+    }
   } catch {
     // fall through to the plain-text fallback below
   }

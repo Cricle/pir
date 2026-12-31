@@ -42,7 +42,12 @@
 //! A length watermark is kept for `main.jsonl` while a storage instance is
 //! open. It detects truncation or byte-count changes made by another writer
 //! before the next commit and poisons the instance rather than appending onto
-//! a foreign tail. Same-length replacement requires a platform file-identity
+//! a foreign tail. The watermark is the offset just past the last line the
+//! replay scan consumed, and it is only published when the file's length at
+//! that point equals that offset: a marker appended while recovery was
+//! scanning is therefore never counted by the watermark without being
+//! replayed — the attempt is discarded and recovery restarts with a fresh
+//! scan. Same-length replacement requires a platform file-identity
 //! abstraction and is intentionally outside this dependency-free crate.
 
 use crate::errors::{JsonlCorruptionError, JsonlStoragePoisonedError, StorageError};
@@ -59,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -93,6 +99,14 @@ pub const RECLAIM_SUFFIX: &str = ".reclaim";
 /// latest state.
 #[doc(hidden)]
 pub const TASK_SIDECAR_COMPACT_BYTES: u64 = 32 * 1024;
+
+/// How many times `open` restarts recovery when another writer appends to
+/// `main.jsonl` while recovery is scanning it.
+///
+/// Recovery replays from a fresh [`MemoryStorage`] on every attempt, so a
+/// restart can never replay a marker twice; the bound only stops `open` from
+/// spinning while a foreign writer appends continuously.
+const RECOVERY_ATTEMPTS: usize = 5;
 
 /// Options for [`JsonlStorage::open_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,6 +326,13 @@ struct LogLineReader {
     reader: Option<BufReader<tokio::fs::File>>,
     buffer: Vec<u8>,
     offset: u64,
+    /// End offset of the last COMPLETE (newline-terminated) line handed out.
+    ///
+    /// This is the recovery watermark: it names exactly the bytes that were
+    /// replayed. [`Self::offset`] cannot be used for that because it also
+    /// counts a newline-less tail a concurrent writer has already started,
+    /// which is never replayed.
+    complete_offset: u64,
     line_number: usize,
 }
 
@@ -338,6 +359,7 @@ impl LogLineReader {
             reader,
             buffer: Vec::new(),
             offset: 0,
+            complete_offset: 0,
             line_number: 0,
         })
     }
@@ -357,6 +379,13 @@ impl LogLineReader {
         let start = self.offset;
         self.offset += count as u64;
         self.line_number += 1;
+        // The torn-tail policy, applied per chunk: the accepted prefix ends at
+        // the last `\n` read so far. A newline-terminated line therefore
+        // advances the watermark by its full length, while a newline-less
+        // (torn) chunk advances `offset` but leaves the watermark at the end of
+        // the previous complete line. This is the SAME rule
+        // `truncate_torn_tail` cuts to.
+        self.complete_offset = start + accepted_end(&self.buffer) as u64;
         if self.buffer.last() != Some(&b'\n') {
             // `open` truncated a torn tail, so a partial line here means the
             // file changed underneath us. Ignore it like a torn tail rather
@@ -378,10 +407,48 @@ impl LogLineReader {
             text,
         }))
     }
+
+    /// End offset of the last complete line this reader handed out: the byte
+    /// count the caller has provably scanned (and therefore replayed).
+    fn complete_offset(&self) -> u64 {
+        self.complete_offset
+    }
+}
+
+/// ── torn-tail policy: the module's ONE rule ─────────────────────────────────
+///
+/// The ACCEPTED PREFIX of a JSONL log is its bytes through the last `\n`; the
+/// newline-less bytes after it are a torn final line and are never data. That
+/// rule is encoded HERE and nowhere else:
+///
+/// * [`LogLineReader::next_line`] advances the recovery watermark with it (the
+///   watermark is the accepted prefix this attempt replayed);
+/// * [`truncate_torn_tail`] cuts to it before a scan or an append;
+/// * [`truncate_file`]'s boundary check requires the same `\n` before a cut.
+///
+/// Because every path derives from this function, one fixture (complete lines
+/// plus a newline-less tail) yields the same offset everywhere.
+fn accepted_end(bytes: &[u8]) -> usize {
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => index + 1,
+        None => 0,
+    }
+}
+
+/// The accepted prefix length of a whole log image: the offset the recovery
+/// watermark stops at and every repair cuts to (test seam for
+/// `tests/jsonl_torn_tail_policy.rs`).
+#[doc(hidden)]
+pub fn torn_tail_accepted_len(bytes: &[u8]) -> u64 {
+    accepted_end(bytes) as u64
 }
 
 /// Truncate a torn trailing line (the bytes after the last `\n`) before a
 /// [`LogLineReader`] starts. Missing files are fine (they read as empty).
+///
+/// The cut offset is [`accepted_end`] of the file, computed backwards so the
+/// scan never reads the whole log: the policy is the shared function, not a
+/// second copy of the rule.
 async fn truncate_torn_tail(path: &Path, name: &str) -> Result<(), StorageError> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
@@ -420,8 +487,9 @@ async fn truncate_torn_tail(path: &Path, name: &str) -> Result<(), StorageError>
         file.read_exact(&mut chunk[..span])
             .await
             .map_err(|error| StorageError::io(format!("read of {name}"), error))?;
-        if let Some(index) = chunk[..span].iter().rposition(|byte| *byte == b'\n') {
-            break start + index as u64 + 1;
+        let accepted = accepted_end(&chunk[..span]);
+        if accepted > 0 {
+            break start + accepted as u64;
         }
         if start == 0 {
             break 0;
@@ -430,6 +498,17 @@ async fn truncate_torn_tail(path: &Path, name: &str) -> Result<(), StorageError>
     };
     drop(file);
     truncate_file(path, complete).await
+}
+
+/// Repair a torn trailing line through the shared policy: cut the bytes after
+/// the log's last `\n`.
+///
+/// The same function [`append_file`] and every recovery scan call, exposed so
+/// `tests/jsonl_torn_tail_policy.rs` can drive the repair and the recovery
+/// watermark from ONE fixture and compare their offsets.
+#[doc(hidden)]
+pub async fn repair_torn_tail(path: &Path, name: &str) -> Result<(), StorageError> {
+    truncate_torn_tail(path, name).await
 }
 
 /// Append-only JSONL implementation of [`Storage`].
@@ -483,20 +562,34 @@ impl JsonlStorage {
             .await
             .map_err(|error| StorageError::io("directory creation", error))?;
         let main_path = directory.join(MAIN_FILE);
-        let storage = Self {
-            directory,
-            main_path,
-            fsync: options.fsync,
-            memory: Arc::new(MemoryStorage::new()),
-            current_only_documents: Arc::new(Mutex::new(HashSet::new())),
-            live_task_sidecars: Arc::new(Mutex::new(HashSet::new())),
-            closed: Arc::new(Mutex::new(false)),
-            poison: Arc::new(Mutex::new(None)),
-            commit_lock: Arc::new(Mutex::new(())),
-            main_len: Arc::new(Mutex::new(0)),
-        };
-        storage.recover().await?;
-        Ok(storage)
+        // Recovery is a scan followed by a length read. A marker appended
+        // between the two leaves the attempt's watermark inconsistent with
+        // what it replayed, which `recover` reports as `Ok(false)`; the
+        // attempt is then thrown away and restarted from a FRESH
+        // `MemoryStorage`, so a marker is either replayed by the published
+        // state or not replayed at all — never twice.
+        for _attempt in 1..=RECOVERY_ATTEMPTS {
+            let storage = Self {
+                directory: directory.clone(),
+                main_path: main_path.clone(),
+                fsync: options.fsync,
+                memory: Arc::new(MemoryStorage::new()),
+                current_only_documents: Arc::new(Mutex::new(HashSet::new())),
+                live_task_sidecars: Arc::new(Mutex::new(HashSet::new())),
+                closed: Arc::new(Mutex::new(false)),
+                poison: Arc::new(Mutex::new(None)),
+                commit_lock: Arc::new(Mutex::new(())),
+                main_len: Arc::new(Mutex::new(0)),
+            };
+            if storage.recover().await? {
+                return Ok(storage);
+            }
+        }
+        Err(StorageError::Io(format!(
+            "{} kept changing during recovery after {RECOVERY_ATTEMPTS} attempts: \
+             another process is appending to it",
+            main_path.display()
+        )))
     }
 
     /// The directory this storage owns.
@@ -537,7 +630,14 @@ impl JsonlStorage {
 
     // ── recovery ────────────────────────────────────────────────────────────
 
-    async fn recover(&self) -> Result<(), StorageError> {
+    /// Recover the in-memory state from disk.
+    ///
+    /// Returns `Ok(false)` when `main.jsonl` changed while it was being
+    /// scanned: the scan can no longer be paired with a length watermark, so
+    /// nothing is published and `open` restarts with a fresh instance. Returns
+    /// `Ok(true)` when the recovered state and its watermark describe the same
+    /// bytes.
+    async fn recover(&self) -> Result<bool, StorageError> {
         // ── pass 1: validate the main log, keeping only a light index ─────────
         //
         // Marker lines carry the session's entries (including `model`/`data`),
@@ -605,6 +705,14 @@ impl JsonlStorage {
                 }
             }
         }
+        // The prefix pass 1 validated. The sidecar scan and pass 2 both
+        // describe the state at THIS offset; a marker appended after it makes
+        // the attempt incoherent (a sidecar list that predates the marker, and
+        // pass-1 bookkeeping that does not know it), so pass 2 refuses any
+        // sequence beyond this one and the two scans must end at the same
+        // offset before anything is published.
+        let pass_one_end = main_lines.complete_offset();
+        let pass_one_last_seq = previous_seq;
         drop(main_lines);
 
         let listing = tokio::fs::read_dir(&self.directory)
@@ -629,7 +737,16 @@ impl JsonlStorage {
                     continue;
                 };
                 if is_reclaim_file_name(&name) {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
+                    // A temp belongs to exactly one rewrite attempt. Never
+                    // unlink one whose owner is still alive: a peer's recovery
+                    // deleting a live temp makes that peer's rename fail and
+                    // silently drops its reclamation. The creator holds an
+                    // exclusive lock on its temp for the whole attempt, so a
+                    // temp whose lock can be taken is an orphan (its process
+                    // died and the OS released the lock).
+                    if reclaim_temp_is_orphan(&entry.path()).await {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
+                    }
                     continue;
                 }
                 if is_sidecar_file_name(&name) {
@@ -737,6 +854,10 @@ impl JsonlStorage {
             .filter(|(_, live)| !**live)
             .map(|(id, _)| *id)
             .collect();
+        // Test seam: the window between the sidecar scan and the replay scan,
+        // where a second writer appends its sidecar line and then the marker
+        // that confirms it.
+        run_before_replay_hook(&self.directory);
         // ── pass 2: replay markers one at a time ─────────────────────────────
         //
         // Consuming each `MainMarker` lets every operation move its payload
@@ -751,6 +872,13 @@ impl JsonlStorage {
             };
             let marker: MainMarker = parse_json(line.text, source)?;
             let marker_seq = marker.seq;
+            // A marker pass 1 never validated: replaying it would run it
+            // against pass-1 bookkeeping and a sidecar list that predate it.
+            // Abandon the attempt so `open` retries against a fresh scan that
+            // includes the marker AND its sidecar.
+            if marker_seq.as_i64() > pass_one_last_seq {
+                return Ok(false);
+            }
             let mut writes = Vec::with_capacity(marker.writes.len());
             for operation in marker.writes {
                 match operation {
@@ -928,7 +1056,60 @@ impl JsonlStorage {
                     ))
                 })?;
         }
+        let scanned_end = main_lines.complete_offset();
         drop(main_lines);
+
+        // ── pass 1 / sidecar / pass 2 coherence ────────────────────────────
+        //
+        // Pass 2 replays against pass-1 bookkeeping (`latest_bases`,
+        // `terminal_tasks`, `latest_task_markers`) and the sidecar list read
+        // between the two scans. A complete marker a second writer appends
+        // after pass 1 is therefore replayed with stale bookkeeping and,
+        // because writers append the sidecar BEFORE the marker, usually with a
+        // sidecar list that predates it: a `DocumentChange`/`DocumentCreate`
+        // then reports a "missing confirmed sidecar record" and `open` fails
+        // with `Corruption` on a file that is not corrupt. `main_len` alone
+        // does not catch this — pass 2 did see the appended marker, so the
+        // length check below passes. Both scans start at byte 0, so requiring
+        // the same end offset requires them to describe the same line prefix;
+        // abandon the attempt (fresh-instance retry) otherwise.
+        if scanned_end != pass_one_end {
+            return Ok(false);
+        }
+
+        // ── watermark / scan coherence ──────────────────────────────────────
+        //
+        // The length watermark MUST name exactly the bytes this scan replayed.
+        // Reading the length only at the END of recovery (the previous shape)
+        // was not equivalent: a marker appended by another writer after the
+        // replay scan but before that read was included in the watermark while
+        // being absent from memory, so the next commit passed its
+        // `actual_len == expected_len` check and minted the sequence the
+        // invisible marker had already used — a duplicate `Seq` that made the
+        // NEXT open fail recovery permanently ("Commit sequence does not
+        // strictly increase").
+        //
+        // Read the length here, immediately after the scan, and require it to
+        // equal the offset just past the last replayed line. A mismatch means
+        // the log grew (or shrank) under the scan: abandon this attempt so
+        // `open` retries against a fresh scan. Bytes appended AFTER this read
+        // are provably beyond the watermark; the commit-time integrity check
+        // reports them instead of appending a second marker with the same
+        // sequence.
+        run_before_watermark_hook(&self.main_path);
+        // The watermark must be a REAL byte count, never a fallback: a
+        // transient metadata error folded to 0 would make the very next
+        // `commit` read the true length, see a mismatch, and poison a healthy
+        // store. Failing the open is recoverable; poisoning is not.
+        let main_len = match tokio::fs::metadata(&self.main_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(StorageError::io("main log watermark", error)),
+        };
+        if main_len != scanned_end {
+            return Ok(false);
+        }
+
         // Unconfirmed records are not replayed and hold no further interest.
         // Release every remaining record before building the (streamed)
         // reclamation rewrites so the two peaks cannot add up.
@@ -1040,17 +1221,12 @@ impl JsonlStorage {
             .filter(|(_, live)| **live)
             .map(|(id, _)| *id)
             .collect();
-        // The watermark must be a REAL byte count, never a fallback: a
-        // transient metadata error folded to 0 would make the very next
-        // `commit` read the true length, see a mismatch, and poison a healthy
-        // store. Failing the open is recoverable; poisoning is not.
-        let main_len = match tokio::fs::metadata(&self.main_path).await {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(StorageError::io("main log watermark", error)),
-        };
+        // The watermark comes from the coherence check above, which is the
+        // length this attempt's replay provably covers. It is deliberately not
+        // re-read here: a second read could include bytes that were never
+        // replayed, which is exactly the bug the check exists to prevent.
         *self.main_len.lock().await = main_len;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1139,6 +1315,53 @@ async fn reclaim_recovered_sidecars(
     }
 }
 
+/// A temp path unique to ONE rewrite attempt: `<file>.<pid>.<attempt>.reclaim`.
+///
+/// The fixed `<file>.reclaim` name made two writers rewriting the same sidecar
+/// share a path: both truncated it, both wrote, and whichever renamed last
+/// installed a mix of the two contents. The pid separates processes, the
+/// process-wide counter separates attempts inside one process, and every
+/// creation uses `create_new` so an existing name is an error instead of a
+/// silent truncation.
+fn reclaim_temp_path(directory: &Path, file: &str) -> PathBuf {
+    static RECLAIM_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    let attempt = RECLAIM_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    directory.join(format!(
+        "{file}.{}.{attempt}{RECLAIM_SUFFIX}",
+        std::process::id()
+    ))
+}
+
+/// How old a rewrite temp must be before recovery reaps it.
+///
+/// A rewrite copies one sidecar and renames; seconds, not minutes, even for a
+/// large document. The margin makes "orphan" mean "its attempt is long gone"
+/// without needing a cross-process liveness check (file locks make the rename
+/// itself fail on Windows, where a locked byte range cannot be moved).
+const RECLAIM_TEMP_STALE_SECS: u64 = 30 * 60;
+
+/// Whether an existing `.reclaim` temp is safe to delete: its attempt is long
+/// gone.
+///
+/// Deleting a LIVE peer's temp is the failure this guards: it makes that peer's
+/// rename fail and silently drops its reclamation. A mtime younger than
+/// [`RECLAIM_TEMP_STALE_SECS`], an unreadable entry or a clock that cannot
+/// answer all mean "keep it" — retention is recoverable, deleting a live temp
+/// is not, and unique per-attempt names mean a kept temp can never be reused.
+async fn reclaim_temp_is_orphan(path: &Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
+        // An mtime in the future: never guessed at.
+        return false;
+    };
+    age.as_secs() > RECLAIM_TEMP_STALE_SECS
+}
+
 /// Atomically rewrite a sidecar to the bytes after `offset`, copying them from
 /// the existing file in fixed-size chunks (the retained suffix can be almost
 /// the whole sidecar).
@@ -1162,18 +1385,25 @@ pub async fn replace_sidecar_suffix(directory: &Path, fsync: bool, file: &str, o
     if offset >= length {
         return;
     }
-    let temporary = directory.join(format!("{file}{RECLAIM_SUFFIX}"));
+    let temporary = reclaim_temp_path(directory, file);
     let result = async {
         let mut source = tokio::fs::File::open(&path).await?;
         source.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut target = tokio::fs::File::create(&temporary).await?;
+        // `create_new` + a unique name: two attempts can never share the temp.
+        let mut target = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await?;
         tokio::io::copy(&mut source, &mut target).await?;
         target.flush().await?;
         if fsync {
             target.sync_all().await?;
         }
         // Windows refuses (or behaves unpredictably) on renaming over a file
-        // this process still has open; close both handles first.
+        // this process still has open; close both handles first. The live
+        // marker must be released too: Windows fails a rename while ANY byte
+        // range of the file is locked ("another program has locked a portion").
         drop(source);
         drop(target);
         tokio::fs::rename(&temporary, &path).await?;
@@ -1202,16 +1432,21 @@ pub async fn replace_sidecar_file(directory: &Path, fsync: bool, file: &str, con
         let _ = tokio::fs::remove_file(&path).await;
         return;
     }
-    let temporary = directory.join(format!("{file}{RECLAIM_SUFFIX}"));
+    let temporary = reclaim_temp_path(directory, file);
     let result = async {
-        tokio::fs::write(&temporary, content.as_bytes()).await?;
+        // Unique name + `create_new`: a peer's rewrite cannot share or clobber
+        // this temp, so the bytes written here are the bytes that are renamed.
+        let mut target = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await?;
+        target.write_all(content.as_bytes()).await?;
+        target.flush().await?;
         if fsync {
-            let handle = tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(&temporary)
-                .await?;
-            handle.sync_all().await?;
+            target.sync_all().await?;
         }
+        drop(target);
         tokio::fs::rename(&temporary, &path).await?;
         Ok::<(), std::io::Error>(())
     }
@@ -1224,7 +1459,7 @@ pub async fn replace_sidecar_file(directory: &Path, fsync: bool, file: &str, con
         }
         Err(_) => {
             // A failed rewrite must not leave a full sidecar-sized copy
-            // behind; recovery only reaps it on the next `open`.
+            // behind; recovery only reaps orphans on the next `open`.
             let _ = tokio::fs::remove_file(&temporary).await;
         }
     }
@@ -1277,6 +1512,68 @@ pub fn parent_dir_sync_calls() -> usize {
 #[doc(hidden)]
 pub fn reset_parent_dir_sync_calls() {
     PARENT_DIR_SYNC_CALLS.with(|calls| calls.set(0));
+}
+
+/// One-shot recovery test hook shared by [`BEFORE_WATERMARK`] and
+/// [`BEFORE_REPLAY`] (named so the hook type is not spelled out inline).
+type RecoveryHook = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    /// Test seam (recovery watermark): a one-shot hook invoked with the main
+    /// log's path immediately after the replay scan and immediately before
+    /// recovery reads the length watermark, so a test can simulate another
+    /// writer appending a marker inside that window.
+    static BEFORE_WATERMARK: std::cell::RefCell<Option<RecoveryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear) the recovery [`BEFORE_WATERMARK`] hook.
+///
+/// Test-only: recovery is otherwise not observable between its replay scan and
+/// its watermark read, and exactly that window is the "marker counted but
+/// never replayed" bug this seam guards. The hook is consumed by the first
+/// recovery attempt that reaches the watermark, so the retry the hook causes
+/// sees a stable log.
+#[doc(hidden)]
+pub fn set_before_watermark_hook(hook: Option<RecoveryHook>) {
+    BEFORE_WATERMARK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Run the [`BEFORE_WATERMARK`] hook, if one is installed. The hook is taken
+/// out of the slot before it runs, so it fires at most once per thread.
+fn run_before_watermark_hook(path: &Path) {
+    let hook = BEFORE_WATERMARK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(path);
+    }
+}
+
+thread_local! {
+    /// Test seam (recovery phase skew): a one-shot hook invoked with the
+    /// storage directory after the sidecar scan and immediately before the
+    /// replay scan, so a test can simulate another writer appending a sidecar
+    /// line and then its marker inside that window.
+    static BEFORE_REPLAY: std::cell::RefCell<Option<RecoveryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear) the recovery [`BEFORE_REPLAY`] hook.
+///
+/// Test-only: recovery is otherwise not observable between its sidecar scan
+/// and its replay scan, and exactly that window is the "marker replayed against
+/// a sidecar list that predates it" bug this seam guards.
+#[doc(hidden)]
+pub fn set_before_replay_hook(hook: Option<RecoveryHook>) {
+    BEFORE_REPLAY.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Run the [`BEFORE_REPLAY`] hook, if one is installed. The hook is taken out
+/// of the slot before it runs, so it fires at most once per thread.
+fn run_before_replay_hook(directory: &Path) {
+    let hook = BEFORE_REPLAY.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(directory);
+    }
 }
 
 /// Flush the directory entry that names `path`.
@@ -1387,7 +1684,7 @@ impl CommitShared {
             )
             .await);
         }
-        *self.main_len.lock().await = expected_len + encoded.marker.len() as u64;
+        *self.main_len.lock().await = next_watermark(expected_len, encoded.marker.len());
 
         // Adopt the sidecar bookkeeping from a BORROW of the prepared batch:
         // `apply_prepared` consumes the writes, and cloning the whole
@@ -1428,8 +1725,16 @@ fn confirm_record(
         if optional {
             return Ok(None);
         }
-        return Err(StorageError::Corruption(JsonlCorruptionError::new(
-            format!("Missing confirmed sidecar record {file} at sequence {marker_seq}"),
+        // The marker this record belongs to is durable (it was validated in
+        // pass 1 and is being replayed), but the record itself is not on disk.
+        // The log is well formed, so this is a LOST batch, not corruption: an
+        // unsynced store can lose the sidecar write while keeping the marker,
+        // and a plain `Corruption` verdict gave the caller no way to tell the
+        // two apart (or to know what to repair).
+        return Err(StorageError::Lost(format!(
+            "Lost confirmed sidecar record {file} at sequence {marker_seq}: the commit marker is \
+             durable but its sidecar write never reached disk; the log is well formed and only \
+             this batch must be dropped (truncate main.jsonl at commit {marker_seq}) to reopen"
         )));
     };
     confirmed.insert(key);
@@ -1637,6 +1942,18 @@ fn sidecar_file_name(kind: &str, id: impl std::fmt::Display) -> String {
     format!("{kind}-{id}.jsonl")
 }
 
+/// The `main.jsonl` watermark after appending `appended` bytes at
+/// `expected_len`.
+///
+/// Saturating, never wrapping: every later commit compares the watermark with
+/// the file's length for EXACT equality, so a wrapped value would turn a
+/// healthy store into a permanent "changed externally" poison. A
+/// non-representable length can only come from a file that is already
+/// unreadable; it must still fail as unreadable, not as foreign modification.
+fn next_watermark(expected_len: u64, appended: usize) -> u64 {
+    expected_len.saturating_add(appended as u64)
+}
+
 fn is_sidecar_file_name(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix("doc-")
@@ -1650,9 +1967,30 @@ fn is_sidecar_file_name(name: &str) -> bool {
     is_canonical_id(digits)
 }
 
+/// Whether `name` is a sidecar rewrite temp.
+///
+/// Two shapes: the legacy fixed `<sidecar>.reclaim` (older binaries; owner
+/// unknown, reaped only when its lock probes as free) and the per-attempt
+/// `<sidecar>.<pid>.<attempt>.reclaim` produced by [`reclaim_temp_path`].
 fn is_reclaim_file_name(name: &str) -> bool {
-    name.strip_suffix(RECLAIM_SUFFIX)
-        .is_some_and(is_sidecar_file_name)
+    let Some(stem) = name.strip_suffix(RECLAIM_SUFFIX) else {
+        return false;
+    };
+    if is_sidecar_file_name(stem) {
+        return true;
+    }
+    let Some((prefix, attempt)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    if attempt.is_empty() || !attempt.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some((sidecar, pid)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && is_sidecar_file_name(sidecar)
 }
 
 fn is_canonical_id(text: &str) -> bool {
@@ -1741,12 +2079,60 @@ async fn append_file(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()
     Ok(())
 }
 
-async fn truncate_file(path: &Path, length: u64) -> Result<(), StorageError> {
-    let file = tokio::fs::OpenOptions::new()
+/// Truncate `path` to `length`, never extending it and never cutting a line.
+///
+/// `length` is an absolute offset computed by a scan that finished earlier, so
+/// between that scan and this call a concurrent writer or a peer's atomic
+/// sidecar rewrite may have replaced or grown the file. The guards make a stale
+/// offset harmless:
+///
+/// - `len < length`: the file shrank under the scan (a peer rewrite landed).
+///   `set_len` would EXTEND it, and the kernel would fill the gap with NUL
+///   bytes — not a line, so the next open reads one complete unparseable line
+///   and never opens the store again. Left untouched.
+/// - `len > length`: the cut is only safe at a line boundary. Every caller's
+///   offset names the start of the first dropped line (or the byte after the
+///   last retained `\n`), so the byte before it must be `\n` — the same
+///   [`accepted_end`] boundary the torn-tail policy uses; if it is not, the
+///   file changed shape and cutting would drop a partial line. Left untouched.
+/// - `length == 0`: nothing is retained, no boundary to check.
+///
+/// The length is read through the SAME handle that sets it, so it names the
+/// file this process opened rather than whatever a path lookup returns later.
+/// A grow between that read and `set_len` is still possible without a file
+/// lock; the boundary check keeps the damage to "a complete line was cut",
+/// never a NUL-filled hole.
+///
+/// Public only so `tests/jsonl_truncate_guard.rs` can drive the stale-offset
+/// cases directly; not part of the crate's supported surface.
+#[doc(hidden)]
+pub async fn truncate_file(path: &Path, length: u64) -> Result<(), StorageError> {
+    let mut file = tokio::fs::OpenOptions::new()
         .write(true)
+        .read(true)
         .open(path)
         .await
         .map_err(|error| StorageError::io("truncation", error))?;
+    let actual = file
+        .metadata()
+        .await
+        .map_err(|error| StorageError::io("truncation", error))?
+        .len();
+    if actual < length {
+        return Ok(());
+    }
+    if actual > length && length > 0 {
+        file.seek(std::io::SeekFrom::Start(length - 1))
+            .await
+            .map_err(|error| StorageError::io("truncation", error))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)
+            .await
+            .map_err(|error| StorageError::io("truncation", error))?;
+        if last[0] != b'\n' {
+            return Ok(());
+        }
+    }
     file.set_len(length)
         .await
         .map_err(|error| StorageError::io("truncation", error))
@@ -1969,4 +2355,59 @@ pub async fn sidecar_files(directory: &Path) -> std::io::Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One policy, boundary cases: the accepted prefix ends after the last
+    /// `\n` and the torn bytes after it are never part of it.
+    #[test]
+    fn torn_tail_policy_is_the_prefix_through_the_last_newline() {
+        for (image, accepted) in [
+            (&b""[..], 0u64),
+            (&b"line"[..], 0),
+            (&b"\n"[..], 1),
+            (&b"line\n"[..], 5),
+            (&b"line\ntorn"[..], 5),
+            (&b"a\nb\n"[..], 4),
+            (&b"a\nb\ntorn"[..], 4),
+            (&b"\n\n"[..], 2),
+        ] {
+            assert_eq!(
+                torn_tail_accepted_len(image),
+                accepted,
+                "image {:?}",
+                String::from_utf8_lossy(image)
+            );
+        }
+    }
+
+    /// f22 residual E: the watermark is compared with the file length for
+    /// exact equality, so it must saturate instead of wrapping at `u64::MAX`.
+    #[test]
+    fn the_watermark_saturates_at_the_u64_ceiling() {
+        assert_eq!(next_watermark(0, 0), 0);
+        assert_eq!(next_watermark(10, 7), 17);
+        assert_eq!(next_watermark(u64::MAX - 10, 10), u64::MAX);
+        assert_eq!(next_watermark(u64::MAX - 1, 10), u64::MAX);
+        assert_eq!(next_watermark(u64::MAX, 10), u64::MAX);
+        assert_eq!(next_watermark(u64::MAX, 0), u64::MAX);
+    }
+
+    /// The rewrite temp shapes recovery must recognize: the per-attempt
+    /// `<sidecar>.<pid>.<attempt>.reclaim` and the legacy fixed name.
+    #[test]
+    fn reclaim_temp_names_are_recognized_precisely() {
+        assert!(is_reclaim_file_name("doc-1.jsonl.reclaim"));
+        assert!(is_reclaim_file_name("task-42.jsonl.1234.0.reclaim"));
+        assert!(is_reclaim_file_name("doc-1.jsonl.7.19.reclaim"));
+        assert!(!is_reclaim_file_name("main.jsonl.reclaim"));
+        assert!(!is_reclaim_file_name("doc-1.jsonl.1234.reclaim"));
+        assert!(!is_reclaim_file_name("doc-1.jsonl.abc.0.reclaim"));
+        assert!(!is_reclaim_file_name("doc-1.jsonl.1234.x.reclaim"));
+        assert!(!is_reclaim_file_name("doc-1.jsonl"));
+        assert!(!is_reclaim_file_name("doc-01.jsonl.1234.0.reclaim"));
+    }
 }

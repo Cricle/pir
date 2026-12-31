@@ -1502,14 +1502,17 @@ impl AgentSession {
                     // (`blocking_lock`) and the async task never holds it
                     // across the write. One blocking task appends the whole
                     // tail, preserving the previous single-lock batch order.
-                    let appended: Vec<(String, Message, bool)> = {
+                    let appended: Vec<(String, JsonValue, bool)> = {
                         let mut to_append = Vec::new();
                         // Skip exactly the messages the sink already handled
                         // (per-ordinal identity: a failed append leaves its
                         // ordinal — and the whole tail — for this loop, in
-                        // produced order). The dispatch copy is taken only
-                        // when an `entry_appended` consumer wants this message.
-                        let mut dispatch_messages: Vec<Option<(Message, bool)>> = Vec::new();
+                        // produced order). The wire message is built only
+                        // when an `entry_appended` consumer wants it, BEFORE
+                        // the message moves into the append batch (the JSON
+                        // is needed after the write; building it here
+                        // replaces a clone of the whole message).
+                        let mut dispatch_messages: Vec<Option<(JsonValue, bool)>> = Vec::new();
                         let mut pending_ordinals = Vec::new();
                         for (ordinal, message) in produced.into_iter().enumerate() {
                             if persist_ledger.is_handled(ordinal) {
@@ -1517,7 +1520,8 @@ impl AgentSession {
                             }
                             let wants_subscriber = self.wants_entry_appended(&message);
                             if dispatch_entry_appended_to_plugins || wants_subscriber {
-                                dispatch_messages.push(Some((message.clone(), wants_subscriber)));
+                                dispatch_messages
+                                    .push(Some((message_json(&message), wants_subscriber)));
                             } else {
                                 dispatch_messages.push(None);
                             }
@@ -1594,32 +1598,39 @@ impl AgentSession {
                                 .collect()
                         }
                     };
-                    for (entry_id, message, wants_subscriber) in &appended {
+                    for (entry_id, message_wire, wants_subscriber) in appended {
                         // One wire payload per entry: the plugin dispatch
                         // and the session-level event share the same
-                        // upstream `SessionEntry` shape.
+                        // upstream `SessionEntry` shape. The tree is built
+                        // once; the plugin face borrows it and the session
+                        // event takes the SAME `entry` back out, so a
+                        // consumer pair never deep-clones the message.
                         crate::agent_session::events::note_entry_appended_wire_build();
-                        let entry_json = serde_json::json!({
-                            "id": entry_id,
-                            "message": message_json(message),
-                        });
+                        // Field-by-field: `json!` would re-serialize the
+                        // already-built message value, deep-copying the
+                        // whole assistant/tool-result payload per entry.
+                        let mut entry = serde_json::Map::with_capacity(2);
+                        entry.insert("id".to_owned(), JsonValue::String(entry_id));
+                        entry.insert("message".to_owned(), message_wire);
+                        let mut payload = serde_json::Map::with_capacity(2);
+                        payload.insert(
+                            "type".to_owned(),
+                            JsonValue::String("entry_appended".to_owned()),
+                        );
+                        payload.insert("entry".to_owned(), JsonValue::Object(entry));
+                        let mut payload = JsonValue::Object(payload);
                         if dispatch_entry_appended_to_plugins {
                             if let Some(plugins) = &self.plugins {
-                                emit_plugin_event(
-                                    plugins,
-                                    "entry_appended",
-                                    serde_json::json!({
-                                        "type": "entry_appended",
-                                        "entry": entry_json.clone(),
-                                    }),
-                                )
-                                .await;
+                                emit_plugin_event_in_place(plugins, "entry_appended", &mut payload)
+                                    .await;
                             }
                         }
-                        if *wants_subscriber {
-                            self.emit_session_event(SessionEvent::EntryAppended {
-                                entry: entry_json,
-                            });
+                        if wants_subscriber {
+                            let entry = payload
+                                .as_object_mut()
+                                .and_then(|payload| payload.remove("entry"))
+                                .unwrap_or(JsonValue::Null);
+                            self.emit_session_event(SessionEvent::EntryAppended { entry });
                         }
                     }
                 }

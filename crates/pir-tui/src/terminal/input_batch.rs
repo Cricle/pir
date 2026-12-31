@@ -1,8 +1,26 @@
 use super::*;
 
 pub fn event_loop_poll_timeout(work_in_flight: bool, next_deadline: Option<Duration>) -> Duration {
+    event_loop_poll_timeout_with(work_in_flight, next_deadline, ACTIVE_POLL_TIMEOUT)
+}
+
+/// [`event_loop_poll_timeout`] with the active-regime base supplied by the
+/// caller.
+///
+/// While a run STREAMS, the loop paints on the 33 ms frame cadence and delta
+/// text is coalesced to one queued event per [`DELTA_QUEUE_WINDOW`]; polling
+/// at the 16 ms input base then only adds wakeups that cannot produce a frame.
+/// The streaming caller therefore passes [`STREAM_FRAME_INTERVAL`], while
+/// every other in-flight state (dialogs, reload, countdowns, search walks)
+/// keeps the 16 ms base. Console input and the worker semaphore wake the wait
+/// immediately regardless of this timeout.
+pub fn event_loop_poll_timeout_with(
+    work_in_flight: bool,
+    next_deadline: Option<Duration>,
+    active: Duration,
+) -> Duration {
     let base = if work_in_flight {
-        ACTIVE_POLL_TIMEOUT
+        active
     } else {
         IDLE_POLL_TIMEOUT
     };
@@ -672,29 +690,27 @@ pub(crate) async fn worker_loop(
     // of the model, and feeds the same names+descriptions into autocomplete
     // via `NativeCommandProvider` (dynamic registry data, never a fixed list).
     let native_commands = session
-        .native_plugin_command_specs()
+        .native_plugin_command_specs_full()
         .into_iter()
-        .map(|(name, description)| SlashCommand {
-            name,
-            description,
-            argument_hint: None,
+        .map(|spec| SlashCommand {
+            name: spec.name,
+            description: spec.description,
+            argument_hint: spec.argument_hint,
         })
         .collect();
     let _ = events.send(WorkerEvent::NativeCommands(native_commands));
-    // Rust-backed plugin shortcuts are static too (`ctrl+shift+a` opens the
-    // subagent overlay, `ctrl+shift+t` collapses the todo dock). One snapshot
-    // lets the UI key path match synchronously and hand the dispatch to the
-    // worker.
-    let native_shortcuts = session
+    // The host-normalized shortcut set (native AND JS): keymap contributions
+    // with stable ids, the id → backend side map and the host diagnostics.
+    // `PluginHost::shortcut_snapshot` reads the registry this session was just
+    // built around, so bindings registered during host construction are
+    // included; later registrations (a `session_start` handler, `/reload`, a
+    // JS definition change) are picked up by the generation watch the UI runs
+    // against the live host.
+    let shortcut_snapshot = session
         .plugin_host()
-        .map(|host| {
-            host.rust_shortcuts()
-                .into_iter()
-                .map(|(key, description)| NativeShortcut { key, description })
-                .collect()
-        })
+        .map(pir_core::plugins::PluginHost::shortcut_snapshot)
         .unwrap_or_default();
-    let _ = events.send(WorkerEvent::NativeShortcuts(native_shortcuts));
+    let _ = events.send(WorkerEvent::ShortcutSnapshot(shortcut_snapshot));
     // Native plugin renderer/completion services bound to this session's
     // `PluginHost`; the UI consumes them at the existing renderer/completion
     // seams. `None` when the session has no plugin host or a host whose

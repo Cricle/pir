@@ -1108,9 +1108,7 @@ pub const RESUME_CONTINUATION_PROMPT: &str = "Continue the previous task from wh
 /// Env switch for opt-in breakpoint continuation on resume. Off by default so
 /// ordinary `--resume` semantics are unchanged.
 pub fn resume_on_error_enabled() -> bool {
-    std::env::var("PIR_RESUME_ON_ERROR")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    crate::config::flag::enabled("PIR_RESUME_ON_ERROR")
 }
 
 /// What a print run produced: the text to write on stdout plus the process

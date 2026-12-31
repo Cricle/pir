@@ -177,6 +177,65 @@ struct ExtensionFailureCacheFile {
 const EXTENSION_FAILURE_CACHE_VERSION: u32 = 1;
 /// Cap on a stored reason so one chatty failure cannot bloat the cache file.
 const EXTENSION_FAILURE_REASON_MAX_CHARS: usize = 300;
+/// Cap on retained entries. A long-lived agent dir accumulated one entry per
+/// failed extension path ever seen (472 entries / 126 KB on this machine,
+/// most of them deleted test fixtures); only paths whose files still exist
+/// can ever be skipped, so the store is bounded to the newest failures.
+const EXTENSION_FAILURE_CACHE_MAX_ENTRIES: usize = 64;
+/// Cap on the serialized cache file. A single entry is at most ~500 bytes
+/// (path + 300-char reason + fingerprint), so this also covers unusually
+/// long paths.
+const EXTENSION_FAILURE_CACHE_MAX_BYTES: usize = 32 * 1024;
+
+/// Evict what can never help and bound the store.
+///
+/// 1. entries whose extension file no longer exists (a deleted fixture can
+///    never be skipped again — the lookup re-stats the path anyway);
+/// 2. all but the [`EXTENSION_FAILURE_CACHE_MAX_ENTRIES`] newest failures;
+/// 3. oldest entries until the pretty-printed file fits
+///    [`EXTENSION_FAILURE_CACHE_MAX_BYTES`].
+///
+/// Returns whether anything was removed. Runs on every read and write, so an
+/// oversized file left by an older build shrinks on the next startup.
+fn prune_extension_failure_cache(file: &mut ExtensionFailureCacheFile) -> bool {
+    let before = file.entries.len();
+    file.entries
+        .retain(|key, _| Path::new(key.as_str()).exists());
+    if file.entries.len() > EXTENSION_FAILURE_CACHE_MAX_ENTRIES {
+        let mut by_age: Vec<(String, u64, u32)> = file
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.mtime_secs, entry.mtime_nanos))
+            .collect();
+        // Newest first; the tail is evicted.
+        by_age.sort_by_key(|entry| std::cmp::Reverse((entry.1, entry.2)));
+        for (key, _, _) in by_age.into_iter().skip(EXTENSION_FAILURE_CACHE_MAX_ENTRIES) {
+            file.entries.remove(&key);
+        }
+    }
+    // Byte cap: the entry cap keeps this loop short (at most MAX_ENTRIES
+    // serializations).
+    while !file.entries.is_empty() {
+        let size = serde_json::to_string_pretty(file)
+            .map(|text| text.len())
+            .unwrap_or(0);
+        if size <= EXTENSION_FAILURE_CACHE_MAX_BYTES {
+            break;
+        }
+        let oldest = file
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| (entry.mtime_secs, entry.mtime_nanos))
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(key) => {
+                file.entries.remove(&key);
+            }
+            None => break,
+        }
+    }
+    file.entries.len() != before
+}
 
 /// Path of the persistent extension-failure cache (`PI_EXT_RELOAD` is the
 /// manual bypass; the file lives beside the other `~/.pi/agent` state).
@@ -222,17 +281,35 @@ fn extension_fingerprint(path: &Path) -> Option<(u64, u32, u64)> {
 
 /// Read the failure cache; any I/O or parse problem degrades to an empty
 /// cache (the cost is one repeated failed load, never a broken startup).
+///
+/// Prunes on the way out (deleted fixtures, entry/byte caps). When pruning
+/// removed anything the file is rewritten immediately, so a cache grown by an
+/// older build shrinks on the next startup instead of waiting for a new
+/// failure.
 fn read_extension_failure_cache() -> ExtensionFailureCacheFile {
-    std::fs::read_to_string(extension_failure_cache_path())
+    let mut file = std::fs::read_to_string(extension_failure_cache_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if prune_extension_failure_cache(&mut file) {
+        file.version = EXTENSION_FAILURE_CACHE_VERSION;
+        write_extension_failure_cache(&mut file);
+    }
+    file
 }
 
 /// Persist the failure cache, creating the agent dir if needed. A write
 /// failure is silently ignored — the cache is an optimization, not state.
-fn write_extension_failure_cache(file: &ExtensionFailureCacheFile) {
-    let path = extension_failure_cache_path();
+/// The store is pruned first, so no caller can persist an unbounded file.
+fn write_extension_failure_cache(file: &mut ExtensionFailureCacheFile) {
+    write_extension_failure_cache_at(&extension_failure_cache_path(), file);
+}
+
+/// [`write_extension_failure_cache`] against an explicit file (the startup
+/// trim can address it without re-resolving the agent dir).
+fn write_extension_failure_cache_at(path: &Path, file: &mut ExtensionFailureCacheFile) {
+    prune_extension_failure_cache(file);
+    file.version = EXTENSION_FAILURE_CACHE_VERSION;
     if let Some(parent) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
             crate::ext_diag!("[ext] cannot create {}: {error}", parent.display());
@@ -241,12 +318,46 @@ fn write_extension_failure_cache(file: &ExtensionFailureCacheFile) {
     }
     match serde_json::to_string_pretty(file) {
         Ok(text) => {
-            if let Err(error) = std::fs::write(&path, text) {
+            if let Err(error) = std::fs::write(path, text) {
                 crate::ext_diag!("[ext] cannot write {}: {error}", path.display());
             }
         }
         Err(error) => crate::ext_diag!("[ext] cannot serialize the failure cache: {error}"),
     }
+}
+
+/// Trim the persistent failure cache at HOST STARTUP, regardless of whether
+/// this run loads extensions or may consult the cache.
+///
+/// The read path prunes, but it is reached only by hosts that USE the negative
+/// cache (print/json) and only when a load plan goes through
+/// [`partition_cached_extension_failures`]. A TUI/RPC start, an empty
+/// extension plan, or a run whose load result is empty therefore never touched
+/// the file, so a cache grown by an older build kept its stale entries across
+/// plain startups. This runs before the empty-plan early returns, so the
+/// ≤64-entry / 32 KiB bound holds after every start.
+fn trim_extension_failure_cache() {
+    let path = extension_failure_cache_path();
+    trim_extension_failure_cache_at(&path);
+}
+
+/// [`trim_extension_failure_cache`] against an explicit file (test seam).
+///
+/// A missing/corrupt file is left alone (nothing to bound; the next failure
+/// recreates it cleanly). Returns whether the file was rewritten.
+fn trim_extension_failure_cache_at(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(mut file) = serde_json::from_str::<ExtensionFailureCacheFile>(&text) else {
+        return false;
+    };
+    if !prune_extension_failure_cache(&mut file) {
+        return false;
+    }
+    file.version = EXTENSION_FAILURE_CACHE_VERSION;
+    write_extension_failure_cache_at(path, &mut file);
+    true
 }
 
 /// One-line reason summary for the cache: the first line of the error,
@@ -286,6 +397,9 @@ pub fn partition_cached_extension_failures(
     file_paths: Vec<PathBuf>,
     host_mode: &str,
 ) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    // Bound the store on every host that partitions a plan, including the
+    // interactive/RPC hosts that disable the negative cache itself.
+    trim_extension_failure_cache();
     if !extension_negative_cache_enabled(host_mode) {
         return (file_paths, Vec::new());
     }
@@ -352,8 +466,7 @@ fn update_extension_failure_cache(result: &crate::extensions::LoadResult) {
         }
     }
     if dirty {
-        file.version = EXTENSION_FAILURE_CACHE_VERSION;
-        write_extension_failure_cache(&file);
+        write_extension_failure_cache(&mut file);
     }
 }
 
@@ -572,6 +685,9 @@ async fn load_extension_runtime_impl(
     catalog: Option<&ModelCatalog>,
     bootstrap: bool,
 ) -> Option<ExtensionHandle> {
+    // Bound the persistent failure cache even when this host never consults it
+    // or has no extension plan to partition.
+    trim_extension_failure_cache();
     if paths.is_empty() {
         return None;
     }
@@ -749,6 +865,8 @@ pub async fn load_extension_runtime_strict_with_catalog(
     catalog: Option<&ModelCatalog>,
 ) -> crate::Result<(Option<ExtensionHandle>, Vec<ExtensionLoadFailure>)> {
     let mut failures: Vec<ExtensionLoadFailure> = Vec::new();
+    // Bound the persistent failure cache even for an empty plan.
+    trim_extension_failure_cache();
     if paths.is_empty() {
         return Ok((None, failures));
     }
@@ -1195,5 +1313,169 @@ pub async fn dispatch_user_bash_with_host(
                 }],
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod extension_failure_cache_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-ext-cache-prune-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn entry(mtime_secs: u64, reason: &str) -> CachedExtensionFailure {
+        CachedExtensionFailure {
+            mtime_secs,
+            mtime_nanos: 0,
+            size: 1,
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// A deleted extension file can never be skipped again; its record must
+    /// not survive the next startup (the 126 KB / 472-entry state this fix
+    /// was reported with was mostly deleted test fixtures).
+    #[test]
+    fn prune_drops_records_for_missing_files() {
+        let dir = temp_dir("missing");
+        let present = dir.join("present.js");
+        let missing = dir.join("missing.js");
+        std::fs::write(&present, "x").expect("fixture");
+        let mut file = ExtensionFailureCacheFile {
+            version: EXTENSION_FAILURE_CACHE_VERSION,
+            entries: [
+                (extension_failure_cache_key(&present), entry(10, "a")),
+                (extension_failure_cache_key(&missing), entry(11, "b")),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert!(prune_extension_failure_cache(&mut file));
+        assert_eq!(file.entries.len(), 1);
+        assert!(file
+            .entries
+            .contains_key(&extension_failure_cache_key(&present)));
+    }
+
+    /// More failed paths than the entry cap keeps only the newest failures.
+    #[test]
+    fn prune_caps_entries_keeping_the_newest() {
+        let dir = temp_dir("entries");
+        let mut entries = std::collections::BTreeMap::new();
+        for index in 0..(EXTENSION_FAILURE_CACHE_MAX_ENTRIES + 5) {
+            let path = dir.join(format!("ext-{index}.js"));
+            std::fs::write(&path, "x").expect("fixture");
+            entries.insert(extension_failure_cache_key(&path), entry(index as u64, "r"));
+        }
+        let mut file = ExtensionFailureCacheFile {
+            version: EXTENSION_FAILURE_CACHE_VERSION,
+            entries,
+        };
+        assert!(prune_extension_failure_cache(&mut file));
+        assert_eq!(file.entries.len(), EXTENSION_FAILURE_CACHE_MAX_ENTRIES);
+        assert!(!file
+            .entries
+            .contains_key(&extension_failure_cache_key(&dir.join("ext-0.js"))));
+        assert!(file
+            .entries
+            .contains_key(&extension_failure_cache_key(&dir.join(format!(
+                "ext-{}.js",
+                EXTENSION_FAILURE_CACHE_MAX_ENTRIES + 4
+            )))));
+    }
+
+    /// Startup trim (the P3 caveat): a stale oversized cache must shrink even
+    /// when this run never uses the negative cache or has no extension plan
+    /// (`load_extension_runtime_impl`/strict call the trim before their empty
+    /// early returns).
+    #[test]
+    fn startup_trim_bounds_a_stale_cache_without_a_load_plan() {
+        let dir = temp_dir("startup-trim");
+        let cache_path = dir.join("extension-fail-cache.json");
+        let reason = "x".repeat(EXTENSION_FAILURE_REASON_MAX_CHARS);
+        let mut entries = std::collections::BTreeMap::new();
+        for index in 0..100 {
+            let path = dir.join(format!("stale-extension-{index}.js"));
+            std::fs::write(&path, "x").expect("fixture");
+            entries.insert(
+                extension_failure_cache_key(&path),
+                entry(index as u64, &reason),
+            );
+        }
+        let stale = ExtensionFailureCacheFile {
+            version: EXTENSION_FAILURE_CACHE_VERSION,
+            entries,
+        };
+        std::fs::write(
+            &cache_path,
+            serde_json::to_string_pretty(&stale).expect("serialize"),
+        )
+        .expect("write stale cache");
+
+        assert!(
+            trim_extension_failure_cache_at(&cache_path),
+            "a 100-entry cache is trimmed"
+        );
+        let text = std::fs::read_to_string(&cache_path).expect("cache exists");
+        let trimmed: ExtensionFailureCacheFile = serde_json::from_str(&text).expect("cache parses");
+        // The entry cap applies first, then the byte cap evicts the oldest
+        // entries until the pretty-printed file fits.
+        assert!(
+            !trimmed.entries.is_empty()
+                && trimmed.entries.len() <= EXTENSION_FAILURE_CACHE_MAX_ENTRIES,
+            "{} entries",
+            trimmed.entries.len()
+        );
+        assert!(text.len() <= EXTENSION_FAILURE_CACHE_MAX_BYTES);
+        assert!(
+            !trimmed
+                .entries
+                .keys()
+                .any(|key| key.contains("stale-extension-0.js")),
+            "oldest entries are evicted"
+        );
+        assert!(
+            !trim_extension_failure_cache_at(&cache_path),
+            "a bounded cache is not rewritten again"
+        );
+    }
+
+    /// The serialized file is bounded even when every retained reason is at
+    /// the per-reason cap.
+    #[test]
+    fn prune_bounds_the_serialized_file_bytes() {
+        let dir = temp_dir("bytes");
+        let reason = "x".repeat(EXTENSION_FAILURE_REASON_MAX_CHARS);
+        let mut entries = std::collections::BTreeMap::new();
+        for index in 0..EXTENSION_FAILURE_CACHE_MAX_ENTRIES {
+            let path = dir.join(format!("byte-cap-extension-with-a-long-name-{index}.js"));
+            std::fs::write(&path, "x").expect("fixture");
+            entries.insert(
+                extension_failure_cache_key(&path),
+                entry(index as u64, &reason),
+            );
+        }
+        let mut file = ExtensionFailureCacheFile {
+            version: EXTENSION_FAILURE_CACHE_VERSION,
+            entries,
+        };
+        prune_extension_failure_cache(&mut file);
+        let size = serde_json::to_string_pretty(&file)
+            .expect("serialize")
+            .len();
+        assert!(
+            size <= EXTENSION_FAILURE_CACHE_MAX_BYTES,
+            "cache is {size} bytes, cap is {EXTENSION_FAILURE_CACHE_MAX_BYTES}"
+        );
     }
 }

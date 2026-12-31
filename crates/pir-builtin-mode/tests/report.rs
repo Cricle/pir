@@ -29,6 +29,7 @@ fn a_verified_report_names_changes_evidence_worktree_and_usage() {
             "src/b.rs".to_owned(),
             "tests/x.rs".to_owned(),
         ],
+        reported_files: Vec::new(),
         reviewer: Some(ReviewerLine {
             pass: true,
             evidence: "cargo test passed, the panel renders".to_owned(),
@@ -151,6 +152,7 @@ fn changed_files_are_capped_with_a_count_of_the_rest() {
     let report = DeliveryReport {
         verdict: Verdict::Verified,
         changed_files: files,
+        reported_files: Vec::new(),
         ..DeliveryReport::default()
     };
     let text = report.render();
@@ -189,6 +191,7 @@ fn report_lines_are_clipped_to_the_width() {
     let report = DeliveryReport {
         verdict: Verdict::Verified,
         changed_files: vec!["a/very/long/path/that/overflows/a/narrow/panel.rs".to_owned()],
+        reported_files: Vec::new(),
         reviewer: Some(ReviewerLine {
             pass: true,
             evidence: "x".repeat(200),
@@ -209,6 +212,7 @@ fn a_report_line_summarizes_the_verdict_and_file_count() {
     let line = pir_builtin_mode::report::report_line(&DeliveryReport {
         verdict: Verdict::Unverified,
         changed_files: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+        reported_files: Vec::new(),
         reason: Some("no reviewer PASS".to_owned()),
         ..DeliveryReport::default()
     });

@@ -19,6 +19,12 @@ use serde::{Deserialize, Serialize};
 /// The wire label of the baseline session mode: no mode plugin is governing.
 pub const NORMAL_LABEL: &str = "normal";
 
+/// The evidence judge the built-in modes use. It is also the only judge name
+/// a journal written before `judge_agent` existed can carry, which is why the
+/// replay recognizes it as the judge role when the mode config does not name
+/// one (see [`crate::journal::read_state`]).
+pub const DEFAULT_JUDGE_AGENT: &str = "reviewer";
+
 /// Identity of a session mode.
 ///
 /// ```

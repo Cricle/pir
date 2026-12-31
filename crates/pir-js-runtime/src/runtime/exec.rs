@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pir_node::process::{send_term, KILL_ESCALATION_GRACE};
+
 /// Result shape of `pi.exec` (upstream `ExecResult`, `exec.ts:32-40`):
 /// `code` is a plain number — `code ?? 0` (`exec.ts:137`) — so it is `i32`,
 /// not `Option`.
@@ -59,11 +61,6 @@ impl ExecAbort {
         self.triggered.load(Ordering::SeqCst) || self.shared.as_ref().is_some_and(|poll| poll())
     }
 }
-
-/// Grace period after the graceful term signal before the forced kill
-/// (upstream `exec.ts:56-61` "Force kill after 5 seconds if SIGTERM doesn't
-/// work").
-const KILL_ESCALATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Longest block between two abort/timeout/exit probes while `pi.exec` waits.
 ///
@@ -494,23 +491,4 @@ fn signal_aware_exit_code(status: &std::process::ExitStatus) -> i32 {
         }
     }
     1
-}
-
-/// Send the graceful termination signal first (upstream `killProcess`'s
-/// `proc.kill("SIGTERM")`, `exec.ts:55`). Windows has no graceful signal, so
-/// `Child::kill` (TerminateProcess) is the closest term step.
-fn send_term(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // The pid came from `Child::id()` and the process is ours to signal;
-        // SIGTERM is the graceful step upstream's killProcess relies on.
-        // SAFETY: `kill` takes no pointers and only signals the pid of a child
-        // this process spawned.
-        #[expect(unsafe_code, reason = "libc::kill on a child we spawned")]
-        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
 }

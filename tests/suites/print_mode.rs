@@ -28,6 +28,7 @@ use pir::agent::tool_batch::ToolResult;
 use pir::agent::tool_execution::{AgentTool, BoxFuture, ToolContext, ToolRegistry};
 use pir::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
 use pir::agent_session::SessionEvent;
+use pir::agent_session::{settings_compaction_config, threshold_model_for};
 use pir::ai::auth::ApiKeyAuth;
 use pir::ai::event_stream::AssistantMessageEventStream;
 use pir::ai::provider::{Provider, ProviderRegistry};
@@ -43,9 +44,8 @@ use pir::coding_agent::print::{
     partition_file_args, print_apply_max_turns, print_apply_retry, print_compaction_hook,
     print_loop_deps, print_plugin_host, print_retry_policy, print_tool_definitions,
     print_transport_hooks, print_transport_hooks_with_model, run_print_with_environment,
-    settings_compaction_config, should_replay_background, text_with_background_reports,
-    threshold_model_for, try_extension_command, OutputMode, PrintBackground, PrintOptions,
-    PrintSessionEventSink, SharedSession,
+    should_replay_background, text_with_background_reports, try_extension_command, OutputMode,
+    PrintBackground, PrintOptions, PrintSessionEventSink, SharedSession,
 };
 use pir::coding_agent::resources::ResourcePathOptions;
 use pir::coding_agent::session_resolve::SessionPlan;
@@ -2348,7 +2348,13 @@ async fn run_print_compaction_probe(
         thinking_level: ThinkingLevel::Off,
         hooks: pir::ai::types::ProviderStreamHooks::default(),
         session: Arc::clone(&session),
-        projected: None,
+        // The print host always installs the prompt-start projection
+        // (`run_print`); with no branch entries it is empty, exactly like a
+        // fresh transcript. `None` would put the hook on its PAGED/linear
+        // full-context path, whose threshold gate is the CONTENT floor and
+        // deliberately ignores the assistant usage record — the signal this
+        // probe triggers on.
+        projected: Some((Arc::new(Vec::new()), Arc::new(Vec::new()))),
         plugins: None,
         runtime: None,
         session_events: Some(recording_session_event_sink(Arc::clone(&frames))),
@@ -2597,9 +2603,13 @@ async fn run_print_double_compaction_probe() -> (
     // Gate = context_window - reserve = 200 tokens: the seeded conversation's
     // assistant usage and the LARGE second tool turn cross it; the small first
     // tool turn (10 tokens) stays below it, so the second compaction can only
-    // happen after request 1.
+    // happen after request 1. The window itself must stay above the
+    // summarizer's minimum (6400 = 4096 safety + 1024 framing + 1024 output +
+    // 256 chunk) or the summarizer refuses the run up front instead of
+    // summarizing, so the gate is carved out of a workable window with a
+    // near-window reserve.
     let mut model = test_model();
-    model.context_window = 1_000;
+    model.context_window = 8_192;
     let registry = {
         let mut registry = ProviderRegistry::default();
         registry.set_provider(Arc::new(CompactionSummaryProvider {
@@ -2693,7 +2703,7 @@ async fn run_print_double_compaction_probe() -> (
     let hook = print_compaction_hook(pir::coding_agent::print::PrintCompactionInputs {
         config: CompactionConfig {
             enabled: true,
-            reserve_tokens: 800,
+            reserve_tokens: 7_992,
             keep_recent_tokens: 1,
         },
         model,
@@ -3015,7 +3025,13 @@ async fn run_print_append_failure_probe(
         thinking_level: ThinkingLevel::Off,
         hooks: pir::ai::types::ProviderStreamHooks::default(),
         session: Arc::clone(&session),
-        projected: None,
+        // The print host always installs the prompt-start projection
+        // (`run_print`). The seeded entry was taken off the leaf path
+        // (`reset_leaf`), so the run's branch has no entries. `None` would
+        // put the hook on its PAGED/linear full-context path, whose threshold
+        // gate is the CONTENT floor and ignores the assistant usage record
+        // this probe triggers on.
+        projected: Some((Arc::new(Vec::new()), Arc::new(Vec::new()))),
         plugins: None,
         runtime: None,
         session_events: Some(recording_session_event_sink(Arc::clone(&frames))),
@@ -5540,19 +5556,11 @@ fn first_print_request_honours_the_lane_declaration() {
     let wire = request_tool_names(&bodies[0]);
     let prompt_tools = request_prompt_tool_names(&bodies[0]);
 
-    // The small lane declares `read/bash/edit/write` (plus `tool_search` when
-    // registered) — never the inspection trio, background controls, todo or
-    // subagent. Before PIR-BIN-117 this first request carried all twelve of
-    // the pre-lane default loadout.
-    for absent in [
-        "find",
-        "grep",
-        "ls",
-        "bg_abort",
-        "bg_status",
-        "todo",
-        "subagent",
-    ] {
+    // The small lane declares `read/bash/edit/write` plus the default `grep`
+    // (a default tool since the native-grep change) — never the inspection
+    // pair, background controls, todo or subagent. Before PIR-BIN-117 this
+    // first request carried all twelve of the pre-lane default loadout.
+    for absent in ["find", "ls", "bg_abort", "bg_status", "todo", "subagent"] {
         assert!(
             !wire.iter().any(|name| name == absent),
             "the small lane must not declare `{absent}`: {wire:?}"
@@ -5562,7 +5570,7 @@ fn first_print_request_honours_the_lane_declaration() {
             "the prompt's <tools> must not list `{absent}`: {prompt_tools:?}"
         );
     }
-    for expected in ["read", "bash", "edit", "write"] {
+    for expected in ["read", "bash", "edit", "write", "grep"] {
         assert!(
             wire.iter().any(|name| name == expected),
             "the lane declares `{expected}`: {wire:?}"
@@ -5655,16 +5663,10 @@ fn before_agent_start_section_mutation_keeps_the_lane_surface() {
 
     // The handler's section mutation must not widen the declaration back to
     // the pre-lane set: the lane still hides these from both the wire and the
-    // prompt.
-    for absent in [
-        "find",
-        "grep",
-        "ls",
-        "bg_abort",
-        "bg_status",
-        "todo",
-        "subagent",
-    ] {
+    // prompt. `grep` is no longer in this list — it is a default-lane tool
+    // since the native-grep change — but it must still be declared exactly
+    // once, from the lane, not from the pre-lane snapshot.
+    for absent in ["find", "ls", "bg_abort", "bg_status", "todo", "subagent"] {
         assert!(
             !wire.iter().any(|name| name == absent),
             "the lane's wire must not declare `{absent}` after an options mutation: {wire:?}"
@@ -5674,6 +5676,14 @@ fn before_agent_start_section_mutation_keeps_the_lane_surface() {
             "the prompt must not list `{absent}` after an options mutation: {prompt_tools:?}"
         );
     }
+    assert!(
+        wire.iter().filter(|name| name.as_str() == "grep").count() == 1,
+        "the default lane declares `grep` exactly once: {wire:?}"
+    );
+    assert!(
+        prompt_tools.iter().any(|name| name == "grep"),
+        "the prompt's <tools> lists `grep` after an options mutation: {prompt_tools:?}"
+    );
     let wire_without_snippetless: Vec<String> = wire
         .iter()
         .filter(|name| name.as_str() != "send_to_agent")

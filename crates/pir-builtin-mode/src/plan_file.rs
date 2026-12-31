@@ -102,6 +102,11 @@ pub struct PlanTask {
     /// What the step is, in the model's own words — also the join key when a
     /// `todo` item tracks the same work.
     pub subject: String,
+    /// Per-step acceptance check (a command or a concrete observable). The
+    /// reviewer is asked to verify each step against this, so a plan cannot
+    /// pass on a global command alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
     #[serde(default)]
     pub status: PlanTaskStatus,
 }
@@ -111,9 +116,29 @@ impl PlanTask {
         Self {
             id,
             subject: subject.into(),
+            acceptance: None,
             status: PlanTaskStatus::Pending,
         }
     }
+}
+
+/// One file the plan expects to touch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanFileEntry {
+    pub path: String,
+    #[serde(default)]
+    pub change: String,
+}
+
+/// The review-only half of a submission: the chosen approach, the files, and
+/// an optional diff preview. None of it is applied by approval; it exists so a
+/// reviewer can see the shape of the change without reading the prose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanDetails {
+    pub approach: Option<String>,
+    pub files: Vec<PlanFileEntry>,
+    pub diff: Option<String>,
 }
 
 /// A submitted plan as it lives on disk.
@@ -123,6 +148,17 @@ pub struct PlanFile {
     pub version: u8,
     #[serde(default)]
     pub plan: String,
+    /// The chosen approach and the alternatives it beat, when the model
+    /// supplied them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach: Option<String>,
+    /// Files the plan expects to touch, with a one-line change description.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PlanFileEntry>,
+    /// Optional unified-diff preview. Display-only: approval installs the
+    /// contract, not a patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
     /// Verbatim shell commands that accept the work.
     #[serde(default)]
     pub verification: Vec<String>,
@@ -133,6 +169,15 @@ pub struct PlanFile {
     /// The approval id once the plan has been decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// The decision written when it is made: `approved`, `denied`,
+    /// `expired`, or `cancelled`. The journal stays authoritative; this is
+    /// the sidecar's own record so a reader without the journal (a script,
+    /// `pir foreman approve`) sees the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// Wall-clock time of the decision, milliseconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_ms: Option<u64>,
 }
 
 impl Default for PlanFile {
@@ -140,10 +185,15 @@ impl Default for PlanFile {
         Self {
             version: PLAN_VERSION,
             plan: String::new(),
+            approach: None,
+            files: Vec::new(),
+            diff: None,
             verification: Vec::new(),
             tasks: Vec::new(),
             revised_at_ms: 0,
             approval: None,
+            decision: None,
+            decided_at_ms: None,
         }
     }
 }
@@ -156,14 +206,37 @@ impl PlanFile {
         tasks: Vec<PlanTask>,
         approval: Option<String>,
     ) -> Self {
+        Self::submitted_with_details(plan, verification, tasks, approval, PlanDetails::default())
+    }
+
+    /// [`Self::submitted`] with the review-only approach/files/diff fields.
+    pub fn submitted_with_details(
+        plan: impl Into<String>,
+        verification: Vec<String>,
+        tasks: Vec<PlanTask>,
+        approval: Option<String>,
+        details: PlanDetails,
+    ) -> Self {
         Self {
             version: PLAN_VERSION,
             plan: plan.into(),
+            approach: details.approach,
+            files: details.files,
+            diff: details.diff,
             verification,
             tasks,
             revised_at_ms: now_ms(),
             approval,
+            decision: None,
+            decided_at_ms: None,
         }
+    }
+
+    /// Record the decision in the sidecar. A later decision (a reopened plan)
+    /// overwrites the previous one.
+    pub fn set_decision(&mut self, decision: &str) {
+        self.decision = Some(decision.to_owned());
+        self.decided_at_ms = Some(now_ms());
     }
 
     /// Whether this file holds anything worth showing.

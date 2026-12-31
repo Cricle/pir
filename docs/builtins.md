@@ -247,10 +247,13 @@ suppresses the JS `pi-tool-repair` package.
   back mid-run. Both queue on the receiver's OWN session — `steer` lands before
   its next model request, `followUp` once it would otherwise stop — so a
   message is real input, not a tool-side echo. Each exchange is recorded on the
-  run board and rendered as a coordination thread in the subagent view. An
-  agent whose `tools:` frontmatter narrows the set must list `send_to_parent`
-  itself: the allowlist is the hard capability gate and is never widened
-  implicitly.
+  run board, rendered as a coordination thread in the subagent view, and
+  appended to `<session>.agents.jsonl` so it survives a restart. `send_to_parent`
+  is implicit (a child with a live parent always gets it); only an explicit
+  empty `tools: []` disables it. `executor: "process"` children keep their stdin
+  open as a JSON-lines control channel, so `send_to_agent` steers them too;
+  their `send_to_parent` reports travel back as marked stderr lines that the
+  parent forwards to its own session.
 - **`mode`** — the mode *host*: `/mode <label>|normal|auto`, `/approvals`,
   first-prompt lane sizing, the `MODE:`/`PHASE:` status cells, the activity band
   and the panel. It defines no mode of its own. The band reads
@@ -261,11 +264,23 @@ suppresses the JS `pi-tool-repair` package.
   the panel. See [`foreman.md`](foreman.md).
 - **`plan`** — the investigation mode as a plugin: a read-only `ModeDefinition`,
   the `submit_plan` exit tool, the `plan_step` progress tool (armed only under an
-  approved plan), `/plan status|panel|approve|deny|clear`, `alt+m` to toggle the
+  approved plan), `/plan` to toggle the mode (`/plan enter|exit` to state the
+  direction; `status|panel|approve|deny|clear` remain), `alt+m` to toggle the
   mode and `ctrl+shift+n` for the panel, and the `<session>.plan.json` plan of
-  record. This native mode **replaces the third-party `pi-plan` package**:
-  `pi-plan`'s `[DONE:n]` markers are not understood — a plan's steps are `tasks`
-  in the sidecar. See [`foreman.md`](foreman.md#plan-of-record).
+  record. `--plan` loads `builtin:mode` + `builtin:plan` and starts the first
+  session in plan mode. Plan approval keys are `a` approve, `d` deny, `r`
+  request changes, and `w` approve & delegate (the contract is installed, then
+  the session switches to foreman so the plan's tasks go to workers and a
+  reviewer). Plan mode may run read-only `git status|diff|log|show`, `ls`,
+  `pwd`, `cat`, `head`, `tail`, and `wc`; every other shell form is refused at
+  the tool-call gate. The plan panel and `/approvals` review show the chosen
+  `approach`, the `files` list, and an optional `diff` preview alongside the
+  steps; none of it is applied as a patch. If a plan-mode run writes a
+  plan-shaped answer as prose instead of calling `submit_plan`, it gets one
+  follow-up nudge per user prompt. This native mode **replaces the third-party
+  `pi-plan` package**: `pi-plan`'s `[DONE:n]` markers are not understood — a
+  plan's steps are `tasks` in the sidecar, each with an optional `acceptance`
+  check. See [`foreman.md`](foreman.md#plan-of-record).
 - **`mcp`** — MCP server clients and tool exposure. See [`mcp.md`](mcp.md).
 - **`codemode`** — a sandboxed QuickJS script whose only bridge is
   `await executeTool(name, params)`. It runs in a worker process by default

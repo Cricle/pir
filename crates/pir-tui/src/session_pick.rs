@@ -15,7 +15,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
 use pir_core::session_manager::search::{
@@ -35,6 +38,7 @@ pub use pir_core::coding_agent::session_delete::{
 // `crate` re-exports used below.
 use crate::dialogs::DialogKey;
 use crate::editor::Editor;
+use crate::terminal::is_text_input_key;
 use crate::truncate_to_width;
 
 /// Sort modes (upstream `SortMode`): threaded (parent-session tree, newest
@@ -237,12 +241,26 @@ pub fn filter_rows(
 ) -> Vec<usize> {
     let trimmed = query.trim();
     let parsed = SessionSearchQuery::parse(query);
-    let scored: Vec<(usize, f64)> = rows
-        .iter()
+    let scored = score_rows(rows, &parsed, trimmed.is_empty(), named_only);
+    order_scored(rows, scored, sort_mode, trimmed.is_empty())
+}
+
+/// Score every row the query keeps, in listing order (the synchronous half of
+/// [`filter_rows`]). The interactive picker's search worker runs this same
+/// function on its own thread, one row at a time, so both paths share the
+/// exact matching and filtering rules.
+#[doc(hidden)]
+pub fn score_rows(
+    rows: &[SessionRow],
+    parsed: &SessionSearchQuery,
+    query_is_empty: bool,
+    named_only: bool,
+) -> Vec<(usize, f64)> {
+    rows.iter()
         .enumerate()
         .filter(|(_, row)| !named_only || row.has_name())
         .filter_map(|(index, row)| {
-            if trimmed.is_empty() {
+            if query_is_empty {
                 return Some((index, 0.0));
             }
             let fields = SessionSearchFields {
@@ -251,11 +269,28 @@ pub fn filter_rows(
                 name: row.name.as_deref(),
                 all_messages_text: &row.all_messages_text,
             };
-            match_session_search(&fields, &parsed).map(|score| (index, score))
+            match_session_search(&fields, parsed).map(|score| (index, score))
         })
-        .collect();
+        .collect()
+}
+
+/// Order scores for display (the sorting half of [`filter_rows`]).
+///
+/// The picker's worker delivers scores in completion order, so the input is
+/// first normalised to listing order: every comparison below is a stable sort,
+/// and `filter_rows` has always fed it listing-ordered scores. Normalising
+/// here makes a streamed result sequence produce byte-identical row order to
+/// the synchronous path (result parity is tested).
+#[doc(hidden)]
+pub fn order_scored(
+    rows: &[SessionRow],
+    mut scored: Vec<(usize, f64)>,
+    sort_mode: SortMode,
+    query_is_empty: bool,
+) -> Vec<usize> {
+    scored.sort_by_key(|entry| entry.0);
     match sort_mode {
-        SortMode::Relevance if !trimmed.is_empty() => {
+        SortMode::Relevance if !query_is_empty => {
             // Lower score is better; ties break newest-first (upstream
             // `filterAndSortSessions` relevance mode).
             let mut scored = scored;
@@ -271,7 +306,7 @@ pub fn filter_rows(
             indices.sort_by(|a, b| rows[*b].modified_ms.cmp(&rows[*a].modified_ms));
             indices
         }
-        SortMode::Threaded if trimmed.is_empty() => {
+        SortMode::Threaded if query_is_empty => {
             let order = build_threaded_order(rows);
             let index_set: std::collections::HashSet<usize> =
                 scored.into_iter().map(|(index, _)| index).collect();
@@ -287,6 +322,329 @@ pub fn filter_rows(
             indices
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Off-thread search
+// ---------------------------------------------------------------------------
+
+/// One scoring request handed to the [`PickerSearch`] worker.
+struct SearchRequest {
+    generation: u64,
+    rows: Arc<Vec<SessionRow>>,
+    query: String,
+    named_only: bool,
+}
+
+/// The picker state the worker was last asked about. Re-submitting only on a
+/// real change keeps typing from queueing one request per repaint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestSignature {
+    rows_len: usize,
+    rows_stamp: u64,
+    query: String,
+    sort_mode: SortMode,
+    named_only: bool,
+    list_all: bool,
+}
+
+/// One streamed batch of scored rows from [`PickerSearch`].
+///
+/// `done` marks the final batch of its generation; every earlier batch carries
+/// the rows matched so far, so the picker can paint provisional results while
+/// a multi-second transcript is still being scanned.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SearchBatch {
+    pub generation: u64,
+    pub scored: Vec<(usize, f64)>,
+    pub done: bool,
+}
+
+/// Off-thread session search for the picker.
+///
+/// The picker's first query must read and lowercase every listed transcript;
+/// on a 100 MB session that is seconds of blocking work, and doing it on the
+/// UI thread froze the picker for 6-13 s (measured) before the first repaint.
+/// This worker runs the identical [`score_rows`] matching on its own thread and
+/// streams batches back over a channel, so the UI keeps painting, partial
+/// results appear as they are found, and the parent thread stays responsive.
+///
+/// The worker owns the search corpus caches for its lifetime (they are
+/// thread-local), so successive keystrokes reuse the already-read and
+/// lowercased transcripts instead of re-reading them. Dropping the handle stops
+/// the worker (between rows) and releases that thread's caches.
+#[doc(hidden)]
+pub struct PickerSearch {
+    /// `None` when the worker thread could not be spawned; callers then fall
+    /// back to the synchronous `display_rows` path.
+    requests: Option<mpsc::Sender<SearchRequest>>,
+    batches: mpsc::Receiver<SearchBatch>,
+    latest: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    generation: u64,
+    scored: Vec<(usize, f64)>,
+    done: bool,
+    version: u64,
+    rows: Option<Arc<Vec<SessionRow>>>,
+    rows_stamp: u64,
+}
+
+impl PickerSearch {
+    /// Spawn the worker. Its thread blocks until the first request and owns
+    /// the thread-local search caches from then on.
+    pub fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::channel::<SearchRequest>();
+        let (batch_tx, batch_rx) = mpsc::channel::<SearchBatch>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::Builder::new()
+            .name("picker-search".to_owned())
+            .spawn({
+                let latest = Arc::clone(&latest);
+                let stop = Arc::clone(&stop);
+                move || search_worker(request_rx, batch_tx, latest, stop)
+            })
+            .ok();
+        let requests = handle.as_ref().map(|_| request_tx);
+        Self {
+            requests,
+            batches: batch_rx,
+            latest,
+            stop,
+            handle,
+            generation: 0,
+            scored: Vec::new(),
+            done: true,
+            version: 0,
+            rows: None,
+            rows_stamp: 0,
+        }
+    }
+
+    /// Whether the worker thread exists. When it does not, callers must keep
+    /// using the synchronous path.
+    pub fn available(&self) -> bool {
+        self.requests.is_some()
+    }
+
+    /// Start scoring `rows` for `query`, superseding any in-flight request.
+    /// Results for older generations are ignored by [`Self::drain`].
+    pub fn submit(
+        &mut self,
+        rows: Arc<Vec<SessionRow>>,
+        rows_stamp: u64,
+        query: &str,
+        named_only: bool,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest.store(self.generation, Ordering::Relaxed);
+        self.scored.clear();
+        self.done = self.requests.is_none();
+        self.version = self.version.wrapping_add(1);
+        self.rows_stamp = rows_stamp;
+        self.rows = Some(Arc::clone(&rows));
+        if let Some(requests) = &self.requests {
+            // A disconnected worker cannot answer this generation; the done
+            // flag above keeps the UI from waiting forever.
+            if requests
+                .send(SearchRequest {
+                    generation: self.generation,
+                    rows,
+                    query: query.to_owned(),
+                    named_only,
+                })
+                .is_err()
+            {
+                // The worker disappeared: fall back to the synchronous path
+                // on the next iteration instead of showing an empty list.
+                self.requests = None;
+                self.done = true;
+            }
+        }
+    }
+
+    /// Abandon any pending search (the query was cleared). Keeps the worker
+    /// alive so the next query reuses its warm corpus caches.
+    pub fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest.store(self.generation, Ordering::Relaxed);
+        self.scored.clear();
+        self.done = true;
+        self.version = self.version.wrapping_add(1);
+        self.rows = None;
+        self.rows_stamp = 0;
+    }
+
+    /// Apply every batch the worker has produced since the last call. Returns
+    /// whether the visible result set advanced.
+    pub fn drain(&mut self) -> bool {
+        let mut advanced = false;
+        loop {
+            match self.batches.try_recv() {
+                Ok(batch) => {
+                    if batch.generation != self.generation {
+                        continue;
+                    }
+                    self.scored.extend(batch.scored);
+                    if batch.done {
+                        self.done = true;
+                    }
+                    self.version = self.version.wrapping_add(1);
+                    advanced = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The worker is gone (panic or shutdown); never leave the
+                    // UI waiting for a final batch that cannot arrive.
+                    if !self.done {
+                        self.done = true;
+                        self.version = self.version.wrapping_add(1);
+                        advanced = true;
+                    }
+                    break;
+                }
+            }
+        }
+        advanced
+    }
+
+    /// The display order of the results received so far.
+    pub fn order(&self, rows: &[SessionRow], sort_mode: SortMode) -> Vec<usize> {
+        order_scored(rows, self.scored.clone(), sort_mode, false)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Monotone counter of everything that changes the visible search result
+    /// (a new request, a streamed batch, a cancellation). The picker's paint
+    /// gate compares it so results repaint even when no input arrived.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn rows(&self) -> Option<&Arc<Vec<SessionRow>>> {
+        self.rows.as_ref()
+    }
+
+    pub fn rows_stamp(&self) -> u64 {
+        self.rows_stamp
+    }
+
+    /// Stop the worker and wait for it to exit (tests use this to assert the
+    /// thread's caches are gone deterministically). Production drops the
+    /// handle instead: joining could stall the picker's return behind one
+    /// in-flight transcript scan.
+    #[doc(hidden)]
+    pub fn shutdown_blocking(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.requests.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PickerSearch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Closing the request channel wakes a worker blocked in `recv`; a
+        // worker in the middle of a row notices `stop` at the next row.
+        self.requests.take();
+        // Detached on purpose: the caller expects the terminal back and the
+        // resumed session to start immediately. A scan still in flight exits
+        // on its own and releases its thread-local corpora then.
+        self.handle.take();
+    }
+}
+
+impl Default for PickerSearch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Worker loop: coalesce superseded keystrokes, score each row, stream batches.
+fn search_worker(
+    requests: mpsc::Receiver<SearchRequest>,
+    batches: mpsc::Sender<SearchBatch>,
+    latest: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) {
+    /// Cap the per-batch row count so a large listing cannot build one huge
+    /// vector before the UI hears anything.
+    const FLUSH_ROWS: usize = 16;
+    /// Flush often enough that a single slow corpus still yields its result
+    /// promptly, but not once per row for large listings.
+    const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+    while let Ok(mut request) = requests.recv() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // Only the newest queued request can still be current: a user typing
+        // during a slow scan must not queue one full corpus pass per keystroke.
+        while let Ok(next) = requests.try_recv() {
+            request = next;
+        }
+        let parsed = SessionSearchQuery::parse(&request.query);
+        let mut batch: Vec<(usize, f64)> = Vec::new();
+        let mut last_flush = std::time::Instant::now();
+        let mut cancelled = false;
+        for (index, row) in request.rows.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || latest.load(Ordering::Relaxed) != request.generation
+            {
+                cancelled = true;
+                break;
+            }
+            if request.named_only && !row.has_name() {
+                continue;
+            }
+            let fields = SessionSearchFields {
+                id: &row.id,
+                cwd: &row.cwd,
+                name: row.name.as_deref(),
+                all_messages_text: &row.all_messages_text,
+            };
+            if let Some(score) = match_session_search(&fields, &parsed) {
+                batch.push((index, score));
+            }
+            let due = batch.len() >= FLUSH_ROWS
+                || (!batch.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL);
+            if due {
+                if batches
+                    .send(SearchBatch {
+                        generation: request.generation,
+                        scored: std::mem::take(&mut batch),
+                        done: false,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                last_flush = std::time::Instant::now();
+            }
+        }
+        if cancelled {
+            continue;
+        }
+        if batches
+            .send(SearchBatch {
+                generation: request.generation,
+                scored: batch,
+                done: true,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+    // A detached worker may outlive the picker for one in-flight transcript;
+    // release the corpora here instead of waiting for TLS teardown.
+    pir_core::session_manager::search::release_session_search_caches();
 }
 
 /// The tree-drawing prefix for a threaded node (upstream `buildTreePrefix`).
@@ -420,6 +778,20 @@ pub fn pick_session_with_all_checked_protected(
     all: &[SessionSummary],
     protected_path: Option<&str>,
 ) -> Result<Option<std::path::PathBuf>, String> {
+    pick_session_with_all_checked_protected_with(scoped, all, protected_path, None)
+}
+
+/// [`pick_session_with_all_checked_protected`] that resolves its keys through
+/// the live keybinding map: the picker is a windowed list, so
+/// `tui.select.up`/`down`/`pageUp`/`pageDown`/`confirm`/`cancel` and the
+/// `app.session.*` selector ids drive it, and a settings override moves them.
+/// `None` keeps the registered defaults.
+pub fn pick_session_with_all_checked_protected_with(
+    scoped: &[SessionSummary],
+    all: &[SessionSummary],
+    protected_path: Option<&str>,
+    keybindings: Option<&crate::keybindings::Keybindings>,
+) -> Result<Option<std::path::PathBuf>, String> {
     use std::io::IsTerminal;
 
     let scoped_rows: Vec<SessionRow> = scoped.iter().map(SessionRow::from).collect();
@@ -444,13 +816,35 @@ pub fn pick_session_with_all_checked_protected(
     if crossterm::execute!(std::io::stdout(), EnterAlternateScreen).is_ok() {
         screen_entered = true;
     }
-    let result = picker_loop(&mut state);
+    let default_keybindings;
+    let kb = match keybindings {
+        Some(kb) => kb,
+        None => {
+            default_keybindings = crate::keybindings::Keybindings::new();
+            &default_keybindings
+        }
+    };
+    let result = picker_loop(&mut state, kb);
+    // The picker is done with its corpus caches (the raw transcripts it
+    // streamed from listing descriptors and their lowercased views). They are
+    // thread-local to the calling thread, which goes on to host the resumed
+    // session, so leaving them resident both wastes hundreds of MiB and pins
+    // the transcripts for the life of the process.
+    release_picker_search_caches();
     let _ = crossterm::execute!(std::io::stdout(), LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
     if screen_entered {
         let _ = std::io::stdout().flush();
     }
     Ok(result)
+}
+
+/// Release the search corpora a closed picker may have built on the calling
+/// thread. Kept as the picker's named exit hook so the regression test asserts
+/// exactly what [`pick_session_with_all_checked_protected`] runs on return.
+#[doc(hidden)]
+pub fn release_picker_search_caches() {
+    pir_core::session_manager::search::release_session_search_caches();
 }
 
 /// Inline rename editor state for both the full-screen picker and the
@@ -523,6 +917,62 @@ impl RenameState {
             _ => {}
         }
         RenameKeyOutcome::None
+    }
+}
+
+/// One key press resolved for the full-screen session picker.
+///
+/// The picker is a windowed list, so its keys are the registered ids: the
+/// generic selection family (`tui.select.up`/`down`/`pageUp`/`pageDown`/
+/// `confirm`/`cancel`) and the `app.session.*` selector ids, with the
+/// picker-only editing keys (Tab scope toggle, filter backspace/typing) as the
+/// fallback. Public because it is the REAL routing [`picker_loop`] dispatches
+/// on — the wiring tests call it directly, so an override that moves a key
+/// cannot pass the test while the live picker still uses the old chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPickerKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Confirm,
+    Cancel,
+    /// An `app.session.*` selector action (sort/filter/path/rename/delete).
+    Manage(crate::terminal::SessionsKeyAction),
+    /// Tab: current-directory <-> all-sessions scope toggle (picker-only).
+    Scope,
+    Backspace,
+    Char(char),
+    Ignore,
+}
+
+/// Resolve one key press for the session picker (see [`SessionPickerKey`]).
+pub fn session_picker_key(
+    kb: &crate::keybindings::Keybindings,
+    key: &crossterm::event::KeyEvent,
+) -> SessionPickerKey {
+    use crate::keybindings::SelectKey;
+    match kb.select_action(pir_keymap::KeyScope::SessionPicker.chain(), key) {
+        Some(SelectKey::Up) => return SessionPickerKey::Up,
+        Some(SelectKey::Down) => return SessionPickerKey::Down,
+        Some(SelectKey::PageUp) => return SessionPickerKey::PageUp,
+        Some(SelectKey::PageDown) => return SessionPickerKey::PageDown,
+        Some(SelectKey::Confirm) => return SessionPickerKey::Confirm,
+        Some(SelectKey::Cancel) => return SessionPickerKey::Cancel,
+        None => {}
+    }
+    if let Some(action) = crate::terminal::sessions_key_action(kb, key) {
+        return SessionPickerKey::Manage(action);
+    }
+    match key.code {
+        // Scope toggle (upstream `session-selector.ts:559-564`, listAll): a
+        // picker-only key with no upstream id.
+        crossterm::event::KeyCode::Tab => SessionPickerKey::Scope,
+        crossterm::event::KeyCode::Backspace => SessionPickerKey::Backspace,
+        crossterm::event::KeyCode::Char(character) if is_text_input_key(key) => {
+            SessionPickerKey::Char(character)
+        }
+        _ => SessionPickerKey::Ignore,
     }
 }
 
@@ -800,19 +1250,33 @@ fn clamp_selection(state: &mut PickerState, display: &[DisplayRow]) {
     state.selected = state.selected.min(last);
 }
 
-/// Input/render loop, split out for clarity; `Ok(path)` = selection.
-fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
+/// Input/render loop, split out for clarity; `Ok(path)` = selection. Every
+/// list key resolves through `kb` (the live map when the TUI owns the picker).
+fn picker_loop(
+    state: &mut PickerState,
+    kb: &crate::keybindings::Keybindings,
+) -> Option<std::path::PathBuf> {
     let mut status_at: Option<std::time::Instant> = None;
     // What the screen currently shows. `None` forces the first paint. The loop
     // polls on a 100 ms tick even when no key arrived, and rebuilding the
     // display list plus a `Clear(All)` repaint on every idle tick was pure
     // waste (1.2 ms at 5000 sessions, ten times a second) — and a visible
-    // flash on terminals that paint the clear asynchronously.
-    let mut painted: Option<PaintKey> = None;
+    // flash on terminals that paint the clear asynchronously. The search
+    // result version is part of the gate: worker batches arrive with no input.
+    let mut painted: Option<(PaintKey, u64)> = None;
     // The display order the last paint used. Kept so the key handler can
     // resolve the highlighted path without rebuilding the list.
     let mut display: Vec<DisplayRow> = Vec::new();
+    // Off-thread first-query scan: a 100 MB transcript must not block the key
+    // that requests it (measured 6-13 s before this worker existed).
+    let mut search = PickerSearch::new();
+    // The exact state the worker was last asked about, so a Submitted request
+    // is not repeated on every repaint and every keystroke supersedes once.
+    let mut requested: Option<RequestSignature> = None;
     loop {
+        // Worker batches are invisible to `paint_key`; applying them first
+        // lets the gate below repaint for results without any input event.
+        let _advanced = search.drain();
         if let Some(at) = status_at {
             if at.elapsed() > std::time::Duration::from_secs(2) {
                 state.status = None;
@@ -823,16 +1287,64 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
             .map(|(columns, _)| columns as usize)
             .unwrap_or(FALLBACK_WIDTH);
         let key = state.paint_key(width);
-        if painted.as_ref() != Some(&key) {
-            display = display_rows(state);
+        let query_active = !state.query.trim().is_empty();
+        let async_search = query_active && search.available();
+        if async_search {
+            let signature = RequestSignature {
+                rows_len: key.rows_len,
+                rows_stamp: key.rows_stamp,
+                query: state.query.clone(),
+                sort_mode: state.sort_mode,
+                named_only: state.named_only,
+                list_all: state.list_all,
+            };
+            if requested.as_ref() != Some(&signature) {
+                // Reuse the snapshot while the rows are unchanged (typing
+                // must not clone 5000 rows per keystroke); a delete/rename
+                // moves the stamp and forces a fresh one.
+                let rows = match search.rows() {
+                    Some(rows) if search.rows_stamp() == signature.rows_stamp => Arc::clone(rows),
+                    _ => Arc::new(state.active_rows().clone()),
+                };
+                search.submit(rows, signature.rows_stamp, &state.query, state.named_only);
+                requested = Some(signature);
+            }
+        } else if requested.take().is_some() {
+            // The query was cleared (or there is no worker fallback): drop
+            // pending results, keep the worker's warm caches for a re-query.
+            search.cancel();
+        }
+        let searching = async_search && !search.is_done();
+        if painted.as_ref().is_none_or(|(painted_key, painted_seq)| {
+            painted_key != &key || *painted_seq != search.version()
+        }) {
+            display = if async_search {
+                // Provisional results stream in; `order` applies the same
+                // stable sorting the synchronous `filter_rows` uses, so the
+                // final batch yields the identical order.
+                search
+                    .order(state.active_rows(), state.sort_mode)
+                    .into_iter()
+                    .map(|row| DisplayRow { row, node: None })
+                    .collect()
+            } else {
+                display_rows(state)
+            };
             clamp_selection(state, &display);
-            render(state, &display, width);
+            render(state, &display, width, searching);
             // The clamp mutates the selection, so key the next comparison off
             // the state actually painted.
-            painted = Some(state.paint_key(width));
+            painted = Some((state.paint_key(width), search.version()));
         }
         let selected = selected_path(state, &display);
-        if !crossterm::event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
+        // While results are streaming, poll briskly so they reach the screen
+        // promptly; otherwise keep the ten-ticks-per-second idle cadence.
+        let tick = if searching {
+            std::time::Duration::from_millis(20)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
+        if !crossterm::event::poll(tick).unwrap_or(false) {
             continue;
         }
         match crossterm::event::read() {
@@ -840,9 +1352,10 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 // Delete confirmation intercepts every key (upstream
                 // `session-selector.ts:544-557`).
+                let select = kb.select_action(pir_keymap::KeyScope::SessionPicker.chain(), &key);
                 if state.confirm_delete.is_some() {
-                    match key.code {
-                        KeyCode::Enter => {
+                    match select {
+                        Some(crate::keybindings::SelectKey::Confirm) => {
                             if let Some(path) = state.confirm_delete.take() {
                                 match state.apply_delete(&path) {
                                     Ok(method) => {
@@ -858,12 +1371,8 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 }
                             }
                         }
-                        KeyCode::Esc => {
+                        Some(crate::keybindings::SelectKey::Cancel) => {
                             state.confirm_delete = None;
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            clear();
-                            return None;
                         }
                         _ => {}
                     }
@@ -873,14 +1382,15 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                 // "rename"`). Ctrl+C keeps its picker-wide "quit" meaning;
                 // everything else goes through the shared dialog keymap.
                 if state.rename.is_some() {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    if select == Some(crate::keybindings::SelectKey::Cancel)
+                        && key.code != KeyCode::Esc
                     {
+                        // The non-Escape cancel shape (ctrl+c by default) keeps
+                        // its picker-wide quit meaning while renaming.
                         clear();
                         return None;
                     }
-                    if let Some(dialog_key) =
-                        crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+                    if let Some(dialog_key) = crate::dialogs::dialog_key_from_event(kb, &key, false)
                     {
                         let outcome = state
                             .rename
@@ -913,94 +1423,91 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                     }
                     continue;
                 }
-                match key.code {
-                    KeyCode::Up => {
+                // ONE id-resolved dispatch (see [`session_picker_key`]): the
+                // generic selection ids, then the `app.session.*` selector
+                // ids, then the picker's own editing keys.
+                match session_picker_key(kb, &key) {
+                    SessionPickerKey::Up => {
                         state.selected = state.selected.saturating_sub(1);
                     }
-                    KeyCode::Down => {
+                    SessionPickerKey::Down => {
                         state.selected = (state.selected + 1).min(display.len().saturating_sub(1));
                     }
-                    KeyCode::PageUp => {
+                    SessionPickerKey::PageUp => {
                         state.selected = state.selected.saturating_sub(8);
                     }
-                    KeyCode::PageDown => {
+                    SessionPickerKey::PageDown => {
                         state.selected = (state.selected + 8).min(display.len().saturating_sub(1));
                     }
-                    // Sort mode cycle (upstream `app.session.toggleSort`).
-                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.cycle_sort_mode();
-                    }
-                    // Scope toggle: current directory ↔ all sessions (upstream
-                    // `session-selector.ts:559-564`, listAll).
-                    KeyCode::Tab => {
-                        state.toggle_list_all();
-                    }
-                    // Named-only filter (upstream
-                    // `app.session.toggleNamedFilter`).
-                    KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.toggle_named_filter();
-                    }
-                    // Path display toggle (upstream `app.session.togglePath`).
-                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.toggle_path();
-                    }
-                    // Rename (upstream `app.session.rename`).
-                    KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(path) = selected.clone() {
-                            let current = state
-                                .active_rows()
-                                .iter()
-                                .find(|row| row.path == path)
-                                .and_then(|row| row.name.clone())
-                                .unwrap_or_default();
-                            state.rename = Some(RenameState::new(path, &current));
-                        }
-                    }
-                    // Delete (upstream `app.session.delete`).
-                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(path) = selected.clone() {
-                            let _ = state.start_delete_confirm(Some(path));
-                        }
-                    }
-                    // Non-invasive delete alias (upstream
-                    // `app.session.deleteNoninvasive`): only triggers with an
-                    // empty query, otherwise forwarded to the input.
-                    KeyCode::Backspace if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if state.query.is_empty() {
-                            if let Some(path) = selected.clone() {
-                                let _ = state.start_delete_confirm(Some(path));
-                            }
-                        } else {
-                            let previous = state.query.clone();
-                            state.query.pop();
-                            state.note_query_changed(&previous);
-                        }
-                    }
-                    KeyCode::Enter => {
+                    SessionPickerKey::Confirm => {
                         clear();
                         return selected;
                     }
-                    KeyCode::Esc => {
+                    SessionPickerKey::Cancel => {
                         clear();
                         return None;
                     }
-                    KeyCode::Char('c') | KeyCode::Char('d')
-                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
-                        clear();
-                        return None;
+                    SessionPickerKey::Manage(action) => {
+                        use crate::terminal::SessionsKeyAction as Action;
+                        match action {
+                            // Sort mode cycle (upstream
+                            // `app.session.toggleSort`).
+                            Action::ToggleSort => state.cycle_sort_mode(),
+                            // Named-only filter (upstream
+                            // `app.session.toggleNamedFilter`).
+                            Action::ToggleNamedFilter => state.toggle_named_filter(),
+                            // Path display toggle (upstream
+                            // `app.session.togglePath`).
+                            Action::TogglePath => state.toggle_path(),
+                            // Rename (upstream `app.session.rename`).
+                            Action::Rename => {
+                                if let Some(path) = selected.clone() {
+                                    let current = state
+                                        .active_rows()
+                                        .iter()
+                                        .find(|row| row.path == path)
+                                        .and_then(|row| row.name.clone())
+                                        .unwrap_or_default();
+                                    state.rename = Some(RenameState::new(path, &current));
+                                }
+                            }
+                            // Delete (upstream `app.session.delete`).
+                            Action::Delete => {
+                                if let Some(path) = selected.clone() {
+                                    let _ = state.start_delete_confirm(Some(path));
+                                }
+                            }
+                            // Non-invasive delete alias (upstream
+                            // `app.session.deleteNoninvasive`): only triggers
+                            // with an empty query, otherwise forwarded to the
+                            // input as a query edit.
+                            Action::DeleteNoninvasive => {
+                                if state.query.is_empty() {
+                                    if let Some(path) = selected.clone() {
+                                        let _ = state.start_delete_confirm(Some(path));
+                                    }
+                                } else {
+                                    let previous = state.query.clone();
+                                    state.query.pop();
+                                    state.note_query_changed(&previous);
+                                }
+                            }
+                        }
                     }
-                    KeyCode::Backspace => {
+                    SessionPickerKey::Scope => {
+                        state.toggle_list_all();
+                    }
+                    SessionPickerKey::Backspace => {
                         let previous = state.query.clone();
                         state.query.pop();
                         state.note_query_changed(&previous);
                     }
-                    KeyCode::Char(character) => {
+                    SessionPickerKey::Char(character) => {
                         let previous = state.query.clone();
                         state.query.push(character);
                         state.note_query_changed(&previous);
                     }
-                    _ => {}
+                    SessionPickerKey::Ignore => {}
                 }
             }
             Ok(_) => {}
@@ -1019,7 +1526,7 @@ const FALLBACK_WIDTH: usize = 100;
 /// Max visible rows (upstream `SessionList.maxVisible`).
 const MAX_VISIBLE: usize = 10;
 
-fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
+fn render(state: &PickerState, display: &[DisplayRow], width: usize, searching: bool) {
     let theme =
         |color: crate::ThemeColor, text: &str| crate::with_theme(|theme| theme.fg(color, text));
     let mut frame: Vec<String> = Vec::new();
@@ -1082,7 +1589,11 @@ fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
     frame.push(String::new());
 
     if display.is_empty() {
-        let message = if state.named_only {
+        let message = if searching {
+            // The worker has not matched anything yet: an empty list here
+            // means "still scanning", not "no sessions".
+            "Searching sessions…"
+        } else if state.named_only {
             "No named sessions found. Press ctrl+n to show all."
         } else {
             "No sessions found"
@@ -1138,6 +1649,9 @@ fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
                 crate::ThemeColor::Muted,
                 &format!("  ({}/{})", state.selected + 1, display.len()),
             ));
+        }
+        if searching {
+            frame.push(theme(crate::ThemeColor::Muted, "  Searching…"));
         }
     }
 

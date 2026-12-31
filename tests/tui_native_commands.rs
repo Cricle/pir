@@ -20,14 +20,17 @@
 //! separately, as the TUI's other dispatch contracts are.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pir::agent_session::{AgentSession, AgentSessionConfig};
 use pir::ai::provider::ProviderRegistry;
 use pir::ai::types::*;
 use pir::extensions::CommandOutcome;
-use pir::plugins::{AgentPlugin, CommandBackend, CommandHandler, PluginInfo, RegistrationContext};
+use pir::plugins::{
+    AgentPlugin, CommandBackend, CommandHandler, PluginInfo, RegistrationContext, ShortcutBackend,
+    ShortcutHandler,
+};
 use pir::tui::terminal::{non_builtin_command_route, unknown_command_route, UnknownCommandRoute};
 
 // ---------------------------------------------------------------------------
@@ -211,6 +214,20 @@ async fn native_plugin_command_is_exposed_and_dispatches() {
         .expect("the native registry entry must carry autocomplete metadata");
     assert_eq!(description.as_deref(), Some("Start the phone server"));
 
+    // The menu snapshot carries PRIMARY names only (a `name:2` alias stays
+    // routable but must not become a selectable row) plus the dispatcher's
+    // hint/marker fields.
+    let full = session.native_plugin_command_specs_full();
+    assert!(
+        full.iter().all(|spec| !spec.name.contains(':')),
+        "invocation aliases leaked into the menu: {full:?}"
+    );
+    let spec = full
+        .iter()
+        .find(|spec| spec.name == "phone-start")
+        .expect("the menu snapshot carries the native command");
+    assert_eq!(spec.description.as_deref(), Some("Start the phone server"));
+
     // The slash route built from that snapshot chooses DISPATCH (not prompt)
     // for the native name, and still falls through for an unknown name.
     let is_native = |candidate: &str| names.iter().any(|name| name == candidate);
@@ -297,4 +314,391 @@ fn native_command_provider_feeds_the_slash_menu() {
         pir::tui::autocomplete::native_command_provider().is_none(),
         "clearing the provider must take effect"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plugin shortcut snapshot (Phase 3): normalization, dispatch by id,
+// diagnostics, reload re-send and the user layer
+// ---------------------------------------------------------------------------
+
+/// A native plugin that registers Rust-backed shortcuts. `late` models a
+/// registration only present after a reload (`register()` runs again).
+struct NativeShortcutPlugin {
+    info: PluginInfo,
+    runs: Arc<AtomicUsize>,
+    keys: Vec<(String, Option<String>)>,
+    late: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl NativeShortcutPlugin {
+    fn new(name: &str, runs: Arc<AtomicUsize>, keys: Vec<(&str, Option<&str>)>) -> Self {
+        Self {
+            info: PluginInfo::inline(name),
+            runs,
+            keys: keys
+                .into_iter()
+                .map(|(key, description)| (key.to_owned(), description.map(str::to_owned)))
+                .collect(),
+            late: None,
+        }
+    }
+
+    fn with_late(mut self, key: &str, flag: Arc<AtomicBool>) -> Self {
+        self.late = Some((key.to_owned(), flag));
+        self
+    }
+}
+
+impl AgentPlugin for NativeShortcutPlugin {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        let mut keys = self.keys.clone();
+        if let Some((key, flag)) = &self.late {
+            if flag.load(Ordering::SeqCst) {
+                keys.push((key.clone(), Some("registered on reload".to_owned())));
+            }
+        }
+        for (key, description) in keys {
+            let runs = Arc::clone(&self.runs);
+            let handler: ShortcutHandler = Arc::new(move || {
+                let runs = Arc::clone(&runs);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    CommandOutcome {
+                        ok: true,
+                        error: None,
+                    }
+                })
+            });
+            ctx.register_shortcut(
+                &key,
+                description.as_deref(),
+                Some(ShortcutBackend::Rust(handler)),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn temp_cwd(label: &str) -> PathBuf {
+    let cwd = std::env::temp_dir().join(format!(
+        "pir-tui-native-shortcuts-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&cwd).expect("temp dir");
+    cwd
+}
+
+/// The snapshot normalizes a native registration into a stable
+/// `plugin:<owner>:<canonical-key>` id, keeps the backend distinction, and
+/// dispatches BY ID (the TUI contract).
+#[tokio::test(flavor = "current_thread")]
+async fn native_shortcut_snapshot_is_normalized_and_dispatches_by_id() {
+    let cwd = temp_cwd("snapshot");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let plugin: Arc<dyn AgentPlugin> = Arc::new(NativeShortcutPlugin::new(
+        "native-shortcut-probe",
+        Arc::clone(&runs),
+        // Deliberately non-canonical spelling: the keymap layer owns the
+        // canonical form, and the raw spelling is kept for the JS lookup.
+        vec![("Ctrl+Shift+A", Some("Open the panel"))],
+    ));
+    let session = AgentSession::new_with_plugins(agent_config(cwd.clone()), vec![plugin]);
+    let host = session.plugin_host().expect("session plugin host");
+
+    let snapshot = host.shortcut_snapshot();
+    assert_eq!(
+        snapshot.generation,
+        host.registry_generation(),
+        "the snapshot is stamped with the live registry generation"
+    );
+    assert_eq!(
+        snapshot.bindings.len(),
+        1,
+        "unexpected diagnostics: {:?}",
+        snapshot.diagnostics
+    );
+    let binding = &snapshot.bindings[0];
+    assert_eq!(binding.key, "ctrl+shift+a", "the id suffix is canonical");
+    assert_eq!(
+        binding.registered_key, "Ctrl+Shift+A",
+        "the raw registration spelling is preserved for the runtime lookup"
+    );
+    assert_eq!(
+        binding.backend,
+        pir::plugins::host::ShortcutBackendKind::Rust
+    );
+    assert!(binding.id.starts_with("plugin:"), "{}", binding.id);
+    assert!(binding.id.ends_with(":ctrl+shift+a"), "{}", binding.id);
+    assert_eq!(
+        binding.description.as_deref(),
+        Some("Open the panel"),
+        "the snapshot carries the registration description"
+    );
+
+    // The keymap contribution carries the same id and the canonical chord.
+    let contribution = snapshot
+        .contributions
+        .iter()
+        .find(|contribution| contribution.id == binding.id)
+        .expect("the contribution uses the binding id");
+    assert_eq!(contribution.chords.len(), 1);
+    assert_eq!(contribution.chords[0].canonical_text(), "ctrl+shift+a");
+
+    // Dispatch BY ID: the worker seam the TUI calls with a resolved id.
+    let outcome = session
+        .invoke_plugin_shortcut(&binding.id)
+        .await
+        .expect("by-id dispatch");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // The host entry point does the same (one path for both backends).
+    let outcome = host
+        .invoke_shortcut_id(&binding.id)
+        .await
+        .expect("host by-id dispatch");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    // An id no plugin registered is an error, never a silent no-op.
+    let error = host
+        .invoke_shortcut_id("plugin:nobody:ctrl+shift+z")
+        .await
+        .expect_err("unknown id");
+    assert!(
+        error.to_string().contains("not registered"),
+        "unexpected error: {error}"
+    );
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// Invalid chords and reserved collisions become diagnostics (never stored
+/// raw), a cross-plugin duplicate resolves last-wins, and a reload re-sends a
+/// generation-tagged snapshot that includes a late registration.
+#[tokio::test(flavor = "current_thread")]
+async fn shortcut_snapshot_diagnostics_duplicates_and_reload_resend() {
+    let cwd = temp_cwd("diag");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let late = Arc::new(AtomicBool::new(false));
+    let first: Arc<dyn AgentPlugin> = Arc::new(
+        NativeShortcutPlugin::new(
+            "shortcut-diag-a",
+            Arc::clone(&runs),
+            vec![
+                ("ctrl+shift+n", Some("valid")),
+                // Not a chord: must be a diagnostic, not a stored raw key.
+                ("ctrl+shift+nosuchkey", None),
+                // A builtin default (`app.model.select`): reserved.
+                ("ctrl+l", Some("collides with a builtin")),
+                // Also registered by the second plugin (last wins).
+                ("ctrl+shift+d", Some("first owner")),
+            ],
+        )
+        .with_late("alt+g", Arc::clone(&late)),
+    );
+    let second: Arc<dyn AgentPlugin> = Arc::new(NativeShortcutPlugin::new(
+        "shortcut-diag-b",
+        Arc::clone(&runs),
+        vec![("Ctrl+Shift+D", Some("second owner"))],
+    ));
+    let session = AgentSession::new_with_plugins(agent_config(cwd.clone()), vec![first, second]);
+    let host = session.plugin_host().expect("session plugin host");
+    let snapshot = host.shortcut_snapshot();
+
+    let ids: Vec<&str> = snapshot
+        .bindings
+        .iter()
+        .map(|binding| binding.id.as_str())
+        .collect();
+    assert!(
+        ids.iter()
+            .all(|id| !id.ends_with(":ctrl+shift+nosuchkey") && !id.ends_with(":ctrl+l")),
+        "invalid and reserved shortcuts must not be published: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id.ends_with(":ctrl+shift+n")),
+        "the valid binding is published: {ids:?}"
+    );
+    // Invalid chord: diagnostic, and the raw string is not a binding.
+    assert!(
+        snapshot.diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .contains("invalid key chord")
+            && diagnostic.message.contains("ctrl+shift+nosuchkey")),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    // Reserved: the diagnostic names the builtin that keeps the chord.
+    assert!(
+        snapshot
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("app.model.select")
+                && diagnostic.message.contains("ctrl+l")),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    // Duplicate across plugins: exactly one binding per chord, last owner
+    // wins, and the conflict is reported.
+    let duplicates: Vec<&str> = snapshot
+        .bindings
+        .iter()
+        .filter(|binding| binding.key == "ctrl+shift+d")
+        .map(|binding| binding.owner.as_str())
+        .collect();
+    assert_eq!(duplicates.len(), 1, "one winner per chord: {duplicates:?}");
+    assert!(
+        duplicates[0].contains("shortcut-diag-b"),
+        "the last registration wins: {duplicates:?}"
+    );
+    assert!(
+        snapshot
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("registered by both")),
+        "{:?}",
+        snapshot.diagnostics
+    );
+
+    // `/reload` re-send: the rebuild moves the generation and the late
+    // registration is part of the new snapshot.
+    let before = snapshot.generation;
+    late.store(true, Ordering::SeqCst);
+    host.rebuild_registry().await;
+    let after = host.shortcut_snapshot();
+    assert!(
+        after.generation > before,
+        "a rebuild must move the snapshot generation ({} -> {})",
+        before,
+        after.generation
+    );
+    assert!(
+        after
+            .bindings
+            .iter()
+            .any(|binding| binding.id.ends_with(":alt+g")),
+        "the late registration reaches the re-sent snapshot: {:?}",
+        after.bindings
+    );
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// A settings `keybindings` entry naming a plugin id rebinds or disables the
+/// plugin default through the keymap snapshot, and rebinding onto a builtin
+/// chord is reported as a conflict the builtin wins.
+#[tokio::test(flavor = "current_thread")]
+async fn plugin_keybinding_user_layer_rebinds_disables_and_reports_conflicts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pir::tui::keybindings::{Keybindings, ResolveSource};
+
+    let cwd = temp_cwd("user-layer");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let plugin: Arc<dyn AgentPlugin> = Arc::new(NativeShortcutPlugin::new(
+        "shortcut-user-layer",
+        Arc::clone(&runs),
+        vec![("ctrl+shift+a", Some("Plugin default"))],
+    ));
+    let session = AgentSession::new_with_plugins(agent_config(cwd.clone()), vec![plugin]);
+    let host = session.plugin_host().expect("session plugin host");
+    let snapshot = host.shortcut_snapshot();
+    let id = snapshot
+        .bindings
+        .first()
+        .expect("the plugin binding is published")
+        .id
+        .clone();
+    let contributions = snapshot.contributions;
+    let ctrl_shift_a = KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    let alt_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT);
+    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+
+    // The plugin default resolves through the keymap.
+    let keybindings = Keybindings::new().with_contributions(&contributions);
+    let combos = keybindings
+        .keys_for_id(&id)
+        .expect("the plugin id resolves through the snapshot");
+    assert!(combos.iter().any(|combo| combo.matches(&ctrl_shift_a)));
+
+    // A user rebind of the plugin id (settings `keybindings`): the user layer
+    // is part of `Keybindings`, so the resolver reports `User`, not `Plugin`.
+    let settings = serde_json::json!({ (id.clone()): "alt+g" });
+    let keybindings = Keybindings::from_settings(Some(&settings))
+        .expect("valid settings")
+        .with_contributions(&contributions);
+    assert_eq!(
+        keybindings
+            .keymap_binding(&id)
+            .map(|binding| binding.source),
+        Some(ResolveSource::User)
+    );
+    let combos = keybindings.keys_for_id(&id).expect("rebound id resolves");
+    assert!(
+        combos.iter().any(|combo| combo.matches(&alt_g)),
+        "the user chord must replace the plugin default"
+    );
+    assert!(
+        !combos.iter().any(|combo| combo.matches(&ctrl_shift_a)),
+        "the plugin default must be gone after the rebind"
+    );
+
+    // An explicit disable (`[]`) leaves the id resolved with NO chords: it
+    // never matches a keypress, while `/keys` can still list it as disabled.
+    let settings = serde_json::json!({ (id.clone()): [] });
+    assert_eq!(
+        settings.get(&id),
+        Some(&serde_json::Value::Array(Vec::new())),
+        "the disable entry is an explicit empty array"
+    );
+    let keybindings = Keybindings::from_settings(Some(&settings))
+        .expect("valid settings")
+        .with_contributions(&contributions);
+    assert!(
+        keybindings
+            .keys_for_id(&id)
+            .is_some_and(|combos| combos.is_empty()),
+        "a disabled plugin id must resolve to an empty chord list"
+    );
+    assert!(
+        keybindings.key_text_for(&id).is_empty(),
+        "a disabled plugin id must display no chord"
+    );
+
+    // Rebinding onto a builtin chord: the user layer outranks the builtin
+    // default (documented precedence user > built-in > plugin), so the
+    // builtin is the reported loser.
+    let settings = serde_json::json!({ (id.clone()): "ctrl+l" });
+    let keybindings = Keybindings::from_settings(Some(&settings))
+        .expect("valid settings")
+        .with_contributions(&contributions);
+    assert!(
+        keybindings
+            .conflicts()
+            .iter()
+            .any(|conflict| conflict.shadowed == "app.model.select" && conflict.winner == id),
+        "{:?}",
+        keybindings.conflicts()
+    );
+    assert!(
+        keybindings
+            .keys_for_id(&id)
+            .is_some_and(|combos| combos.iter().any(|combo| combo.matches(&ctrl_l))),
+        "the user's plugin rebind keeps the chord"
+    );
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&cwd);
 }

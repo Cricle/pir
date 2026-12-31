@@ -374,14 +374,25 @@ impl SessionManager {
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         let mut sessions: Vec<SessionHeaderSummary> = Vec::new();
         for (path, modified, file_len) in candidates {
+            // ONE open per file: the header + session_info scan and the
+            // activity tail are read from the same handle. The old shape
+            // opened the path here (header+name) and again for the last
+            // ACTIVITY_TAIL_BYTES (`session_last_activity`), which measured
+            // 29.6 ms p50 per 100 sessions against 10.9 ms for the
+            // single-open `list_sessions`. A file that cannot be opened
+            // yields no listing entry, exactly like the old header read.
+            SESSION_HEADER_LIST_OPENS.fetch_add(1, Ordering::Relaxed);
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
             if let Some((header, name)) =
-                read_session_header_listing(&path, resolved_cwd.as_deref(), file_len)
+                read_session_header_listing(&file, resolved_cwd.as_deref(), file_len)
             {
                 sessions.push(SessionHeaderSummary {
                     path: path.clone(),
                     id: header.id,
                     cwd: header.cwd,
-                    modified: session_last_activity(&path, file_len, modified),
+                    modified: session_last_activity_on(&file, file_len, modified),
                     name,
                 });
             }
@@ -448,21 +459,88 @@ impl SessionManager {
 
     /// Find a session file by exact header id (upstream
     /// `SessionManager.findById`; best-effort like [`Self::list_sessions`]).
+    ///
+    /// A directory shared by a fleet of sessions pays one header parse per
+    /// candidate per lookup. pir's own file naming embeds the id
+    /// (`<timestamp>_<id>.jsonl`), so a lookup for an id that exists is
+    /// answered by ONE header verification ([`Self::find_session_by_file_name`]);
+    /// any miss (hand-renamed file, foreign naming, id absent) falls through to
+    /// the unchanged full scan, and the header remains the authority in both
+    /// paths.
     #[cfg(feature = "session")]
     pub fn find_session_by_id(session_dir: &Path, id: &str) -> Option<PathBuf> {
         if !session_dir.exists() {
             return None;
         }
+        if let Some(path) = Self::find_session_by_file_name(session_dir, id) {
+            return Some(path);
+        }
+        Self::scan_session_headers(session_dir, id, None, None)
+    }
+
+    /// The name fast path of [`Self::find_session_by_id`]: a candidate whose
+    /// file name ends with `_<id>.jsonl` is opened ONCE and returned only when
+    /// its header id matches. An id is materialized at most one transcript
+    /// (`create_with_id` holds the cross-process claim), so a verified name
+    /// match is the same file the full scan would return; every other shape
+    /// deliberately returns `None` to the full scan.
+    #[cfg(feature = "session")]
+    pub(crate) fn find_session_by_file_name(session_dir: &Path, id: &str) -> Option<PathBuf> {
+        if id.is_empty() {
+            return None;
+        }
+        let suffix = format!("_{id}.jsonl");
         let entries = std::fs::read_dir(session_dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+            let named_after_id = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix));
+            if !named_after_id || !Self::session_file_candidate(&path) {
                 continue;
             }
-            // Never open a FIFO/device/directory: only regular files (or
-            // symlinks to one, since `Path::metadata` follows links) are
-            // session candidates.
-            if !path.metadata().is_ok_and(|meta| meta.is_file()) {
+            if read_session_header_for_discovery(&path).is_some_and(|header| header.id == id) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Whether `path` is a discovery candidate: a `.jsonl` regular file (or a
+    /// symlink to one — `Path::metadata` follows links, and a FIFO/device/dir
+    /// must never be opened).
+    #[cfg(feature = "session")]
+    fn session_file_candidate(path: &Path) -> bool {
+        path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+            && path.metadata().is_ok_and(|meta| meta.is_file())
+    }
+
+    /// One directory scan for an exact header id.
+    ///
+    /// `skip` names entries a previous scan already examined and rejected (see
+    /// [`Self::create_with_id`]'s post-claim re-check): the header id of an
+    /// existing transcript never changes, so only entries that appeared in
+    /// between can be a new match. `seen` collects every entry name this scan
+    /// observed, so the caller can build that `skip` set from the same pass.
+    #[cfg(feature = "session")]
+    pub(crate) fn scan_session_headers(
+        session_dir: &Path,
+        id: &str,
+        skip: Option<&std::collections::HashSet<std::ffi::OsString>>,
+        mut seen: Option<&mut std::collections::HashSet<std::ffi::OsString>>,
+    ) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(session_dir).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(seen) = seen.as_deref_mut() {
+                seen.insert(name.clone());
+            }
+            if skip.is_some_and(|skip| skip.contains(&name)) {
+                continue;
+            }
+            let path = entry.path();
+            if !Self::session_file_candidate(&path) {
                 continue;
             }
             if read_session_header_for_discovery(&path).is_some_and(|header| header.id == id) {
@@ -493,6 +571,19 @@ impl SessionManager {
         Err(anyhow::anyhow!(SESSION_PERSISTENCE_DISABLED))
     }
 
+    /// `session` off: see [`Self::open_paged`] (the directory changes nothing:
+    /// there is no reader to open with).
+    #[cfg(not(feature = "session"))]
+    pub fn open_paged_with(
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+        max_entries: usize,
+        session_dir: Option<&Path>,
+    ) -> crate::Result<Self> {
+        let _ = (path, max_bytes, max_entries, session_dir);
+        Err(anyhow::anyhow!(SESSION_PERSISTENCE_DISABLED))
+    }
+
     /// `session` off: nothing was paged, so there is no prefix to stream.
     #[cfg(not(feature = "session"))]
     pub fn for_each_prefix_entry<F>(&self, mut callback: F) -> crate::Result<usize>
@@ -501,6 +592,16 @@ impl SessionManager {
     {
         let _ = &mut callback;
         Ok(0)
+    }
+
+    /// `session` off: no paged window, so there is nothing to find.
+    #[cfg(not(feature = "session"))]
+    pub fn find_prefix_entry<T, F>(&self, mut visit: F) -> crate::Result<Option<T>>
+    where
+        F: FnMut(FileEntry) -> std::ops::ControlFlow<T>,
+    {
+        let _ = &mut visit;
+        Ok(None)
     }
 
     /// `session` off: no paged window, hence no older page on disk. The
@@ -699,4 +800,27 @@ impl SessionManager {
     pub fn parent_session(&self) -> Option<&str> {
         self.header()?.parent_session.as_deref()
     }
+}
+
+/// Transcript files [`SessionManager::list_session_headers`] has OPENED,
+/// `#[doc(hidden)]` test/profiling probe. Distinct from
+/// [`SESSION_HEADER_LIST_FILE_READS`] (which counts files whose header was
+/// scanned): this one counts real `File::open` calls, so "one open per
+/// session" is assertable. It was 2 per file before the header listing moved
+/// the activity tail onto the same handle.
+pub(crate) static SESSION_HEADER_LIST_OPENS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // read by the test/profiling harness
+/// Number of transcript files the header-only listing has opened (probe).
+#[doc(hidden)]
+pub fn session_header_list_opens() -> u64 {
+    SESSION_HEADER_LIST_OPENS.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)] // read by the test/profiling harness
+/// Reset [`session_header_list_opens`] (test probe).
+#[doc(hidden)]
+pub fn reset_session_header_list_opens() {
+    SESSION_HEADER_LIST_OPENS.store(0, Ordering::Relaxed);
 }

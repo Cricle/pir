@@ -159,11 +159,12 @@ fn preprocess_args_keeps_clap_defined_long_flags() {
 fn every_clap_long_flag_survives_preprocess_args() {
     // The hand-written list in the test below is the regression that was
     // actually seen. This is the general form: enumerate the flags clap itself
-    // defines and require every one of them to pass `preprocess_args`
-    // untouched. Adding a flag to `Cli` without adding it to
-    // `KNOWN_LONG_FLAGS` used to drop the flag AND a following value before
-    // clap could parse either — silent, and only reproducible through that
-    // flag. `--check` was the second instance of exactly that bug.
+    // defines and require every one of them to survive `preprocess_args`
+    // (nothing dropped, nothing collected as an unknown extension flag).
+    // Adding a flag to `Cli` without clap exposing it used to drop the flag
+    // AND a following value before clap could parse either — silent, and only
+    // reproducible through that flag. `--check` was the second instance of
+    // exactly that bug.
     let command = <Cli as clap::CommandFactory>::command();
     let mut checked = 0usize;
     for arg in command.get_arguments() {
@@ -197,13 +198,28 @@ fn every_clap_long_flag_survives_preprocess_args() {
         // (`--models` is hoisted, `update --extension` becomes
         // `--update-extension`), so the assertion is "nothing was lost", not
         // "byte-identical argv".
-        let nothing_lost =
-            expected.iter().all(|token| cleaned.contains(token)) && cleaned.len() == expected.len();
+        //
+        // `--plan` is the third documented rewrite: the flag is known (so the
+        // collector must not touch it) and the product appends the two
+        // default-off builtins it loads (`builtin:mode` + `builtin:plan`).
+        // That is an ADDITION, so the length equality does not hold for it;
+        // the flag must still survive and nothing may be reported unknown.
+        let expands_plan = long == "plan";
+        let nothing_lost = expected.iter().all(|token| cleaned.contains(token))
+            && (expands_plan || cleaned.len() == expected.len());
         assert!(
             nothing_lost,
-            "{flag} must reach clap untouched (add it to KNOWN_LONG_FLAGS): \
-             expected {expected:?}, got {cleaned:?}"
+            "{flag} must reach clap untouched (clap must expose it, so \
+             `known_long_flags` keeps it): expected {expected:?}, got {cleaned:?}"
         );
+        if expands_plan {
+            for builtin in ["builtin:mode", "builtin:plan"] {
+                assert!(
+                    cleaned.iter().any(|token| token == builtin),
+                    "--plan must load {builtin}: got {cleaned:?}"
+                );
+            }
+        }
         assert!(
             unknown.is_empty(),
             "{flag} was collected as an unknown extension flag: {unknown:?}"

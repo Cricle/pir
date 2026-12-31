@@ -236,6 +236,27 @@ pub(super) async fn run_approval_ui(
     ui: Arc<dyn crate::plugins::services::UiService>,
     messages: Option<Arc<dyn crate::plugins::services::MessageService>>,
 ) -> String {
+    // The key-driven panel is the native surface: `a`/`d`/`r` match the mode
+    // and plan panels, and `w` matches the plan panel's approve+delegate.
+    // A host that does not implement `ctx.ui.custom` (a bridge, a scripted
+    // shell) falls through to the selector menu below, which every host with
+    // a `select` can render and which stays the one-shot path for scripts.
+    match super::approvals_panel::open_approvals_panel(state, Arc::clone(&ui)).await {
+        Ok(Some(action)) => {
+            return super::approvals_panel::apply_panel_action(state, ui, messages, action).await;
+        }
+        Ok(None) => return "Approval cancelled.".to_owned(),
+        // No `custom` on this host: the selector below is the fallback. A
+        // panel that failed for any other reason must not silently become a
+        // second dialog; report it instead.
+        Err(crate::plugins::services::PluginServiceError::Unavailable { .. }) => {}
+        Err(error) => {
+            return format!(
+                "The approval panel could not be shown: {error}. Use `/approvals --json` or \
+                 `pir foreman approve <id>`."
+            );
+        }
+    }
     loop {
         // A request past its 24h window must not be offered as decidable:
         // expire before listing, the same rule the CLI status/decide path
@@ -288,6 +309,16 @@ pub(super) async fn run_approval_ui(
                 format!("approve:{}", approval.id),
             ));
             if approval.kind == ApprovalKind::Plan {
+                // `w` in the plan panel, as a menu entry: install the
+                // contract and switch to foreman so the plan's tasks go to
+                // workers under the reviewer gate.
+                options.push(SelectOption::new(
+                    format!(
+                        "Approve plan #{} & delegate to workers… — {detail}",
+                        approval.id
+                    ),
+                    format!("delegate:{}", approval.id),
+                ));
                 // A denial without a reason teaches the model nothing, and the
                 // plan loop's next revision is exactly where the user's
                 // objection belongs. This entry opens the editor first and
@@ -350,17 +381,12 @@ pub(super) async fn run_approval_ui(
         }
         if let Some(id) = choice.strip_prefix("review:") {
             if let Some(record) = pending.iter().find(|record| record.id == id) {
-                let mut text = record.plan.clone().unwrap_or_default();
-                if let Some(verification) = record.verification.as_ref() {
-                    let commands = verification.display();
-                    if !commands.trim().is_empty() {
-                        text.push_str("\n\nVerification commands:\n");
-                        text.push_str(commands.trim());
-                    }
-                }
-                // Display-only: the editor returns an edited copy, but the
-                // approved plan is the one recorded at submission. Esc closes
-                // and the menu reopens.
+                // The review text is shared with the key panel's detail
+                // section (one builder, so both surfaces describe one id the
+                // same way). Display-only: the editor returns an edited copy,
+                // but the approved plan is the one recorded at submission.
+                // Esc closes and the menu reopens.
+                let text = plan_review_text(state, record);
                 let _ = ui
                     .editor(
                         &format!("Plan {}", record.id),
@@ -371,13 +397,34 @@ pub(super) async fn run_approval_ui(
             }
             continue;
         }
+        if let Some(id) = choice.strip_prefix("delegate:") {
+            // Same wording rule as the key panel: only promise a foreman
+            // switch when the host actually defines that mode.
+            let delegating = state.knows_mode("foreman");
+            if let Some(record) = state.decide_approval(id, true) {
+                apply_decision(state, messages.as_deref(), &record, true, None, true);
+                return if delegating {
+                    format!(
+                        "Approved plan {}; switching to foreman to delegate its tasks.",
+                        record.id
+                    )
+                } else {
+                    format!(
+                        "Approved plan {}; no foreman mode is installed, so the contract \
+                         executes in this session.",
+                        record.id
+                    )
+                };
+            }
+            return format!("Plan approval {id} is no longer pending.");
+        }
         if choice == "approve_all" {
             let mut count = 0usize;
             let mut approved_plan = false;
             for approval in pending {
                 if let Some(record) = state.decide_approval(&approval.id, true) {
                     approved_plan |= record.kind == ApprovalKind::Plan;
-                    apply_decision(state, messages.as_deref(), &record, true, None);
+                    apply_decision(state, messages.as_deref(), &record, true, None, false);
                     count += 1;
                 }
             }
@@ -392,70 +439,17 @@ pub(super) async fn run_approval_ui(
         let Some((decision, id)) = choice.split_once(':') else {
             return "Approval cancelled.".to_owned();
         };
-        let approved = match decision {
-            "approve" => true,
-            "deny" | "deny_feedback" => false,
-            _ => return "Approval cancelled.".to_owned(),
-        };
-        // The feedback entry runs the editor before the decision, so a
-        // cancelled editor leaves the request queued instead of denying it
-        // behind the user's back. A dismissed editor arrives as `Ok(None)` —
-        // the same "no decision" as an error.
-        let mut feedback: Option<String> = None;
-        if decision == "deny_feedback" {
-            let label = pending
-                .iter()
-                .find(|record| record.id == id)
-                .map(|record| record.kind.label())
-                .unwrap_or("plan");
-            match ui
-                .editor(
-                    &format!("Deny {label} {id} with feedback"),
-                    Some(""),
-                    DialogOptions::default(),
-                )
-                .await
-            {
-                Ok(Some(text)) => {
-                    let text = text.trim().to_owned();
-                    if text.is_empty() {
-                        return "Approval cancelled.".to_owned();
-                    }
-                    feedback = Some(text);
-                }
-                Ok(None) | Err(_) => return "Approval cancelled.".to_owned(),
-            }
+        if !matches!(decision, "approve" | "deny" | "deny_feedback") {
+            return "Approval cancelled.".to_owned();
         }
-        if let Some(record) = state.decide_approval(id, approved) {
-            apply_decision(
-                state,
-                messages.as_deref(),
-                &record,
-                approved,
-                feedback.as_deref(),
-            );
-            return match (record.kind == ApprovalKind::Plan, approved) {
-                (true, true) => format!(
-                    "Approved plan {}; switching to normal mode to execute the verification contract.",
-                    record.id
-                ),
-                (true, false) if feedback.is_some() => format!(
-                    "Denied plan {} with feedback. Still in plan mode; the model revises the plan \
-                     with your notes.",
-                    record.id
-                ),
-                (true, false) => format!(
-                    "Denied plan {}. Still in plan mode; revise it and call submit_plan again.",
-                    record.id
-                ),
-                (false, true) => format!("Approved worker {}.", record.id),
-                (false, false) if feedback.is_some() => {
-                    format!("Denied worker {} with feedback.", record.id)
-                }
-                (false, false) => format!("Denied worker {}.", record.id),
-            };
-        }
-        return "Approval was already decided.".to_owned();
+        return super::approvals_panel::decide_with_feedback(
+            state,
+            &ui,
+            messages.as_deref(),
+            decision,
+            id,
+        )
+        .await;
     }
 }
 
@@ -607,12 +601,17 @@ pub(super) fn apply_decision(
     record: &ApprovalRecord,
     approved: bool,
     feedback: Option<&str>,
+    delegate: bool,
 ) {
+    // `w` only means "delegate" when this host has the foreman mode; without
+    // it the approval still executes locally rather than promising a worker
+    // run the host cannot perform.
+    let delegate = delegate && state.knows_mode("foreman");
     if record.kind == ApprovalKind::Plan {
         if approved {
             // Install the contract in memory BEFORE the mode switch: apply_mode
             // snapshots the journal, so the contract is persisted with the
-            // switch to Normal and survives resume.
+            // switch and survives resume.
             if let Some(plan) = record.plan.as_deref() {
                 state.set_active_contract(journal::ExecutionContract {
                     plan: plan.to_owned(),
@@ -623,41 +622,70 @@ pub(super) fn apply_decision(
                 });
             }
             // Persist + announce the mode switch before the follow-up message
-            // is pumped, so the execution run starts in Normal mode. Bypass
-            // the busy guard (the submit-plan run is still active here).
+            // is pumped, so the execution run starts with the right tool
+            // surface. Bypass the busy guard (the submit-plan run is still
+            // active here). `w` (approve & delegate) targets foreman so the
+            // plan's tasks are handed to workers; plain `a` implements them
+            // in this session.
+            let target = if delegate && state.knows_mode("foreman") {
+                ModeId::new("foreman")
+            } else {
+                ModeId::normal()
+            };
             if state
                 .active_definition()
                 .is_some_and(|definition| definition.accepts_plans)
             {
-                apply_mode_with_notice(
-                    state,
-                    ModeId::normal(),
-                    Some("Plan approved. Leaving plan mode; the verification contract is active."),
-                );
+                let notice = if target.is_normal() {
+                    "Plan approved. Leaving plan mode; the verification contract is active."
+                } else {
+                    "Plan approved. Entering foreman mode: delegate the plan's tasks to workers, \
+                     then obtain a reviewer PASS."
+                };
+                apply_mode_with_notice(state, target, Some(notice));
             }
         } else {
             state.revise_plan();
         }
     }
     if let Some(messages) = messages {
-        send_approval_message(messages, record, approved, feedback);
+        send_approval_message(messages, record, approved, feedback, delegate);
     }
 }
 
 pub(super) fn approval_dialog_detail(approval: &ApprovalRecord) -> String {
-    // The plan dialog is a single-line picker; show the summary plus the
-    // first verification command (the contract being approved) instead of a
-    // bare title. A rejected plan needs the same context as an approval.
+    // The plan dialog is a single-line picker; show the summary, the step
+    // count and the first verification command (the contract being approved)
+    // instead of a bare title.
     let mut detail = approval.summary.clone();
-    if let Some(command) = approval
-        .verification
-        .as_ref()
-        .and_then(|verification| verification.commands().first())
-    {
-        detail.push_str(" · verify: ");
-        detail.push_str(&crate::text::truncate_chars_with_marker(command, 100));
+    if !approval.tasks.is_empty() {
+        detail.push_str(&format!(" · {} steps", approval.tasks.len()));
+    }
+    if let Some(verification) = approval.verification.as_ref() {
+        let commands = verification.commands();
+        if !commands.is_empty() {
+            detail.push_str(" · verify: ");
+            detail.push_str(&crate::text::truncate_chars_with_marker(&commands[0], 100));
+            if commands.len() > 1 {
+                detail.push_str(&format!(" (+{})", commands.len() - 1));
+            }
+        }
     }
     detail
+}
+
+/// The read-only review text for one plan approval: the submitted plan, its
+/// steps, the acceptance commands, and — when the sidecar still describes
+/// this submission — the approach/files/diff preview.
+///
+/// One builder shared by the selector's `Review plan` entry and the key
+/// panel's detail section, so the two surfaces cannot describe one id
+/// differently.
+pub(super) fn plan_review_text(state: &Arc<ModeState>, record: &ApprovalRecord) -> String {
+    let sidecar = state
+        .plan_file_path()
+        .and_then(|path| state.read_plan_file_cached(&path).ok().flatten());
+    super::approvals_panel::plan_review_text(record, sidecar.as_ref())
 }
 
 pub(super) fn send_approval_message(
@@ -665,13 +693,20 @@ pub(super) fn send_approval_message(
     record: &ApprovalRecord,
     approved: bool,
     feedback: Option<&str>,
+    delegate: bool,
 ) {
     let content = if record.kind == ApprovalKind::Plan {
         if approved {
             let plan = record.plan.as_deref().unwrap_or("(see submitted plan)");
+            let instruction = if delegate {
+                "Execute this plan NOW in foreman mode: delegate each task through the \
+                 `subagent` tool, then obtain an independent reviewer PASS before finishing."
+            } else {
+                "Implement this plan now. Use the appropriate tools and verify the result \
+                 before reporting done."
+            };
             let mut content = format!(
-                "PLAN APPROVED: the user approved your plan `{}`.\n\n{}\n\nImplement this plan \
-                 now. Use the appropriate tools and verify the result before reporting done.",
+                "PLAN APPROVED: the user approved your plan `{}`.\n\n{}\n\n{instruction}",
                 record.id, plan
             );
             // The checklist is the authoritative step list; the prose above is

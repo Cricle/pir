@@ -141,10 +141,12 @@ impl AgentSession {
     /// Returns whether a compaction was running and the cancel reached it.
     pub fn abort_compaction(&self) -> bool {
         if self.session_state() == SESSION_COMPACTING {
-            self.signal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort();
+            // Record the request BEFORE aborting (rv-core-a P3), exactly like
+            // `abort()`: a cancel that lands between the manual claim's CAS
+            // and the fresh signal install would otherwise abort only the
+            // PREVIOUS run's signal; the install's re-check below honors the
+            // recorded request by aborting the signal the compaction awaits.
+            record_compaction_cancel(&self.run_abort_requested, &self.signal);
             return true;
         }
         // Threshold compaction runs INSIDE the prompt, so the session claim is
@@ -207,14 +209,7 @@ impl AgentSession {
         // An abort that landed between the claim CAS and this install is
         // recorded by `abort()`'s post-abort state read (the state is
         // SESSION_COMPACTING); honor it by aborting the fresh signal too.
-        let compaction_signal = AbortSignal::new();
-        *self
-            .signal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = compaction_signal.clone();
-        if self.run_abort_requested.swap(false, Ordering::SeqCst) {
-            compaction_signal.abort();
-        }
+        let compaction_signal = install_compaction_signal(&self.signal, &self.run_abort_requested);
         // The manual claim owns the `compacting` flag (owner-tagged, see
         // `ManualCompactionClaim::release`), so the event guard must not flip
         // it: an older compaction's guard dropping after a newer one claimed
@@ -608,32 +603,48 @@ impl AgentSession {
         let from_extension = extension_compaction.is_some();
         let result = match extension_compaction {
             Some(result) => result,
-            None => match compaction::compact_with_preparation_refs(
-                preparation,
-                &model,
-                self.complete_fn_for_signal_session_scoped(&model, compaction_signal.clone()),
-                custom_instructions,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    let aborted = compaction_signal.is_aborted();
-                    let error_message = if aborted {
-                        None
-                    } else {
-                        Some(format!("Compaction failed: {error}"))
-                    };
-                    // Emitted by the wrapper after `compaction_end`
-                    // (upstream catch order).
-                    return Err(CompactFailure::new(
-                        anyhow::Error::msg(error),
-                        error_message,
-                        aborted,
-                        false,
-                    ));
+            None => {
+                // ACC3-002: accumulate the summarizer spend so a failed
+                // attempt can persist it (the successful path records usage on
+                // the compaction entry instead).
+                let usage_sink = compaction::summarization_usage_sink();
+                match compaction::with_summarization_usage_sink(
+                    Arc::clone(&usage_sink),
+                    compaction::compact_with_preparation_refs(
+                        preparation,
+                        &model,
+                        self.complete_fn_for_signal_session_scoped(
+                            &model,
+                            compaction_signal.clone(),
+                        ),
+                        custom_instructions,
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if let Some(session) = &self.session {
+                            super::persist_failed_summarization_usage(session, &model, &usage_sink)
+                                .await;
+                        }
+                        let aborted = compaction_signal.is_aborted();
+                        let error_message = if aborted {
+                            None
+                        } else {
+                            Some(format!("Compaction failed: {error}"))
+                        };
+                        // Emitted by the wrapper after `compaction_end`
+                        // (upstream catch order).
+                        return Err(CompactFailure::new(
+                            anyhow::Error::msg(error),
+                            error_message,
+                            aborted,
+                            false,
+                        ));
+                    }
                 }
-            },
+            }
         };
         let appended_entry_id = match &self.session {
             Some(session) => {
@@ -1365,6 +1376,9 @@ impl AgentSession {
                                 reason: "threshold",
                             },
                         );
+                        // ACC3-002: a failed/aborted attempt still burned the
+                        // tokens of its successful chunks.
+                        let usage_sink = compaction::summarization_usage_sink();
                         match compaction::with_summarization_retry_policy(
                             retry_observer,
                             super::runtime_loader::load_settings_for_in(
@@ -1378,14 +1392,25 @@ impl AgentSession {
                                 signal.clone(),
                                 auto_signal.clone(),
                             ])),
-                            compaction::compact_with_preparation_refs(
-                                prepared, &model, complete, None,
+                            compaction::with_summarization_usage_sink(
+                                Arc::clone(&usage_sink),
+                                compaction::compact_with_preparation_refs(
+                                    prepared, &model, complete, None,
+                                ),
                             ),
                         )
                         .await
                         {
                             Ok(result) => result,
                             Err(error) => {
+                                if let Some(session) = &session {
+                                    persist_failed_summarization_usage(
+                                        session,
+                                        &model,
+                                        &usage_sink,
+                                    )
+                                    .await;
+                                }
                                 // Esc (or abort_compaction) during the
                                 // summarizer request: the cancelled compaction
                                 // is the normal aborted outcome (no
@@ -1711,6 +1736,66 @@ impl ManualCompactionClaim {
             }
         }
     }
+}
+
+/// Record a manual-compaction cancel and fire the signal the session holds
+/// (the `SESSION_COMPACTING` branch of [`AgentSession::abort_compaction`]).
+///
+/// The request is stored BEFORE the signal abort, mirroring
+/// [`AgentSession::abort`]: the manual claim's CAS makes the state
+/// `SESSION_COMPACTING` a few instructions before
+/// [`install_compaction_signal`] publishes the fresh signal, and a cancel
+/// landing in that window must reach the signal the compaction actually
+/// awaits instead of dying on the previous run's signal (rv-core-a P3).
+pub(super) fn record_compaction_cancel(
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+    signal: &std::sync::Mutex<AbortSignal>,
+) {
+    run_abort_requested.store(true, Ordering::SeqCst);
+    signal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .abort();
+}
+
+/// Install the manual compaction's fresh signal and honor a cancel recorded
+/// before the install (the claim→install window). Returns the installed
+/// signal; the caller hands it to the summarizer pipeline.
+pub(super) fn install_compaction_signal(
+    signal: &std::sync::Mutex<AbortSignal>,
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+) -> AbortSignal {
+    let compaction_signal = AbortSignal::new();
+    *signal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = compaction_signal.clone();
+    if run_abort_requested.swap(false, Ordering::SeqCst) {
+        compaction_signal.abort();
+    }
+    compaction_signal
+}
+
+/// Test seam for [`record_compaction_cancel`]: the claim→install window is
+/// only reachable through these two helpers, and the caller is the crate's
+/// integration test (`crates/pir-core/tests/agent_session_compact_cancel.rs`),
+/// which never links the crate with `cfg(test)` (`#[doc(hidden)] pub` follows
+/// the in-repo seam convention).
+#[doc(hidden)]
+pub fn record_compaction_cancel_for_tests(
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+    signal: &std::sync::Mutex<AbortSignal>,
+) {
+    record_compaction_cancel(run_abort_requested, signal);
+}
+
+/// Test seam for [`install_compaction_signal`]; same rationale as
+/// [`record_compaction_cancel_for_tests`].
+#[doc(hidden)]
+pub fn install_compaction_signal_for_tests(
+    signal: &std::sync::Mutex<AbortSignal>,
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+) -> AbortSignal {
+    install_compaction_signal(signal, run_abort_requested)
 }
 
 impl Drop for ManualCompactionClaim {
@@ -2147,3 +2232,48 @@ fn parse_extension_compaction(
 // Wire-shape helpers live in their own, dependency-light module. Re-exported
 // here so every historical `super::compact::<helper>` path keeps working.
 pub use super::compact_wire::{compaction_details, compaction_entry_wire, compaction_result_wire};
+
+/// `usage` entry kind for the tokens a FAILED/partial compaction attempt
+/// burned without producing a checkpoint (same kind the print host writes).
+pub(crate) const SUMMARIZATION_USAGE_KIND: &str = "compaction_failed";
+
+/// Persist the tokens a compaction attempt actually burned but could not turn
+/// into a checkpoint (ACC3-002) as a non-context `usage` entry, so
+/// `session_stats`/`get_session_stats` (which fold every `FileEntry::Usage`)
+/// include them. A zero/unknown usage appends nothing.
+pub(crate) fn append_failed_summarization_usage(
+    manager: &mut crate::session_manager::SessionManager,
+    model: &pir_ai_types::Model,
+    usage: pir_ai_types::Usage,
+) {
+    if usage.total_tokens == 0 && usage.saturating_total() == 0 {
+        return;
+    }
+    let note = "failed compaction attempt";
+    if let Err(error) = manager.append_usage(
+        SUMMARIZATION_USAGE_KIND,
+        model.provider.as_str(),
+        &model.id,
+        usage,
+        Some(note),
+    ) {
+        crate::ext_diag!("[session] failed to record summarizer usage: {error}");
+    }
+}
+
+/// [`append_failed_summarization_usage`] for a shared session slot: the host
+/// installs a fresh
+/// [`compaction::summarization_usage_sink`](crate::compaction::summarization_usage_sink)
+/// around one compaction attempt and calls this after a non-success outcome.
+pub(crate) async fn persist_failed_summarization_usage(
+    session: &std::sync::Arc<tokio::sync::Mutex<crate::session_manager::SessionManager>>,
+    model: &pir_ai_types::Model,
+    sink: &std::sync::Arc<std::sync::Mutex<pir_ai_types::Usage>>,
+) {
+    let usage = crate::compaction::summarization_usage_total(sink);
+    if usage.total_tokens == 0 && usage.saturating_total() == 0 {
+        return;
+    }
+    let mut guard = session.lock().await;
+    append_failed_summarization_usage(&mut guard, model, usage);
+}

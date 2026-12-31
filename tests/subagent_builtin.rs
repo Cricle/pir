@@ -475,6 +475,24 @@ fn parses_frontmatter_with_string_and_array_tools() {
         Some(vec!["read".to_owned(), "grep".to_owned()])
     );
     assert_eq!(parsed.model.as_deref(), Some("fake/x"));
+
+    // An explicit empty list is a VALUE ("no tools"), not an absent key: the
+    // host's `--no-tools` / empty-registry contract depends on it.
+    for tools in ["[]", "\"\""] {
+        let parsed = parse_agent_markdown(&format!(
+            "---\nname: a\ndescription: b\ntools: {tools}\n---\nbody"
+        ))
+        .expect("parses empty tool list");
+        assert_eq!(
+            parsed.tools,
+            Some(Vec::new()),
+            "`tools: {tools}` must declare zero tools, not the default set"
+        );
+    }
+    // Absent stays absent (the default set).
+    let parsed = parse_agent_markdown("---\nname: a\ndescription: b\n---\nbody")
+        .expect("parses without tools");
+    assert_eq!(parsed.tools, None);
 }
 
 #[test]

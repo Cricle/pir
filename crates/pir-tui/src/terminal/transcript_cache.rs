@@ -35,6 +35,7 @@ impl PayloadCache {
         self.render_revisions.clear();
         self.payload_blocks.clear();
         self.render_blocks.clear();
+        self.block_bytes.clear();
         self.validated.clear();
         self.render_validated.clear();
         self.delta = None;
@@ -66,6 +67,7 @@ impl PayloadCache {
             let blocks = len.div_ceil(64);
             self.payload_blocks.resize(blocks, 0);
             self.render_blocks.resize(blocks, 0);
+            self.block_bytes.resize(blocks, 0);
             self.len = len;
             // New leaves are zero until measured; refresh only the blocks
             // they landed in (the prefix keeps its summaries).
@@ -83,6 +85,7 @@ impl PayloadCache {
             self.render_validated.truncate(len);
             self.payload_blocks.truncate(len.div_ceil(64));
             self.render_blocks.truncate(len.div_ceil(64));
+            self.block_bytes.truncate(len.div_ceil(64));
             self.len = len;
             if len > 0 {
                 self.recompute_block((len - 1) / 64);
@@ -101,23 +104,37 @@ impl PayloadCache {
         crate::core::mix_content_revision(revision, index as u64)
     }
 
+    /// Rebuild one block's summaries: the payload/render revision XORs and
+    /// the payload-byte sum. Every path that changes a cached `bytes[index]`
+    /// ([`Self::refresh_entry`]) ends with a rebuild of the containing block —
+    /// `ensure_len` for the resize edges, [`Self::recompute_blocks`] after a
+    /// delta's spans, [`Self::ensure_range`] for a revalidated range — so the
+    /// byte summary can never lag the leaves it sums.
     fn recompute_block(&mut self, block: usize) {
         let start = block * 64;
         let end = (start + 64).min(self.len);
         let mut payload = 0u64;
         let mut render = 0u64;
+        let mut bytes = 0usize;
         for index in start..end {
             payload ^= Self::entry_leaf(index, self.revisions[index]);
             render ^= Self::entry_leaf(index, self.render_revisions[index]);
+            bytes += self.bytes[index];
         }
         if block < self.payload_blocks.len() {
             self.payload_blocks[block] = payload;
             self.render_blocks[block] = render;
+            self.block_bytes[block] = bytes;
         }
     }
 
     /// One cheap per-entry refresh: payload identity + render identity, with
-    /// the recursive byte walk only when the payload identity moved.
+    /// the recursive byte walk only when the payload identity moved. The
+    /// containing block summary (revision XORs AND the payload-byte sum) is
+    /// NOT recomputed here: callers refresh a whole span and then rebuild each
+    /// touched block once ([`Self::apply_pending_delta`] /
+    /// [`Self::ensure_range`]), because a per-entry `recompute_block` scans 64
+    /// entries and turned a span refresh into O(64 × span) work (P2-2).
     fn refresh_entry(&mut self, entries: &[ChatEntry], index: usize, epoch: Option<u64>) {
         self.work.fingerprinted_entries += 1;
         let revision = entry_payload_revision(&entries[index]);
@@ -144,11 +161,46 @@ impl PayloadCache {
         self.render_revisions[index] = render_revision;
         self.validated[index] = epoch;
         self.render_validated[index] = epoch;
-        self.recompute_block(index / 64);
+    }
+
+    /// Refresh every entry in `[start, end)` (clamped to the entry list).
+    fn refresh_entries(
+        &mut self,
+        entries: &[ChatEntry],
+        start: usize,
+        end: usize,
+        epoch: Option<u64>,
+    ) {
+        let end = end.min(entries.len());
+        let start = start.min(end);
+        for index in start..end {
+            self.refresh_entry(entries, index, epoch);
+        }
+    }
+
+    /// Rebuild every 64-entry block summary covering `[start, end)` exactly
+    /// once. `next` is a high-water mark across consecutive spans so a block
+    /// shared by two spans (a boundary block, or an append span overlapping a
+    /// named range) is not rebuilt twice; spans must be visited in ascending
+    /// order. The summaries are rebuilt AFTER the whole delta is refreshed, so
+    /// a later span's entries are already current when the shared block is
+    /// folded in.
+    fn recompute_blocks(&mut self, start: usize, end: usize, next: &mut usize) {
+        if start >= end {
+            return;
+        }
+        let last = (end - 1) / 64;
+        for block in (start / 64).max(*next)..=last {
+            self.recompute_block(block);
+        }
+        *next = (*next).max(last.saturating_add(1));
     }
 
     /// Apply the one pending [`EntryDelta`] for this epoch transition, then
-    /// trust every unnamed entry's cached revisions.
+    /// trust every unnamed entry's cached revisions. Only the delta's EXACT
+    /// ranges are refreshed (P2-2: the old single bounding box refreshed every
+    /// entry between two distant edits), and each affected block summary is
+    /// rebuilt once instead of once per entry.
     fn apply_pending_delta(&mut self, entries: &[ChatEntry]) {
         self.ensure_len(entries.len());
         let Some(epoch) = self.epoch else {
@@ -157,15 +209,58 @@ impl PayloadCache {
         let Some(delta) = self.delta.take() else {
             return;
         };
-        if let Some((start, end)) = delta.changed {
-            for index in start..end.min(entries.len()) {
-                self.refresh_entry(entries, index, Some(epoch));
+        // At most four exact ranges plus the append tail.
+        const SPAN_CAP: usize = super::transcript_payload::ENTRY_DELTA_RANGE_CAP + 1;
+        let mut spans = [(0usize, 0usize); SPAN_CAP];
+        let mut span_count = 0usize;
+        let mut note_span = |start: usize, end: usize| {
+            let end = end.min(entries.len());
+            let start = start.min(end);
+            if start < end {
+                debug_assert!(span_count < SPAN_CAP);
+                spans[span_count] = (start, end);
+                span_count += 1;
+            }
+        };
+        let ranges = delta.changed_ranges();
+        if ranges.is_empty() {
+            // A literal-built delta names only its bounding box.
+            if let Some((start, end)) = delta.changed {
+                note_span(start, end);
+            }
+        } else {
+            for &(start, end) in ranges {
+                note_span(start, end);
             }
         }
         if let Some(from) = delta.appended_from {
-            for index in from.min(entries.len())..entries.len() {
-                self.refresh_entry(entries, index, Some(epoch));
+            note_span(from, entries.len());
+        }
+        // Sort and merge overlapping/adjacent spans before refreshing. The
+        // append tail overlaps the live entry's own `note_changed` every
+        // turn; refreshing it twice would break the one-entry-change work
+        // contract (and two block rebuilds for a shared boundary block).
+        spans[..span_count].sort_unstable_by_key(|span| span.0);
+        let mut merged = 0usize;
+        for index in 0..span_count {
+            let (start, end) = spans[index];
+            if merged > 0 && start <= spans[merged - 1].1 {
+                spans[merged - 1].1 = spans[merged - 1].1.max(end);
+            } else {
+                spans[merged] = (start, end);
+                merged += 1;
             }
+        }
+        let spans = &spans[..merged];
+        // Refresh every named entry first, then rebuild the block summaries:
+        // two disjoint ranges can share the block at their boundary, and a
+        // summary rebuilt before the second range is refreshed would be stale.
+        let mut next_block = 0usize;
+        for &(start, end) in spans {
+            self.refresh_entries(entries, start, end, Some(epoch));
+        }
+        for &(start, end) in spans {
+            self.recompute_blocks(start, end, &mut next_block);
         }
         self.trusted_epoch = Some(epoch);
     }
@@ -175,18 +270,37 @@ impl PayloadCache {
     /// callers) every entry whose validation is not this epoch is read.
     fn ensure_range(&mut self, entries: &[ChatEntry], start: usize, end: usize) {
         let Some(epoch) = self.epoch else {
-            for index in start..end {
-                self.refresh_entry(entries, index, None);
-            }
+            self.refresh_entries(entries, start, end, None);
+            let mut next_block = 0usize;
+            self.recompute_blocks(
+                start.min(entries.len()),
+                end.min(entries.len()),
+                &mut next_block,
+            );
             return;
         };
         let trust_unnamed = self.trusted_epoch == Some(epoch);
+        // Rebuild each block summary once, after its refreshed entries. Trusted
+        // entries leave their leaf untouched, so a block with no refresh needs
+        // no recompute.
+        let mut touched_block = None;
         for index in start..end {
             let trusted = self.validated[index] == Some(epoch)
                 || (trust_unnamed && self.validated[index].is_some());
-            if !trusted {
-                self.refresh_entry(entries, index, Some(epoch));
+            if trusted {
+                continue;
             }
+            self.refresh_entry(entries, index, Some(epoch));
+            let block = index / 64;
+            if touched_block != Some(block) {
+                if let Some(previous) = touched_block {
+                    self.recompute_block(previous);
+                }
+                touched_block = Some(block);
+            }
+        }
+        if let Some(block) = touched_block {
+            self.recompute_block(block);
         }
     }
 
@@ -282,7 +396,12 @@ impl PayloadCache {
         fingerprint
     }
 
-    /// Payload bytes of `[start, end)`, memoized by range + revisions.
+    /// Payload bytes of `[start, end)`, memoized by range + revisions. The
+    /// sum folds whole 64-entry blocks from [`Self::block_bytes`] and only the
+    /// two partial edge blocks touch per-entry values, so a 512-entry band
+    /// costs ~8 block reads instead of a 512-entry walk (extending a window by
+    /// one 64-entry step used to re-sum the whole band: O(band²/64) over a
+    /// band expansion). The value is identical to the per-entry sum.
     pub(crate) fn window_bytes(
         &mut self,
         entries: &[ChatEntry],
@@ -297,15 +416,46 @@ impl PayloadCache {
                 return bytes;
             }
         }
-        let bytes = (start..end).map(|index| self.bytes[index]).sum();
+        let bytes = self.range_bytes(start, end);
         self.last_window = Some((start, end, fingerprint, bytes));
         bytes
     }
 
-    /// [`tail_window_start`] over the cached per-entry bytes: the scan is the
-    /// same backward walk but reads cached integers instead of recursively
-    /// measuring every entry; an unchanged tail range returns the memoized
+    /// Exact sum of `bytes[start..end)` from the block summaries: one read per
+    /// full block, per-entry reads only in the two partial edge blocks. Callers
+    /// must have made the range current first (block summaries are maintained
+    /// by [`Self::recompute_block`]; every refresh path rebuilds the blocks it
+    /// touched).
+    fn range_bytes(&self, start: usize, end: usize) -> usize {
+        let mut bytes = 0usize;
+        let mut index = start;
+        while index < end {
+            if index.is_multiple_of(64) && end - index >= 64 {
+                bytes += self.block_bytes[index / 64];
+                index += 64;
+            } else {
+                bytes += self.bytes[index];
+                index += 1;
+            }
+        }
+        bytes
+    }
+
+    /// [`tail_window_start`] over the cached per-entry bytes: the same
+    /// backward walk and the same result, but consumed 64-entry blocks are
+    /// skipped with one [`Self::block_bytes`] read each, so a band scan costs
+    /// O(64 + band/64) instead of one read per entry (a 512-entry tail band
+    /// was 512 reads per replan). An unchanged tail range returns the memoized
     /// start without the walk and without a per-entry fingerprint scan.
+    ///
+    /// The block skip is exact, not an estimate: every cached byte count is
+    /// non-negative, so if the whole block fits the remaining budget the
+    /// original entry-by-entry walk would have consumed every entry of it; a
+    /// block that does not fit (or whose remainder crosses the `max_entries`
+    /// floor) falls through to the per-entry walk, which reproduces the
+    /// original stop — including the newest entry that alone exceeds the
+    /// budget (kept as a one-entry window) and the exact-fit boundary
+    /// (`== budget` still fits).
     pub(crate) fn tail_start(
         &mut self,
         entries: &[ChatEntry],
@@ -334,6 +484,22 @@ impl PayloadCache {
         let mut bytes = 0usize;
         let mut count = 0usize;
         while start > from && count < max_entries {
+            // Whole-block skip. Only a block fully inside `[from, start)` may
+            // be taken at once, and only when the entry allowance covers all
+            // 64 of its entries and the block sum fits the remaining budget.
+            if start.is_multiple_of(64) {
+                let block = start / 64 - 1;
+                let block_start = block * 64;
+                if block_start >= from && max_entries - count >= 64 {
+                    let block_bytes = self.block_bytes[block];
+                    if bytes.saturating_add(block_bytes) <= budget {
+                        start -= 64;
+                        bytes += block_bytes;
+                        count += 64;
+                        continue;
+                    }
+                }
+            }
             let entry_bytes = self.bytes[start - 1];
             if bytes.saturating_add(entry_bytes) > budget {
                 if count == 0 {
@@ -347,6 +513,42 @@ impl PayloadCache {
         }
         self.last_tail = Some((total, max_entries, budget, fingerprint, start));
         start
+    }
+}
+
+/// Test/probe seams for the block-summed window planning.
+///
+/// [`PayloadCache::window_bytes`] / [`PayloadCache::tail_start`] are
+/// crate-private and normally driven through [`TranscriptWindow::sync`] under
+/// the fixed transcript budgets. These forward to them with an explicit
+/// range/budget and the conservative (no-delta, no-epoch) revalidation, so the
+/// equivalence tests can compare every accelerated query against the
+/// brute-force per-entry walk ([`window_payload_bytes`] /
+/// [`tail_window_start`]) — including entry-list growth/shrink and in-place
+/// mutation, where a stale block summary would show up immediately.
+impl TranscriptWindow {
+    /// [`PayloadCache::window_bytes`] for `[start, end)`.
+    #[doc(hidden)]
+    pub fn payload_window_bytes(
+        &mut self,
+        entries: &[ChatEntry],
+        start: usize,
+        end: usize,
+    ) -> usize {
+        self.payload.begin_sync(None, None);
+        self.payload.window_bytes(entries, start, end)
+    }
+
+    /// [`PayloadCache::tail_start`] for an explicit `(max_entries, budget)`.
+    #[doc(hidden)]
+    pub fn payload_tail_start(
+        &mut self,
+        entries: &[ChatEntry],
+        max_entries: usize,
+        budget: usize,
+    ) -> usize {
+        self.payload.begin_sync(None, None);
+        self.payload.tail_start(entries, max_entries, budget)
     }
 }
 

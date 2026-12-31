@@ -140,6 +140,39 @@ impl OutboundSender {
     pub fn queued_bytes(&self) -> usize {
         self.inner.queued_bytes.load(Ordering::Relaxed)
     }
+
+    /// Free line slots in the bounded queue: how many more frames
+    /// [`Self::try_send`] can accept without blocking.
+    ///
+    /// Every writer of a client's queue does so under the registry write lock
+    /// (attach, broadcast and commit) or on the client's own socket task, so
+    /// while `attach_subscriber` holds that lock no other producer can consume
+    /// a slot before it enqueues the whole attach batch. The value is stable
+    /// for the duration of that attach.
+    pub fn free_line_slots(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// Free bytes in the queue's byte budget.
+    ///
+    /// Same stability argument as [`Self::free_line_slots`]: all writers hold
+    /// the registry lock, so `attach_subscriber` can pre-check a whole batch
+    /// without a concurrent producer moving `queued_bytes` underneath it.
+    pub fn free_bytes(&self) -> usize {
+        self.inner
+            .max_bytes
+            .saturating_sub(self.inner.queued_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Whether `lines` more frames totalling `bytes` fit the bounded queue
+    /// right now, both by slot count and by byte budget.
+    ///
+    /// This is a pre-check only: the actual enqueue is still unbounded
+    /// `try_send`, but while the caller holds the registry lock (as
+    /// `attach_subscriber` does) the answer cannot change before those sends.
+    pub fn can_queue(&self, lines: usize, bytes: usize) -> bool {
+        self.free_line_slots() >= lines && self.free_bytes() >= bytes
+    }
 }
 
 impl Drop for OutboundReceiver {

@@ -70,8 +70,9 @@ pub use terminal_colors::{
 };
 pub use theme_json::{parse_color_value, parse_theme_json, ColorValue, ExportColors, ThemeJson};
 pub use watcher::{
-    notify_theme_change, reload_theme_file, set_theme_change_listener, start_theme_watcher,
-    theme_watch_timeout, ThemeWatcherHandle, ThemeWatcherPlan, THEME_RELOAD_DEBOUNCE,
+    clear_theme_change_listener, notify_theme_change, reload_theme_file, set_theme_change_listener,
+    start_theme_watcher, theme_watch_timeout, ThemeWatcherHandle, ThemeWatcherPlan,
+    THEME_RELOAD_DEBOUNCE,
 };
 
 /// The active theme: resolved ANSI tables + style helpers.

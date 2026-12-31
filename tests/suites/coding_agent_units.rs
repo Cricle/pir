@@ -121,11 +121,22 @@ fn root_searches_are_refused_but_scoped_ones_are_allowed() {
     assert!(broad_search_violation("find / -name '*.log'").is_some());
     assert!(broad_search_violation("grep -R foo /tmp").is_some());
     assert!(broad_search_violation("rg pattern /").is_some());
-    assert!(broad_search_violation("cd /tmp && node --test").is_some());
+    // `cd` into a temp/scratch dir is harmless on its own (the old guard
+    // rejected it as a false positive). A bare home/root switch stays refused,
+    // and the whole-filesystem SCAN forms above remain refused.
+    assert!(broad_search_violation("cd /tmp && node --test").is_none());
+    assert!(broad_search_violation("cd /tmp").is_none());
+    assert!(broad_search_violation("cd /var/tmp/scratch && rg foo .").is_none());
     assert!(broad_search_violation("cd /").is_some());
+    assert!(broad_search_violation("cd ~ && rg foo").is_some());
+    assert!(broad_search_violation("cd $HOME").is_some());
+    assert!(broad_search_violation("cd /home && find . -name x").is_some());
+    assert!(broad_search_violation("cd /root").is_some());
     assert!(broad_search_violation("cd /* && ls").is_some());
     assert!(broad_search_violation("find /* -name app.log").is_some());
+    assert!(broad_search_violation("find /tmp -name '*.log'").is_some());
     assert!(broad_search_violation("cd /tmp/pir-hard-logq-project && node --test").is_none());
+    assert!(broad_search_violation("cd ~/project && rg foo").is_none());
     assert!(broad_search_violation("find . -name '*.log'").is_none());
     assert!(broad_search_violation("rg pattern src").is_none());
     assert!(broad_search_violation("grep -R foo test").is_none());

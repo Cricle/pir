@@ -212,6 +212,77 @@ export function sessionDisplayLabel(session) {
   return label;
 }
 
+const GENERIC_PATH_TAILS = new Set([
+  "workspace", "workspaces", "src", "app", "repo", "project", "projects", "code",
+]);
+
+/**
+ * A short, human label for a session: the folder name for a workspace path,
+ * never the full `C:\...` string. The full label stays available in title
+ * tooltips and the Sessions page; two devices on the same folder read the same
+ * here and are told apart by the device name beside it.
+ */
+export function sessionShortLabel(session) {
+  const explicit = String(session?.name || session?.sessionName || "").trim();
+  if (explicit) return explicit;
+  const label = sessionDisplayLabel(session).replace(/[\\/]+$/, "");
+  const parts = label.split(/[\\/]+/).filter(Boolean);
+  if (parts.length < 2) return label;
+  const base = parts[parts.length - 1];
+  const parent = parts[parts.length - 2];
+  if (GENERIC_PATH_TAILS.has(base.toLowerCase()) && parent) return parent;
+  return base;
+}
+
+const PATH_LIKE = /^[A-Za-z]:[\\/]|^\\\\|^\//;
+
+/**
+ * Label for a saved session. Saved sessions are named after their first user
+ * message, which can be a bare "undefined" (an old send bug) or a whole
+ * `C:\...` workspace path; neither belongs on a phone row.
+ */
+export function sessionSavedLabel(session) {
+  const raw = String(session?.name || session?.firstMessage || "").trim();
+  if (!raw || /^undefined$/i.test(raw)) return "Untitled session";
+  if (PATH_LIKE.test(raw)) {
+    const parts = raw.replace(/[\\/]+$/, "").split(/[\\/]+/).filter(Boolean);
+    return parts[parts.length - 1] || "Saved session";
+  }
+  return raw.slice(0, 90);
+}
+
+/**
+ * Provider failures arrive as raw `HTTP 429: {"error":…}` strings. The banner
+ * is one line and the transcript is read on a phone, so translate the common
+ * cases and leave the raw text out of both places.
+ */
+export function friendlyProviderError(message, { retrying = false } = {}) {
+  const text = String(message || "").trim();
+  if (!text) return retrying ? "Retrying after a temporary failure…" : "Agent error";
+  if (/concurrent_requests|并发已达上限|rate.?limit/i.test(text)) {
+    return retrying
+      ? "Provider rate limit reached — retrying shortly…"
+      : "Provider rate limit reached — wait a moment, then try again.";
+  }
+  // Transport/TLS failures arrive as libcurl/schannel text (and sometimes a
+  // Windows `os error`); the URL and error code are noise on a phone.
+  if (/error sending request|os error|\u63a5\u6536\u5230\u7684\u6d88\u606f\u5f02\u5e38|dns error|connection (refused|reset)|handshake|tls|certificate/i.test(text)) {
+    return retrying
+      ? "Provider connection failed — retrying…"
+      : "Provider connection failed — check the gateway/network, then retry.";
+  }
+  if (/timed out after \d+\s*ms/i.test(text)) {
+    return "The command timed out. Try again.";
+  }
+  const status = text.match(/HTTP\s+(\d{3})/i)?.[1];
+  if (status) {
+    return retrying
+      ? `Provider error (HTTP ${status}) — retrying…`
+      : `Provider error (HTTP ${status}) — the turn stopped.`;
+  }
+  return text.length > 160 ? `${text.slice(0, 157)}…` : text;
+}
+
 export function countTextLines(text = "") {
   const normalized = normalizeNewlines(text);
   if (!normalized.length) return 0;

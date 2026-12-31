@@ -106,10 +106,5 @@ pub fn max_turns() -> usize {
 /// Whether an environment flag is set to a truthy value
 /// (`1`/`true`/`yes`, case-insensitive; unset or any other value is false).
 pub fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| {
-            let value = value.trim().to_lowercase();
-            matches!(value.as_str(), "1" | "true" | "yes")
-        })
-        .unwrap_or(false)
+    super::flag::enabled(name)
 }

@@ -37,6 +37,7 @@ DOCS = ROOT / "docs"
 
 # Variables set by pir for its children, or used only by tests/diagnostics.
 INTERNAL_ENV = {
+    "PIR_BENCH_TURNS",
     "PIR_BIN",
     "PIR_CHECK",
     "PIR_NODE_SHIM",

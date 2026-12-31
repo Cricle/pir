@@ -475,6 +475,7 @@ async fn get_settings_get_commands_and_flags_surface() {
             ..Default::default()
         },
         argument_completions: false,
+        argument_hint: None,
         ext_id: None,
     }]);
     seed_and_load(&handle, &dir, "surface.ts", SETTINGS_COMMANDS_TS).await;
@@ -1079,7 +1080,10 @@ fn fake_model() -> Model {
             },
             tiers: Vec::new(),
         },
-        context_window: 4096,
+        // 8192 is the smallest window the summarizer accepts (4096 context
+        // safety + 1024 framing + 256 summary output + 256 chunk = 5632); the
+        // compaction fixtures in this file must stay on a legal window.
+        context_window: 8192,
         max_tokens: 256,
         sampling_params: None,
         headers: None,

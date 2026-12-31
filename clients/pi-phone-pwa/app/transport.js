@@ -63,6 +63,11 @@ export function sendRpc(command) {
     showToast("Not connected to Pi.", "error");
     return false;
   }
+  // Remember the last slash command the app itself issued so a failed reply
+  // can be correlated to the queue kind it belongs to (see handlers.js).
+  if (command && typeof command === "object" && command.type === "slash-command") {
+    state.lastSlashCommand = String(command.text || "");
+  }
   state.socket.send(JSON.stringify({ kind: "rpc", command }));
   return true;
 }
@@ -82,6 +87,100 @@ export function requestModels() {
 }
 
 /**
+ * Correlated queue for the phone's own mode/approval slash requests.
+ *
+ * A single `pendingModeRequest` slot could not hold `/mode --json` and
+ * `/approvals --json` at once: the second request overwrote the first, so
+ * each reply was parsed by the wrong handler and the generic slash branch
+ * fired another pair - an endless refresh loop that also reopened the
+ * command-result sheet every round. Each request now owns one queue entry;
+ * a reply is matched by payload shape first, then by send order.
+ */
+const MODE_REQUEST_TTL_MS = 20000;
+
+/** True for the machine-readable replies of our own `--json` refreshes. */
+export function isInternalModeJson(text) {
+  const raw = String(text || "").trim();
+  if (!raw.startsWith("{")) return false;
+  try {
+    const value = JSON.parse(raw);
+    return Boolean(
+      value &&
+        typeof value === "object" &&
+        (Array.isArray(value.labels) || Array.isArray(value.approvals)),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function trackPendingModeRequest(entry) {
+  const request = { ...entry, sessionId: state.activeSessionId || "", at: Date.now() };
+  state.pendingModeRequests.push(request);
+  // Legacy mirror: commands.js clears this on a session switch; the queue
+  // itself self-prunes by session and TTL in takePendingModeRequest().
+  state.pendingModeRequest = request;
+  return request;
+}
+
+export function dropPendingModeRequest(request) {
+  const queue = state.pendingModeRequests;
+  const index = request ? queue.indexOf(request) : -1;
+  if (index >= 0) queue.splice(index, 1);
+  state.pendingModeRequest = queue[queue.length - 1] || null;
+  return index >= 0;
+}
+
+export function hasPendingModeRequest(kind) {
+  return state.pendingModeRequests.some((request) => request.kind === kind);
+}
+
+function acceptsModeReply(request, text, failed, expectKind) {
+  if (failed) return expectKind ? request.kind === expectKind : true;
+  const raw = String(text || "").trim();
+  if (request.kind === "info" || request.kind === "approvals") {
+    if (!raw.startsWith("{")) return false;
+    try {
+      const value = JSON.parse(raw);
+      if (!value || typeof value !== "object") return false;
+      return request.kind === "info" ? Array.isArray(value.labels) : Array.isArray(value.approvals);
+    } catch {
+      return false;
+    }
+  }
+  // Plain-text replies: `/mode normal` answers "Mode: …" / "Already in …
+  // mode", an approval decision answers a confirmation. The `--json`
+  // payloads belong to the two kinds above, never to these.
+  return !isInternalModeJson(raw);
+}
+
+/**
+ * Take the queue entry that produced a slash-command reply. Entries from a
+ * session the user already left and entries older than the TTL can never be
+ * answered here, so they are dropped instead of stealing a later reply.
+ */
+export function takePendingModeRequest(text, { failed = false, expectKind = "" } = {}) {
+  const queue = state.pendingModeRequests;
+  const now = Date.now();
+  const active = state.activeSessionId || "";
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    // A slow `/plan approve` reply is still the only confirmation that the
+    // plan was released; dropping it silently left the plan approved but never
+    // executed. Decisions and switches stay queued until answered or until a
+    // session switch prunes them (the loop below).
+    if (queue[i].kind === "approval-decision" || queue[i].kind === "switch") continue;
+    if (now - queue[i].at > MODE_REQUEST_TTL_MS) queue.splice(i, 1);
+  }
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    if (active && queue[i].sessionId && queue[i].sessionId !== active) queue.splice(i, 1);
+  }
+  const index = queue.findIndex((request) => acceptsModeReply(request, text, failed, expectKind));
+  const request = index >= 0 ? queue.splice(index, 1)[0] : null;
+  state.pendingModeRequest = queue[queue.length - 1] || null;
+  return request;
+}
+
+/**
  * Ask the active session for its mode catalogue. Modes come from plugins
  * (`/mode` is a plugin command), so the request is a slash-command and the
  * reply is the `/mode --json` payload. On a device without the mode plugin
@@ -90,22 +189,20 @@ export function requestModels() {
 export function requestModes() {
   if (state.socket?.readyState !== WebSocket.OPEN || !state.activeSessionId) {
     state.modesLoading = false;
-    state.pendingModeRequest = null;
     return false;
   }
   if (!(state.commands || []).some((command) => command.name === "mode")) {
     state.modes = [];
     state.modesLoading = false;
     state.modesError = null;
-    state.pendingModeRequest = null;
     return false;
   }
   state.modesLoading = true;
   state.modesError = null;
-  state.pendingModeRequest = { kind: "info" };
+  const pending = trackPendingModeRequest({ kind: "info" });
   const sent = sendRpc({ type: "slash-command", text: "/mode --json" });
   if (!sent) {
-    state.pendingModeRequest = null;
+    dropPendingModeRequest(pending);
     state.modesLoading = false;
   }
   return sent;
@@ -119,9 +216,9 @@ export function requestModeSwitch(label, { silent = false } = {}) {
   }
   const target = String(label || "").trim().toLowerCase();
   if (!target) return false;
-  state.pendingModeRequest = { kind: "switch", label: target, silent };
+  const pending = trackPendingModeRequest({ kind: "switch", label: target, silent });
   const sent = sendRpc({ type: "slash-command", text: `/mode ${target}` });
-  if (!sent) state.pendingModeRequest = null;
+  if (!sent) dropPendingModeRequest(pending);
   return sent;
 }
 
@@ -143,11 +240,11 @@ export function requestModeApprovals() {
   }
   state.modeApprovalsLoading = true;
   state.modeApprovalsError = null;
-  state.pendingModeRequest = { kind: "approvals" };
+  const pending = trackPendingModeRequest({ kind: "approvals" });
   const sent = sendRpc({ type: "slash-command", text: "/approvals --json" });
   if (!sent) {
+    dropPendingModeRequest(pending);
     state.modeApprovalsLoading = false;
-    state.pendingModeRequest = null;
   }
   return sent;
 }
@@ -160,22 +257,32 @@ export function requestModeApprovalDecision(id, approved, feedback = "") {
   const target = String(id || "").trim();
   if (!target) return false;
   const note = String(feedback || "").trim();
-  if (!approved && note && (state.commands || []).some((command) => command.name === "plan")) {
-    // `/plan deny` accepts reviewer feedback; `/approvals deny` does not.
-    const sent = sendRpc({
-      type: "slash-command",
-      text: `/plan deny ${target} ${note.replace(/\s+/g, " ")}`,
-    });
-    if (sent) window.setTimeout(() => requestModeApprovals(), 800);
-    return sent;
-  }
-  state.pendingModeRequest = { kind: "approval-decision", id: target, approved: Boolean(approved) };
-  const sent = sendRpc({
-    type: "slash-command",
-    text: `/approvals ${approved ? "approve" : "deny"} ${target}`,
+  // Plans are approved through /plan approve — that is the command that
+  // releases the plan contract. /approvals approve handles worker
+  // delegations and would leave the plan approved-but-not-executing.
+  const approval = (state.modeApprovals || []).find((entry) => String(entry.id) === target);
+  const hasPlan = (state.commands || []).some((command) => command.name === "plan");
+  const isPlan = hasPlan && approval?.kind === "plan";
+
+  const pending = trackPendingModeRequest({
+    kind: "approval-decision",
+    id: target,
+    approved: Boolean(approved),
+    plan: isPlan,
   });
-  if (!sent) state.pendingModeRequest = null;
-  return sent;
+  const command = isPlan
+    ? `/plan ${approved ? "approve" : "deny"} ${target}${!approved && note ? ` ${note.replace(/\s+/g, " ")}` : ""}`
+    : `/approvals ${approved ? "approve" : "deny"} ${target}`;
+  const sent = sendRpc({ type: "slash-command", text: command });
+  if (!sent) {
+    dropPendingModeRequest(pending);
+    return false;
+  }
+  // Refreshes and the "plan approved, execute it now" follow-up are driven
+  // from the approval-decision SUCCESS branch in handlers.js: only a confirmed
+  // `/plan approve` may inject the execution prompt (an error, expiry or deny
+  // must not), and only one pair of refreshes may be in flight per page.
+  return true;
 }
 
 export function sendLocalCommand(command) {
@@ -313,6 +420,24 @@ function socketBusy() {
 }
 
 /**
+ * Distinguish "the relay rejected this token" (401/403) from "the link went
+ * away" after an abnormal WebSocket close. The WebSocket API hides the HTTP
+ * status of a failed upgrade, so only a credential probe can tell them apart.
+ */
+async function probeCredentials(handleAuthFailure) {
+  if (!state.token) return;
+  try {
+    const response = await fetch(apiUrl("/api/me"), {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${state.token}` },
+    });
+    if (response.status === 401 || response.status === 403) handleAuthFailure();
+  } catch {
+    // Relay unreachable: the reconnect loop keeps trying.
+  }
+}
+
+/**
  * Kick a reconnect attempt right now, unless one is already in flight.
  * Used by the visibility handler: coming back from the background should not
  * wait out the remaining backoff timer before the user sees fresh data.
@@ -423,6 +548,11 @@ export function connectSocket({ handleEnvelope, handleAuthFailure }) {
     }
     if (event.code === 1006) {
       showBanner("Connection lost. Retrying…", "error");
+      // An invalid/revoked user token fails the upgrade with HTTP 401, which
+      // the browser reports as the same 1006 as a network drop. Ask an
+      // authenticated endpoint so a bad token reopens the login view instead
+      // of retrying forever.
+      void probeCredentials(handleAuthFailure);
     }
     // Only a link that stayed up long enough resets the exponential backoff;
     // a connect/drop loop keeps escalating.

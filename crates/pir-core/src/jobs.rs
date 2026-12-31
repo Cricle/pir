@@ -619,6 +619,16 @@ impl JobStore {
                 meta.exit_code = None;
                 meta.error = None;
                 let _ = write_meta(&dir, &meta);
+            } else if refresh_log_bytes(&dir, &mut meta) {
+                // A terminal record must describe its persisted output: the
+                // supervisor is the only writer that records the byte count,
+                // and it does so after the child exits, so a `kill` that wins
+                // the race (or a record written by an older build) stored
+                // `logBytes: 0` next to a non-empty `output.log` — the same id
+                // then reported two sizes depending on the command. Nothing
+                // can append after the child is gone, so the file size is the
+                // truth; persist it so every reader agrees.
+                let _ = write_meta(&dir, &meta);
             }
             return Some(meta);
         }
@@ -646,6 +656,7 @@ impl JobStore {
         meta.status = JobStatus::Lost;
         meta.ended_at_ms = Some(now_ms());
         meta.error = Some("supervisor and child are gone without a terminal record".to_owned());
+        refresh_log_bytes(&dir, &mut meta);
         let _ = write_meta(&dir, &meta);
         Some(meta)
     }
@@ -744,6 +755,9 @@ impl JobStore {
         latest.status = JobStatus::Killed;
         latest.ended_at_ms = Some(now_ms());
         latest.error = Some("killed by user".to_owned());
+        // The supervisor died with the child, so nothing will ever write the
+        // final byte count: record what the log actually holds.
+        refresh_log_bytes(&dir, &mut latest);
         write_meta(&dir, &latest)?;
         Ok(true)
     }
@@ -775,6 +789,10 @@ impl JobStore {
             .read_log(id, max_bytes, max_lines)
             .ok_or_else(|| format!("job {id} has no readable output.log to reap"))?;
         meta.reaped_at_ms = Some(now_ms());
+        // The reap reports the tail it collected; keep the record's byte count
+        // in step with the file it read (a terminal record from `kill` or an
+        // older build may still carry a stale zero).
+        meta.log_bytes = log.bytes;
         write_meta(&dir, &meta)?;
         Ok(JobReap { meta, log })
     }
@@ -1340,6 +1358,25 @@ fn read_meta(dir: &Path) -> Option<JobMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Reconcile `log_bytes` with the persisted `output.log`.
+///
+/// The supervisor is the only writer that records the byte count, and it only
+/// does so after the child exits; a `kill` that wins that race (or a record
+/// written by an older build) therefore stores `logBytes: 0` beside a
+/// non-empty log, and `status` disagreed with `log`/`reap` on the same id.
+/// Callers only use this once nothing can append any more, so the file size is
+/// the truth. Returns whether the record changed.
+fn refresh_log_bytes(dir: &Path, meta: &mut JobMeta) -> bool {
+    let Ok(metadata) = std::fs::metadata(dir.join("output.log")) else {
+        return false;
+    };
+    if metadata.len() == meta.log_bytes {
+        return false;
+    }
+    meta.log_bytes = metadata.len();
+    true
+}
+
 /// Test-only visibility hook: rewrites a job's `meta.json` through the exact
 /// atomic publish path used by the supervisor.
 #[doc(hidden)]
@@ -1639,5 +1676,91 @@ fn copy_pipe(mut pipe: impl Read, sink: std::sync::Arc<LogSink>) {
             Ok(0) | Err(_) => break,
             Ok(n) => sink.write(&buffer[..n]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terminal_meta(id: &str, status: JobStatus) -> JobMeta {
+        JobMeta {
+            version: 1,
+            id: id.to_owned(),
+            spec: JobSpec {
+                command: "echo first; echo second".to_owned(),
+                cwd: PathBuf::from("."),
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), "echo first; echo second".to_owned()],
+                env: Vec::new(),
+            },
+            status,
+            supervisor_pid: None,
+            supervisor_start_token: None,
+            pid: None,
+            child_start_token: None,
+            created_at_ms: 1,
+            started_at_ms: Some(1),
+            ended_at_ms: Some(2),
+            exit_code: None,
+            error: None,
+            log_bytes: 0,
+            log_truncated: false,
+            reaped_at_ms: None,
+        }
+    }
+
+    /// A job directory as a `kill`/`reap` leaves it: a terminal record whose
+    /// `logBytes` is still the pre-drain zero, next to a non-empty log.
+    fn terminal_fixture(tag: &str, id: &str, status: JobStatus) -> (PathBuf, JobStore) {
+        let root = std::env::temp_dir().join(format!(
+            "pir-jobs-{tag}-{}-{}",
+            std::process::id(),
+            JOB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = JobStore::with_root(&root);
+        let dir = store.job_dir(id).expect("job dir");
+        std::fs::create_dir_all(&dir).expect("create job dir");
+        std::fs::write(dir.join("output.log"), b"first\nsecond\n").expect("write log");
+        write_meta(&dir, &terminal_meta(id, status)).expect("write meta");
+        (root, store)
+    }
+
+    #[test]
+    fn status_refreshes_log_bytes_on_terminal_record() {
+        let id = "job-1798595463-175292-0";
+        for (tag, status) in [
+            ("abort", JobStatus::Killed),
+            ("completion", JobStatus::Exited),
+        ] {
+            let (root, store) = terminal_fixture(tag, id, status);
+            let meta = store.status(id).expect("status");
+            assert_eq!(meta.status, status);
+            assert_eq!(
+                meta.log_bytes, 13,
+                "{tag}: status must report the persisted output size"
+            );
+            assert_eq!(
+                read_meta(&store.job_dir(id).unwrap()).unwrap().log_bytes,
+                13,
+                "{tag}: the reconciled record is persisted for every reader"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn reap_reports_and_records_output_bytes() {
+        let id = "job-1798595463-175293-0";
+        let (root, store) = terminal_fixture("reap", id, JobStatus::Killed);
+        let reaped = store.reap(id, 1024, 10).expect("reap");
+        assert_eq!(reaped.log.bytes, 13);
+        assert_eq!(reaped.meta.log_bytes, 13);
+        assert_eq!(
+            read_meta(&store.job_dir(id).unwrap()).unwrap().log_bytes,
+            13
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

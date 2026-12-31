@@ -25,13 +25,7 @@ pub const ENV_TIMING: &str = "PI_TIMING";
 
 /// Upstream `isTruthyEnvFlag`: `1`, `true`, or `yes` (case-insensitive).
 pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
-    match value {
-        Some(value) => {
-            let value = value.trim();
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        }
-        None => false,
-    }
+    super::flag::is_truthy(value)
 }
 
 /// Whether the startup benchmark is enabled for this process (upstream

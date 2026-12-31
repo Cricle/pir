@@ -10,9 +10,10 @@
 //! - per-task result aggregation: failure classification, final-output
 //!   extraction, bounded transcript retention and the parallel summary.
 //!
-//! It depends on `pir-plugin-api` and third-party crates only — never on
-//! `pir-core`. Messages are handled as `serde_json::Value` so the host can pass
-//! its own transcript rows without this crate knowing their types.
+//! It depends on third-party crates only (`serde_json`, `serde_yaml`) — never
+//! on `pir-plugin-api` or `pir-core`. Messages are handled as
+//! `serde_json::Value` so the host can pass its own transcript rows without
+//! this crate knowing their types.
 
 #![deny(unsafe_code)]
 
@@ -29,6 +30,18 @@ pub const PER_TASK_OUTPUT_CAP: usize = 50 * 1024;
 
 /// Per-string cap inside a retained child transcript block.
 pub const RETAINED_TRANSCRIPT_TEXT_CHARS: usize = 8 * 1024;
+
+/// Absolute per-string cap for the FINAL assistant message's text
+/// (`PER_TASK_OUTPUT_CAP` - one marker's worth of headroom).
+///
+/// The budget loop deliberately never drops the final message, so without
+/// this cap a one-element tail slice (every live partial, and the settled
+/// `details` persisted in the session file) carried the child's entire final
+/// turn with no 8 KiB / 50 KiB bound at all (rv-subagent P2). The cap is per
+/// string, not per transcript: the final message keeps its role, its tool
+/// calls and its ordering, and only an individual text block longer than the
+/// cap is cut with a marker that says how much was omitted.
+pub const FINAL_MESSAGE_TEXT_CAP: usize = PER_TASK_OUTPUT_CAP;
 
 // ---------------------------------------------------------------------------
 // Discovery
@@ -119,7 +132,12 @@ pub struct AgentFrontmatter {
 /// tools: [read, bash]      # array
 /// ```
 ///
-/// Anything else yields no tools rather than throwing: a single bad file must
+/// An EMPTY list (`tools: []`, `tools: ""`) is a meaningful value — "this
+/// agent gets no tools" — and yields `Some(vec![])`, not `None`: the host's
+/// explicit no-tools contract (`--no-tools` / an empty registry) is
+/// unreachable if an empty list collapses into "use the default set".
+///
+/// Any other type yields no tools rather than throwing: a single bad file must
 /// not take down every other agent in the same directory.
 pub fn parse_tool_list(value: &serde_yaml::Value) -> Option<Vec<String>> {
     let raw: Vec<String> = match value {
@@ -128,17 +146,29 @@ pub fn parse_tool_list(value: &serde_yaml::Value) -> Option<Vec<String>> {
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect(),
         serde_yaml::Value::String(text) => text.split(',').map(str::to_owned).collect(),
-        _ => Vec::new(),
+        _ => return None,
     };
     let tools: Vec<String> = raw
         .into_iter()
         .map(|tool| tool.trim().to_owned())
         .filter(|tool| !tool.is_empty())
         .collect();
-    (!tools.is_empty()).then_some(tools)
+    Some(tools)
 }
 
 /// Split a markdown file into its YAML frontmatter block and body.
+///
+/// The fence rule is the one the skills frontmatter parser
+/// (`pir-core`'s `frontmatter_parts`) applies, so one document is not an
+/// agent and a skill depending on which loader read it (rv-subagent P3):
+///
+/// * one leading BOM is stripped;
+/// * the opening fence is `---` followed by `\n` / `\r\n` (a bare `---` with
+///   no line terminator cannot have a body);
+/// * the closing fence is a line whose `trim()` is `---`, so trailing spaces
+///   and an indented fence both close the block.
+///
+/// Returns `(yaml_without_fences, body_after_the_closing_line)`.
 pub fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     let normalized = text.strip_prefix('\u{feff}').unwrap_or(text);
     let rest = normalized
@@ -146,7 +176,12 @@ pub fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
         .or_else(|| normalized.strip_prefix("---\n"))?;
     let mut offset = 0usize;
     for line in rest.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        // `trim()` (not just the line terminator) is what merges the two
+        // historical rules: an indented or trailing-space fence used to be
+        // skipped here and accepted by the skills parser.
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        if trimmed.trim() == "---" {
             return Some((&rest[..offset], &rest[offset + line.len()..]));
         }
         offset += line.len();
@@ -476,8 +511,46 @@ pub fn truncate_chars_with_ellipsis(text: &str, max: usize) -> String {
     }
 }
 
+/// Truncate to at most `max` characters, appending a marker that names how
+/// many characters were omitted.
+///
+/// The plain `…` marker is right for a transcript block whose exact size is
+/// not the point; the FINAL message is the child's answer, so a caller (and
+/// the model reading `details` later) must be able to tell "this is all of
+/// it" from "this was cut". Same char-boundary discipline as
+/// [`truncate_chars_with_ellipsis`].
+pub fn truncate_chars_with_omitted_marker(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((byte_index, _)) => {
+            let kept = text[..byte_index].trim_end();
+            let omitted = text.chars().count() - kept.chars().count();
+            format!("{kept}\n\n[... {omitted} characters omitted: the subagent's final message exceeded the {max}-character transcript cap]")
+        }
+        None => text.to_owned(),
+    }
+}
+
 /// Serialize the child transcript for details with a bounded size. Returns the
 /// retained messages as one JSON array and how many messages were dropped.
+///
+/// # Bounding policy
+///
+/// * Every non-final text block is capped at
+///   [`RETAINED_TRANSCRIPT_TEXT_CHARS`]; tool-call arguments are capped at the
+///   same size; thinking/image blocks are dropped and `toolResult` internals
+///   (`details`/`structuredContent`/`nestedCalls`) are removed.
+/// * The FINAL assistant message is never dropped by the budget loop (its
+///   text is the child's answer), but each of its text blocks is capped at
+///   [`FINAL_MESSAGE_TEXT_CAP`] with a marker naming the omitted count, so a
+///   one-element tail slice still has an absolute per-string bound.
+/// * The remaining messages are dropped oldest-first (skipping system and
+///   developer rows) until the serialized payload fits
+///   [`PER_TASK_OUTPUT_CAP`] — or only the final message is left, in which
+///   case its capped text plus the message envelope is the floor.
+///
+/// "Final-message exemption" therefore applies to DROPPING and to the 8 KiB
+/// per-block cap, never to the total: the payload is bounded in every shape
+/// (rv-subagent P2).
 pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
     let last_assistant = messages
         .iter()
@@ -511,6 +584,26 @@ pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
                         }
                         true
                     }
+                    // The FINAL assistant message is the child's answer: it
+                    // keeps its text (never the 8 KiB block cap, never
+                    // dropped by the budget loop below), but it is still ONE
+                    // string in a payload persisted per turn and forever in
+                    // the session file, so it gets an absolute cap. Before
+                    // this, a one-element tail slice — every live partial and
+                    // the settled `details` — carried the full final text
+                    // with no bound at all (rv-subagent P2).
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(JsonValue::as_str) {
+                            if text.chars().count() > FINAL_MESSAGE_TEXT_CAP {
+                                block["text"] =
+                                    JsonValue::String(truncate_chars_with_omitted_marker(
+                                        text,
+                                        FINAL_MESSAGE_TEXT_CAP,
+                                    ));
+                            }
+                        }
+                        true
+                    }
                     _ => true,
                 }
             });
@@ -529,7 +622,9 @@ pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
 
     // Hard per-result budget. Oldest non-system messages are dropped first:
     // the child's system message carries its declared tool set and
-    // instructions, and the final message is never dropped.
+    // instructions, and the final message is never dropped (its text was
+    // already capped to FINAL_MESSAGE_TEXT_CAP above, so "never dropped" is
+    // not "unbounded").
     //
     // `sizes` is indexed in lockstep with `retained`, so it is removed from as
     // well: keeping the original index vector would (a) leave `sizes[drop_at]`
@@ -624,7 +719,7 @@ pub fn truncate_parallel_output(output: &str) -> String {
     if byte_length <= PER_TASK_OUTPUT_CAP {
         return output.to_owned();
     }
-    let mut truncated: String = output
+    let truncated: String = output
         .char_indices()
         .map(|(index, _)| index)
         .take_while(|index| *index <= PER_TASK_OUTPUT_CAP)
@@ -632,9 +727,6 @@ pub fn truncate_parallel_output(output: &str) -> String {
         .and_then(|index| output.get(..index))
         .unwrap_or_default()
         .to_owned();
-    while truncated.len() > PER_TASK_OUTPUT_CAP {
-        truncated.pop();
-    }
     let omitted = byte_length - truncated.len();
     format!(
         "{truncated}\n\n[Output truncated: {omitted} bytes omitted. Full output preserved in tool details.]"
@@ -683,9 +775,9 @@ fn light_block(result: &LightResult<'_>) -> String {
 
 /// Aggregate parallel result text from lightweight rows.
 ///
-/// Byte-for-byte identical to [`aggregate_parallel_text`] for the same values;
-/// it exists so the engine does not pay a full transcript JSON projection just
-/// to format the final summary.
+/// This is the ONE formatter implementation: [`aggregate_parallel_text`] is
+/// only the full-result projection over it, so the engine does not pay a full
+/// transcript JSON projection just to format the final summary.
 pub fn aggregate_parallel_text_light(results: &[LightResult<'_>]) -> String {
     let success = results
         .iter()
@@ -699,31 +791,26 @@ pub fn aggregate_parallel_text_light(results: &[LightResult<'_>]) -> String {
     )
 }
 
-/// The aggregate parallel result text.
+/// The aggregate parallel result text for full results.
+///
+/// Projects only the fields the formatter reads (agent, pending, failed,
+/// output) and delegates to [`aggregate_parallel_text_light`], so there is a
+/// single formatting rule and a large child transcript is never re-serialized
+/// just to format the summary.
 pub fn aggregate_parallel_text(results: &[SingleResult]) -> String {
-    let success = results
+    let outputs: Vec<String> = results.iter().map(result_output).collect();
+    let rows: Vec<LightResult<'_>> = results
         .iter()
-        .filter(|result| !result.pending && !is_failed(result))
-        .count();
-    let blocks: Vec<String> = results
-        .iter()
-        .map(|result| {
-            let failed = is_failed(result);
-            let output = result_output(result);
-            light_block(&LightResult {
-                agent: &result.agent,
-                pending: result.pending,
-                failed,
-                stop_reason: result.stop_reason.as_deref(),
-                output: &output,
-            })
+        .zip(outputs.iter())
+        .map(|(result, output)| LightResult {
+            agent: &result.agent,
+            pending: result.pending,
+            failed: is_failed(result),
+            stop_reason: result.stop_reason.as_deref(),
+            output,
         })
         .collect();
-    format!(
-        "Parallel: {success}/{} succeeded\n\n{}",
-        results.len(),
-        blocks.join("\n\n---\n\n")
-    )
+    aggregate_parallel_text_light(&rows)
 }
 
 /// Count results by agent for the details summary.

@@ -120,21 +120,22 @@ impl SessionManager {
     /// unsupported platform/filesystem), report a mismatch so the caller
     /// reopens by path: one extra open per append is the correct price for
     /// never writing a superseded inode.
+    ///
+    /// The two facts come from ONE attribute-only open
+    /// ([`append_target_probe`]): the path's length AND its identity are read
+    /// from the same handle, so this check still runs on EVERY row (never
+    /// sampled, never throttled) at half the cost of the old shape
+    /// (`fs::metadata` + `identity_at`, two path opens, 46 us p50). Reading
+    /// both facts off one handle is also stricter than the old pair: the
+    /// length and the identity now describe the same instant.
     pub(crate) fn append_handle_matches_path(&self, path: &Path) -> bool {
         let Some(handle_identity) = self.append_identity else {
             return false;
         };
-        let Ok(path_metadata) = std::fs::metadata(path) else {
-            return false;
-        };
-        if path_metadata.len() != self.append_len {
-            return false;
-        }
-        // The Windows probe is attribute-only on purpose: a data-read open of a
-        // just-written file is what a filter driver scans (measured ~17 ms vs
-        // ~60 us), and the append path runs here on every write.
-        match crate::file_identity::identity_at(path) {
-            Some(path_identity) => path_identity == handle_identity,
+        match append_target_probe(path) {
+            Some((path_identity, path_len)) => {
+                path_len == self.append_len && path_identity == handle_identity
+            }
             None => false,
         }
     }
@@ -218,14 +219,16 @@ impl SessionManager {
             let mut written = 0u64;
             let write_result: crate::Result<()> = (|| {
                 for existing in &self.file_entries {
-                    let line = serde_json::to_string(existing)?;
-                    // One write per row: see `write_json_line`.
-                    write_json_line(&mut file, &line)?;
-                    written = written.saturating_add(line.len() as u64 + 1);
+                    // Serialize straight into the one row buffer that is
+                    // written (no intermediate `String` + copy), one write per
+                    // row: see `encode_entry_row` / `write_json_row_counted`.
+                    let row = encode_entry_row(existing.as_ref())?;
+                    write_json_row_counted(&mut file, &row)?;
+                    written = written.saturating_add(row.len() as u64);
                 }
-                let line = serde_json::to_string(entry)?;
-                write_json_line(&mut file, &line)?;
-                written = written.saturating_add(line.len() as u64 + 1);
+                let row = encode_entry_row(entry.as_ref())?;
+                write_json_row_counted(&mut file, &row)?;
+                written = written.saturating_add(row.len() as u64);
                 file.flush()?;
                 // The creation barrier stays: this is the one write that may
                 // not wait for an explicit sync boundary before the file
@@ -264,7 +267,11 @@ impl SessionManager {
             self.touch_writer_lock();
             return Ok(());
         }
-        let line = serde_json::to_string(entry)?;
+        // Serialize the entry into the row buffer BEFORE touching the handle:
+        // the row already carries its trailing newline (byte-identical to
+        // `serde_json::to_string(entry)` + `'\n'`), and the entry is encoded
+        // where it is written from, never through an intermediate `String`.
+        let row = encode_entry_row(entry.as_ref())?;
         // A cached handle outlives an external delete/truncate/replace: drop
         // it unless the path still names the SAME file (identity) with the
         // length written through it. A missing path then fails exactly like
@@ -275,6 +282,7 @@ impl SessionManager {
             self.clear_append_handle();
         }
         if self.append_file.is_none() {
+            SESSION_APPEND_REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // L1: the reopen path is documented as repairing a torn tail (see
             // the failed-append warn above). A crash between a row's bytes and
             // its newline - or a rollback that could not truncate - leaves an
@@ -310,20 +318,18 @@ impl SessionManager {
                     anyhow::bail!("injected session append failure");
                 }
                 if let Some(AppendFailure::PartialWrite(bytes)) = failure {
-                    // The seam writes only a prefix of the row (never the
-                    // newline), reproducing the partial-line failure the
+                    // The seam writes only a prefix of the row's JSON (never
+                    // the newline), reproducing the partial-line failure the
                     // rollback below must erase.
-                    let row = json_row(&line);
-                    let prefix = bytes.min(line.len());
+                    let prefix = bytes.min(row.len().saturating_sub(1));
                     write_json_row(file, &row[..prefix])?;
                     anyhow::bail!("injected session append failure");
                 }
-                // ONE write for the line AND its newline (the same
-                // `write_json_line` the create path uses): `O_APPEND`
-                // atomicity is per `write`, so two calls let a concurrent
-                // appender slip a whole row between this entry's JSON and its
-                // newline.
-                write_json_line(file, &line)?;
+                // ONE write for the line AND its newline (the same encoded
+                // row the create path uses): `O_APPEND` atomicity is per
+                // `write`, so two calls let a concurrent appender slip a whole
+                // row between this entry's JSON and its newline.
+                write_json_row_counted(file, &row)?;
                 // Visibility barrier, not a durability one: `File` has no
                 // user-space buffer, so the line is already readable by a
                 // fresh open after this (a no-op) flush. Only `sync_all` is
@@ -376,7 +382,7 @@ impl SessionManager {
             self.reprobe_writer_lock();
             return Err(error);
         }
-        self.append_len = previous_len.saturating_add(line.len() as u64 + 1);
+        self.append_len = previous_len.saturating_add(row.len() as u64);
         self.touch_writer_lock();
         Ok(())
     }
@@ -565,7 +571,15 @@ impl SessionManager {
             let _create_serial = CREATE_SERIAL
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(path) = Self::find_session_by_id(session_dir, id) {
+            // First pass: a hit bails; a miss records every entry name so the
+            // post-claim re-check only has to open entries that appeared in
+            // between (a transcript's header id never changes, so an entry
+            // this pass rejected cannot become a match).
+            let mut seen: std::collections::HashSet<std::ffi::OsString> =
+                std::collections::HashSet::new();
+            if let Some(path) = Self::find_session_by_file_name(session_dir, id)
+                .or_else(|| Self::scan_session_headers(session_dir, id, None, Some(&mut seen)))
+            {
                 anyhow::bail!("Session already exists with id '{id}': {}", path.display());
             }
             if !session_dir.as_os_str().is_empty() {
@@ -574,7 +588,8 @@ impl SessionManager {
             let create_lock = Self::acquire_create_lock(session_dir, id)?;
             // Re-check after claiming: a creator that flushed and released
             // its claim in between must not be shadowed by a second file.
-            if let Some(path) = Self::find_session_by_id(session_dir, id) {
+            // Only names absent from the first pass can be that file.
+            if let Some(path) = Self::scan_session_headers(session_dir, id, Some(&seen), None) {
                 drop(create_lock);
                 anyhow::bail!("Session already exists with id '{id}': {}", path.display());
             }
@@ -606,5 +621,79 @@ impl SessionManager {
                 None,
             )
         }
+    }
+}
+
+/// Appends that had to discard the cached handle and reopen the transcript by
+/// path ([`SessionManager::clear_append_handle`] callers plus the
+/// staleness/reopen path), `#[doc(hidden)]` test/profiling probe. The happy
+/// path (same file under the handle) must keep this at ZERO, while a
+/// replaced/truncated/deleted transcript must bump it: that is what proves the
+/// fused probe in [`SessionManager::append_handle_matches_path`] did not turn
+/// the per-row staleness check into a sampled or throttled one.
+pub(crate) static SESSION_APPEND_REOPENS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // read by the test/profiling harness
+/// Number of transcript reopens the append path has performed (probe).
+#[doc(hidden)]
+pub fn session_append_reopens() -> u64 {
+    SESSION_APPEND_REOPENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[allow(dead_code)] // read by the test/profiling harness
+/// Reset [`session_append_reopens`] (test probe).
+#[doc(hidden)]
+pub fn reset_session_append_reopens() {
+    SESSION_APPEND_REOPENS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Path-level staleness probe for the cached append handle: the file `path`
+/// currently names, as `(identity, length)` taken from ONE handle.
+///
+/// Windows opens with `FILE_READ_ATTRIBUTES` only — never a data-read open,
+/// which is what a filter driver scans on a just-written file (measured ~17 ms
+/// vs ~60 us) — and reads BOTH facts off that handle: `File::metadata()`
+/// (length) and [`crate::file_identity::identity_of`] (`FILE_ID_INFO`). That
+/// replaces the old `std::fs::metadata` + `identity_at` pair, which resolved
+/// the path twice; it is also stricter, because the length and the identity
+/// now describe one instant. Unix needs one `stat`, which already carries both
+/// facts.
+///
+/// `None` means the path is missing/unopenable or the platform carries no
+/// identity; every caller treats that as a mismatch (reopen by path), never as
+/// "same file".
+fn append_target_probe(path: &Path) -> Option<(crate::file_identity::FileIdentity, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Same access/share values `file_identity`'s attribute-only probe
+        // passes: no data access, and READ|WRITE|DELETE sharing so a
+        // concurrent appender or reader cannot make the probe fail where the
+        // plain open would have succeeded.
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+            .ok()?;
+        let len = file.metadata().ok()?.len();
+        Some((crate::file_identity::identity_of(&file)?, len))
+    }
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((
+            crate::file_identity::FileIdentity::of_metadata(&metadata)?,
+            metadata.len(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
     }
 }

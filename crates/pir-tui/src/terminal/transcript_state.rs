@@ -412,6 +412,7 @@ impl ChatBlockCache {
             }
             container.set_entries(std::slice::from_ref(&slot.entry));
             slot.container = container;
+            slot.caches_released = false;
             slot.revision =
                 Self::revision_for(&slot.entry, slot.user_before, settings_epoch, live_tick);
         }
@@ -568,6 +569,7 @@ impl ChatBlockCache {
                     revision,
                     user_before,
                     container: self.fresh_container(),
+                    caches_released: false,
                 })
             } else {
                 let mut container = match old {
@@ -598,6 +600,7 @@ impl ChatBlockCache {
                     revision,
                     user_before,
                     container,
+                    caches_released: false,
                 }
             };
             self.blocks.push(slot);
@@ -609,7 +612,105 @@ impl ChatBlockCache {
         if self.retired.len() > CHAT_BLOCK_RETENTION_MAX {
             self.retired.clear();
         }
+        self.release_rendered_caches_behind_tail();
         self.primed = true;
+    }
+
+    /// Drop the rendered-row caches of every materialized block behind the
+    /// retained tail window (see [`BLOCK_RENDER_CACHE_TAIL_ENTRIES`]).
+    ///
+    /// The release is a `ChatContainer` swap: the container's whole point is
+    /// its children's row caches, and a fresh container is exactly the shape a
+    /// first-ever block has. The slot keeps its entry payload, revision and
+    /// spacer state, so:
+    ///
+    /// - [`ChatBlockCache::block_revisions`] is unchanged (the frame cache's
+    ///   identity does not move — no row is repainted);
+    /// - a later render of the block re-feeds the SAME entry and rebuilds the
+    ///   identical children and rows (a cache miss, never a different result);
+    /// - the live tail's in-place streaming patch still has its retained
+    ///   handles (the tail is inside the window, and a patched slot clears
+    ///   `caches_released`).
+    ///
+    /// Only the caches are released: in the live turn loop this is what makes
+    /// per-turn retained heap stop growing with the session (every turn
+    /// appends to the tail and pushes one older entry's rendered rows out).
+    fn release_rendered_caches_behind_tail(&mut self) {
+        let cutoff = self
+            .blocks
+            .len()
+            .saturating_sub(BLOCK_RENDER_CACHE_TAIL_ENTRIES);
+        if cutoff == 0 {
+            return;
+        }
+        // Everything a fresh container bakes at construction; captured before
+        // the loop borrows `self.blocks` mutably.
+        let tools = Arc::clone(&self.tools_expanded);
+        let output_pad = self.output_pad;
+        let hide_thinking = self.hide_thinking;
+        let hidden_label = self.hidden_label.clone();
+        for slot in &mut self.blocks[..cutoff] {
+            if slot.caches_released {
+                continue;
+            }
+            let mut container = ChatContainer::new();
+            container.set_tools_expanded(Arc::clone(&tools));
+            container.set_output_pad(output_pad);
+            if hide_thinking {
+                container.set_hide_thinking(true);
+            }
+            if let Some(label) = &hidden_label {
+                container.set_hidden_thinking_label(Some(label.clone()));
+            }
+            slot.container = container;
+            slot.caches_released = true;
+        }
+    }
+
+    /// Retained per-entry render-cache state as `(blocks, released)`: how many
+    /// blocks the cache holds and how many of them had their rendered rows
+    /// released (test seam for [`BLOCK_RENDER_CACHE_TAIL_ENTRIES`]).
+    #[doc(hidden)]
+    pub fn render_cache_retention(&self) -> (usize, usize) {
+        (
+            self.blocks.len(),
+            self.blocks
+                .iter()
+                .filter(|slot| slot.caches_released)
+                .count(),
+        )
+    }
+
+    /// Shift every cached ABSOLUTE index by `inserted`: the paged load-more
+    /// prepend spliced `inserted` older entries at the FRONT of the live list
+    /// ([`prepend_older_entries`], which shifts the window start and the live
+    /// indices the same way).
+    ///
+    /// Neither the block sequence nor any slot's render identity changes: each
+    /// resident entry simply lives `inserted` further in, so the window origin
+    /// and the retired slots' keys move with it. Without this the next
+    /// [`Self::set_entries_windowed`] matches no retired slot — every entry's
+    /// absolute index is new — and rebuilds one `ChatContainer` per
+    /// materialized block (up to [`TRANSCRIPT_WINDOW_MAX_ENTRIES`] per page).
+    /// The match rule itself is untouched: it still keys on absolute index +
+    /// revision, it just receives indices that stayed truthful.
+    pub fn shift_indices(&mut self, inserted: usize) {
+        if inserted == 0 {
+            return;
+        }
+        // Keys are distinct before and after (the inserted range has no slots
+        // yet), so the shifted set cannot collide.
+        self.retired = std::mem::take(&mut self.retired)
+            .into_iter()
+            .map(|(index, slot)| (index.saturating_add(inserted), slot))
+            .collect();
+        self.window_start = self.window_start.saturating_add(inserted);
+        // The first materialized entry is the same entry, now `inserted`
+        // further in; the truncation count it publishes moves with it.
+        self.truncation_start = self.truncation_start.saturating_add(inserted);
+        // Block 0's frame identity folds the lead row (truncation count), so
+        // the cached revision vector must be rebuilt.
+        self.revisions_cache = None;
     }
 
     /// Patch one materialized slot in place (the per-token streaming fast path
@@ -644,6 +745,8 @@ impl ChatBlockCache {
         }
         slot.entry = entry.clone();
         slot.revision = revision;
+        // A patched block is live again (its container was just re-fed).
+        slot.caches_released = false;
     }
 
     /// Incremental live-stream patch: append the exact bytes the event loop
@@ -703,6 +806,7 @@ impl ChatBlockCache {
             );
             slot.container
                 .set_entries(std::slice::from_ref(&slot.entry));
+            slot.caches_released = false;
             revision
         };
         self.blocks[block_index].revision = revision;
@@ -857,6 +961,10 @@ impl ChatBlockCache {
         };
         slot.container
             .set_entries(std::slice::from_ref(&slot.entry));
+        // Rendering re-fills the slot's row caches, so it is no longer in the
+        // "released" state (see `release_rendered_caches_behind_tail`): the
+        // next install re-releases it if it is still behind the tail window.
+        slot.caches_released = false;
         if slot.user_before && matches!(slot.entry, ChatEntry::User(_)) {
             // The full container inserts `Spacer::new(1)` before a USER entry
             // when an earlier user message exists; the per-entry container

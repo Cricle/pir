@@ -243,18 +243,29 @@ pub struct RunHandle {
     pub signal: AbortSignal,
 }
 
-/// A live child session the parent can talk to (`send_to_agent`).
+/// The transport behind a live child: an in-process session handle, or the
+/// stdin writer of a `pir rpc` child process.
+#[derive(Clone)]
+enum LiveBackend {
+    /// Inline executor: the child owns its own `run_child` future, and a
+    /// finished run must not be kept alive by the board.
+    Inline(std::sync::Weak<crate::agent_session::AgentSession>),
+    /// Process executor: JSON-lines requests to the child's RPC stdin.
+    Process(tokio::sync::mpsc::UnboundedSender<String>),
+}
+
+/// A live child the parent can talk to (`send_to_agent`).
 ///
-/// Holds a WEAK reference: the child owns its own lifetime (its `run_child`
-/// future), and a finished run must not be kept alive by the board that
-/// reports on it. `steer`/`follow_up` are the session's own synchronous,
-/// lock-free enqueue paths, so a message reaches a running child without
-/// blocking the sender.
+/// Holds a WEAK session reference for the inline executor; the child owns its
+/// own lifetime (its `run_child` future), and a finished run must not be kept
+/// alive by the board that reports on it. `steer`/`follow_up` are the
+/// session's own synchronous, lock-free enqueue paths, so a message reaches a
+/// running child without blocking the sender.
 #[derive(Clone)]
 pub struct LiveChild {
     pub run_id: u64,
     pub agent: String,
-    session: std::sync::Weak<crate::agent_session::AgentSession>,
+    backend: LiveBackend,
 }
 
 impl std::fmt::Debug for LiveChild {
@@ -275,17 +286,39 @@ impl LiveChild {
     /// next model request (the child can still change course this run);
     /// `follow_up` lands once it would otherwise stop.
     pub fn send(&self, text: &str, steer: bool) -> Option<crate::agent_session::Disposition> {
-        let session = self.session.upgrade()?;
-        Some(if steer {
-            session.steer(text)
-        } else {
-            session.follow_up(text)
-        })
+        match &self.backend {
+            LiveBackend::Inline(session) => {
+                let session = session.upgrade()?;
+                Some(if steer {
+                    session.steer(text)
+                } else {
+                    session.follow_up(text)
+                })
+            }
+            LiveBackend::Process(sender) => {
+                static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+                let request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+                let kind = if steer { "steer" } else { "follow_up" };
+                let line = serde_json::json!({
+                    "id": request_id,
+                    "type": kind,
+                    "text": text,
+                })
+                .to_string();
+                sender.send(line).ok()?;
+                // The RPC response only confirms the request was accepted;
+                // the child's turn-boundary delivery is asynchronous.
+                Some(crate::agent_session::Disposition::Queued)
+            }
+        }
     }
 
-    /// Whether the child session is still alive (a message would reach it).
+    /// Whether the child is still alive (a message would reach it).
     pub fn is_alive(&self) -> bool {
-        self.session.strong_count() > 0
+        match &self.backend {
+            LiveBackend::Inline(session) => session.strong_count() > 0,
+            LiveBackend::Process(sender) => !sender.is_closed(),
+        }
     }
 }
 
@@ -382,6 +415,12 @@ pub struct SubagentActivity {
     /// so sharing it made every partial publish unthrottled there; a UI host
     /// dropped bus rows inside the widget's own 250 ms window.
     last_publish: Mutex<Option<Instant>>,
+    /// Append-only coordination journal (`<session>.agents.jsonl`), bound
+    /// from `SubagentPlugin::on_context`. The board itself is in-memory; the
+    /// journal is what survives a restart for audit and foreman reports.
+    journal: RwLock<Option<std::path::PathBuf>>,
+    /// Serializes journal appends so two runs cannot interleave one line.
+    journal_lock: Mutex<()>,
 }
 
 impl Default for SubagentActivity {
@@ -402,7 +441,55 @@ impl SubagentActivity {
             events: RwLock::new(None),
             last_widget_repaint: Mutex::new(None),
             last_publish: Mutex::new(None),
+            journal: RwLock::new(None),
+            journal_lock: Mutex::new(()),
         }
+    }
+
+    /// Bind (or clear) the append-only coordination journal. The path is the
+    /// session transcript plus `.agents.jsonl`, mirroring the plan/mode
+    /// sidecars.
+    pub fn bind_journal(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .journal
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    /// Append one chat exchange to the journal, if bound. Best effort: a
+    /// read-only home directory must not break the tool result.
+    fn journal_append(&self, run_id: u64, from: &str, kind: &str, text: &str) {
+        let Some(path) = self
+            .journal
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "runId": run_id,
+            "from": from,
+            "kind": kind,
+            "text": text,
+            "ts": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        let _guard = self
+            .journal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        else {
+            return;
+        };
+        use std::io::Write as _;
+        let _ = writeln!(file, "{entry}");
     }
 
     /// Register the live child session driving `run_id`, so the parent can
@@ -422,7 +509,28 @@ impl SubagentActivity {
         live.push(LiveChild {
             run_id,
             agent: agent.into(),
-            session,
+            backend: LiveBackend::Inline(session),
+        });
+    }
+
+    /// Register a `pir rpc` process worker's stdin writer so the parent can
+    /// steer it exactly like an inline child.
+    pub fn bind_process_child(
+        &self,
+        run_id: u64,
+        agent: impl Into<String>,
+        sender: tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        let mut live = self
+            .data
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|child| child.run_id != run_id);
+        live.push(LiveChild {
+            run_id,
+            agent: agent.into(),
+            backend: LiveBackend::Process(sender),
         });
     }
 
@@ -468,6 +576,7 @@ impl SubagentActivity {
         }
         drop(chat);
         drop(runs);
+        self.journal_append(run_id, from, kind, text);
         self.repaint_throttled();
     }
 

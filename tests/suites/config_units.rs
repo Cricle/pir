@@ -589,17 +589,20 @@ fn device_id_is_created_once_and_persisted() {
 
 use pir::config::{Config, ToolExecutionMode};
 
-/// `Config` is the print host's scheduler source. It maps the three knobs
+/// `Config` is the print host's scheduler source. It maps the two knobs
 /// upstream models (`toolExecution`, its parallel ceiling and `failFast`) and
 /// deliberately leaves the scheduler-only `call_timeout` unset: upstream has
 /// no scheduler-level timeout setting, so a built-in host must not invent one.
+/// The former `allow_parallel_side_effects` gate had no effect (mixed batches
+/// run in parallel by default; a tool's own `executionMode` degrades them), so
+/// the config field and its dead `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` env var are
+/// gone; the scheduler's deprecated field still defaults to `false`.
 #[test]
 fn scheduler_config_maps_the_tool_fields_and_leaves_call_timeout_unset() {
     let config = Config {
         tool_execution: ToolExecutionMode::Sequential,
         max_parallel_tools: 3,
         fail_fast: true,
-        allow_parallel_side_effects: true,
         ..Config::default()
     };
     let scheduler = config.to_scheduler_config();
@@ -609,7 +612,7 @@ fn scheduler_config_maps_the_tool_fields_and_leaves_call_timeout_unset() {
     );
     assert_eq!(scheduler.max_parallel, 3);
     assert!(scheduler.fail_fast);
-    assert!(scheduler.allow_parallel_side_effects);
+    assert!(!scheduler.allow_parallel_side_effects);
     assert_eq!(
         scheduler.call_timeout, None,
         "no upstream setting exists, so the built-in host leaves the embedding knob unset"

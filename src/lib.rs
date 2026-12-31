@@ -22,6 +22,20 @@
 
 #![deny(unsafe_code)]
 
+// TLS backend selection at the facade. The engine guards this too; repeating
+// it here names the facade-level features an embedder actually types.
+#[cfg(all(feature = "tls-native", feature = "tls-rustls"))]
+compile_error!(
+    "pir-sdk: features `tls-native` and `tls-rustls` are mutually exclusive. \
+     Enable exactly one: `tls-native` (default) or `tls-rustls`."
+);
+#[cfg(not(any(feature = "tls-native", feature = "tls-rustls")))]
+compile_error!(
+    "pir-sdk: no TLS backend selected. Enable exactly one of `tls-native` \
+     (default) or `tls-rustls`, e.g. \
+     `--no-default-features --features \"sdk,tls-rustls\"`."
+);
+
 // The engine's public surface, unchanged at the path level.
 pub use pir_core::*;
 // `#[macro_export]` diagnostics are also reachable as `pir::ext_diag!` (glob

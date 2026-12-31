@@ -57,6 +57,18 @@ impl AgentSession {
     /// the previous push's fingerprint still describes the live state, so the
     /// runtime/plugin host already holds the identical snapshot and the push
     /// is skipped.
+    /// The per-thread metrics epoch key (rv-core-a P3): the persisted session
+    /// identity, or a stable per-instance key for a store-less session, so two
+    /// sequential sessions never share one counter epoch.
+    fn session_metrics_epoch(&self) -> String {
+        self.session_id()
+            .or_else(|| {
+                self.session_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| format!("ephemeral:{:p}", self))
+    }
+
     pub(in crate::agent_session) async fn push_session_context(&self, model: &Model) -> bool {
         self.push_session_context_with_projection(model, None).await
     }
@@ -72,6 +84,9 @@ impl AgentSession {
         model: &Model,
         prebuilt_projection: Option<&crate::session_manager::SessionProjection>,
     ) -> bool {
+        // rv-core-a P3: the thread-local snapshot counters describe ONE
+        // session. A push from a different session starts a fresh epoch.
+        super::begin_session_metrics_epoch(self.session_metrics_epoch());
         let Some(runtime) = self.event_extensions() else {
             // No JS face for this session (no runtime at all, or the
             // subagent shared-runtime fallback whose parent handle must not
@@ -363,6 +378,9 @@ impl AgentSession {
         model: &Model,
         prebuilt_projection: Option<&crate::session_manager::SessionProjection>,
     ) -> bool {
+        // Same per-session metrics epoch on the native-only face (rv-core-a
+        // P3); called directly by hosts as well as from the shared entry.
+        super::begin_session_metrics_epoch(self.session_metrics_epoch());
         let Some(plugins) = &self.plugins else {
             return false;
         };

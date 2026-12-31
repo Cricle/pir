@@ -88,11 +88,11 @@ pir 的交互式 TUI 是上游 pi-tui 组件的 crossterm 移植（不依赖 `ra
   剪贴板通过闸门作为一次带括号粘贴喂入聚焦组件。
 
 `tui.altScreen.*` 组合键（`bottom: ctrl+end`、`top: ctrl+home`、`search: ctrl+f` 在原生 Windows/WSL 否则
-`ctrl+shift+f`、`searchNext: enter|ctrl+g`、`searchPrevious: shift+enter|ctrl+shift+g`、`searchClose: escape`）位于
-`src/tui/altscreen_search.rs` 中的 `ALT_SCREEN_KEYBINDINGS`，与上游逐字一致（按平台分支的搜索组合键
-首先通过 `config/keybindings.rs` 解析）。路由尊重每个 id 的 settings 覆盖；绘制的标签
-（`key_display_text`）解析 config 层 → 该表 → `tui` 注册表并显示默认拼写，而非
-settings 覆盖（标签接缝没有实时映射）。
+`ctrl+shift+f`、`searchNext: enter|ctrl+g`、`searchPrevious: shift+enter|ctrl+shift+g`、`searchClose: escape`，
+外加半页/单行滚动与上一条/下一条提示）都是键位注册表中的已注册 id，因此 settings 覆盖与其他绑定走同一个
+快照解析，`/reload` 也会刷新 alt-screen 路由器。`src/tui/altscreen_search.rs` 中的
+`ALT_SCREEN_KEYBINDINGS` 表保留路由器在没有安装键位映射时（测试、没有 settings 的宿主）所用的上游逐字默认
+行；绘制的标签（`key_display_text`）显示默认拼写，而非 settings 覆盖（标签接缝没有实时映射）。
 
 **旧式 X10 报告**（`ESC[M` + 3 字节）会像上游的 `parse_csi_normal_mouse` 一样解码，并喂入
 `decode_input_sequence`。**无 ESC** 的 X10 尾部被刻意不认领：`[M` + 3 字节与键入无法区分，
@@ -361,43 +361,75 @@ todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘
 ## 快捷键
 
 pir 从 `<agentDir>/keybindings.json` 与设置 `keybindings`（设置优先）解析快捷键，
-覆盖内置注册表——上游 `tui.*` 命名空间（32 个 id）加 `app.*` 组。
+覆盖 `pir-keymap` 中的单一内置注册表（`KEYMAP_DEFINITIONS`，96 个 id）。该注册表
+取代了旧的按界面分表：每个 id 在一行里带着自己的作用域集合（它可能生效的输入
+界面），查找时沿当前界面的作用域链由内向外走（`Editor → Global`、
+`Dialog → Overlay → Editor → Global` 等）。
 
 ```json
 {
   "keybindings": {
     "tui.input.submit": "enter",
     "app.editor.external": "ctrl+g",
-    "tui.select.up": ["up", "k"]
+    "tui.select.up": ["up", "k"],
+    "plugin:acme.tools:ctrl+shift+k": "f7"
   }
 }
 ```
 
-值是 chord 字符串或字符串数组。未知 id 静默忽略；显式空列表（`[]`）解绑默认值。
+值是 chord 字符串或字符串数组。未知注册表 id 会被报告为诊断并忽略；显式空列表
+（`[]`）解绑某个 id 的默认值。插件 id（`plugin:<owner>:<key>`）是同一解析器
+用户层的普通条目，因此与内置绑定遵循相同优先级来重绑或禁用插件快捷键。
 
-chord 语法：`ctrl+` / `alt+` / `shift+`（按此顺序），然后命名键（`enter`、`esc`、
-`tab`、`space`、`backspace`、`delete`、`home`、`end`、`pageUp`、`pageDown`、
-`up`/`down`/`left`/`right`）或单个字符。
+chord 语法：先是修饰键，然后是键。修饰键为 `ctrl`（别名 `control`）、`alt`
+（别名 `meta`、`opt`）、`shift`、`super`（别名 `cmd`、`command`、`win`），顺序
+任意；规范写法是 `ctrl+alt+shift+super+键`。键可以是命名键（`enter`/`return`、
+`esc`/`escape`、`tab`、`backtab`、`space`、`backspace`、`delete`/`del`、
+`insert`/`ins`、`home`、`end`、`pageUp`/`pgup`、`pageDown`/`pgdn`、
+`up`/`down`/`left`/`right`）、`f1`–`f12`、单个字符，或字面量 `+`
+（`"+"`、`"ctrl++"`）。`clear` 不是受支持的键；重复的修饰键（`ctrl+ctrl+x`，
+包括 `ctrl+control+x` 这类别名组合）会被拒绝。`schemas/keybindings.schema.json`
+接受同一套语法，包括 `super`/`cmd`/`command`/`win` 别名与 `f1`–`f12`。
 
 | 来源 | 优先级 | 能否重绑注册表 id？ |
 |---|---|---|
 | `settings.keybindings` | 最高 | 能 |
 | `<agentDir>/keybindings.json` | 次之 | 能 |
-| `pi.registerShortcut`（扩展） | 高于内置动作 | 否——注册表 id 固定 |
+| `pi.registerShortcut`（扩展） | 高于内置动作 | 仅自己的 `plugin:<owner>:<key>` id（内置 chord 保留） |
 | 内置注册表 | 最低 | — |
 
-id 组：`tui.editor.*`（移动、kill-ring、undo）、`tui.input.*`（提交、换行、历史）、
-`tui.select.*`（上下、翻页、确认/取消、过滤）、`tui.autocomplete.*`、
-`tui.altScreen.*`（搜索）、`app.*`（中断、退出、思考、模型、剪贴板、外部编辑器），
-以及 `models.*`、`tree.*`、`session.*`。
+id 组：`tui.editor.*`（移动、kill-ring、undo，历史为
+`tui.editor.historyPrevious` / `historyNext`）、`tui.input.*`（提交、换行、
+tab）、`tui.select.*`（上下、翻页、确认/取消——对话框、浮层与自动补全弹窗
+共用）、`tui.altScreen.*`（完整视口家族：整页/半页/单行滚动、上一条/下一条
+提示、搜索及搜索下一个/上一个/关闭、顶部/底部）、`tui.autocomplete.close`
+（唯一的自动补全专属 id——不存在单独的 `tui.autocomplete.*` 组），以及 `app.*`
+各组（中断/清除/退出、思考、模型、工具、消息、剪贴板、外部编辑器、会话、
+模型选择、树）。`tui.input.copy` 仅用于显示：它能解析并出现在列表中，但 pir
+没有可供复制的编辑器选区。
 
 默认值会跨 id 故意冲突——`ctrl+d` 同时是 `tui.editor.deleteCharForward` 与
-`exit`；`enter` 同时是 `tui.input.submit` 与 `tui.select.confirm`。匹配由焦点
-上下文决定，所以注册表不是全局 chord → action 表。`/hotkeys` 渲染应用了设置的
-实时表；扩展快捷键出现在那里，不在 `--help`。
+`app.exit`；`enter` 同时是 `tui.input.submit` 与 `tui.select.confirm`。匹配由
+作用域决定：每个界面沿自己的作用域链查找，先精确匹配，再用终端的 Shift 宽松
+回退。同一作用域内同一 chord 的冲突由更高层胜出（用户 > 内置默认 > 插件），
+被遮蔽的 id 会被诊断。
+
+`/keys` 查看实时映射：`/keys` 或 `/keys list` 按作用域列出每个生效绑定及其
+chord、来源（`default` / `user` / `plugin`）与描述，并标记被遮蔽的 id；
+`/keys check` 报告冲突、加载诊断（非法 chord 与未知 id）以及插件快捷键诊断
+（无问题时回答 "no conflicts"）；
+`/keys <id>` 显示单个 id 的 chord、作用域、来源，以及它是可派发还是仅显示。
+`/hotkeys` 渲染应用了设置的紧凑快捷键表；扩展快捷键出现在那里，不在 `--help`。
+
+`/reload` 重新读取两个快捷键来源并原子替换实时映射：启动头部、编辑器、
+alt-screen 路由器和扩展渲染提示都会无需重启地应用新 chord。
 
 `tui.editor.undo` 保留 tui 包默认值（`ctrl+-`），但 coding-agent 层按平台重绑：
 原生 Windows 用 `ctrl+z`，WSL 用 `alt+z`，其他平台用 `ctrl+-`。
+
+`app.model.cycleBackward` 在所有平台都使用上游 Windows 的默认键 `alt+p`：
+上游非 Windows 的 `ctrl+shift+p` 已被思考选择器（`app.thinking.select`）占用，
+沿用会是一个死键。
 
 ## 主题
 

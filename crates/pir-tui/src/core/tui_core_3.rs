@@ -157,7 +157,7 @@ impl TuiCore {
         // before the render path is chosen, so a pinned view at offset 0 that
         // just grew switches to the windowed path in the same frame.
         let geometry =
-            crate::altscreen_search::viewport_geometry(new_lines.len(), self.dock_height, height);
+            crate::core::scroll_math::viewport_geometry(new_lines.len(), self.dock_height, height);
         self.update_viewport_layout(geometry.transcript_end, geometry.max_offset);
 
         // Scrolled (windowed) render: paint the transcript slice `offset`
@@ -183,8 +183,14 @@ impl TuiCore {
         // Decoration pass for the follow-end path. Only visible rows are
         // decorated: the diff path cannot reach rows above the viewport
         // without a full repaint, and a change there would force one.
-        let dock = self.dock_height.min(new_lines.len());
-        let transcript_end = new_lines.len().saturating_sub(dock);
+        // One dock/transcript definition for the whole renderer (see
+        // `core::scroll_math::viewport_geometry`): the follow path, the
+        // scrolled path and [fitted] window might otherwise disagree about
+        // where the dock starts (the old inline `min(len)` form skipped the
+        // rows-1 clamp the scrolled path applies).
+        let geometry =
+            crate::core::scroll_math::viewport_geometry(new_lines.len(), self.dock_height, height);
+        let transcript_end = geometry.transcript_end;
         let decorated = self.apply_decorator(
             &mut new_lines,
             FrameDecorateContext {
@@ -518,10 +524,20 @@ impl TuiCore {
         }
 
         // Differential rendering can only touch rows that were actually
-        // visible; a change above the previous viewport needs a full repaint
-        // (upstream guard).
+        // visible; a change above the previous viewport shifts every visible
+        // row, so the band below is rewritten in full (upstream guard).
+        //
+        // The rewrite starts at `ESC[H` and prefixes every row with `2K`, so a
+        // frame that COVERS the viewport (`new_lines.len() >= height`)
+        // overwrites every visible cell by itself: the clearing variant's
+        // `2J` (and its scrollback `3J`) only added a visible full-screen
+        // flash on every streamed re-wrap (measured 2-13 `2J` clears per
+        // turn, the most visible part of the repaint storm). Keep the wipe
+        // only when the frame is SHORTER than the screen — then rows below
+        // it would otherwise survive with stale content.
         if first_changed < prev_viewport_top {
-            full_render(self, new_lines, true, false);
+            let covers_viewport = new_lines.len() >= height.max(1);
+            full_render(self, new_lines, !covers_viewport, false);
             return;
         }
 

@@ -45,6 +45,26 @@ impl AgentTool for SubmitPlanTool {
                     "type": "string",
                     "description": "The concrete plan: ordered steps, files to change, risks, and verification."
                 },
+                "approach": {
+                  "type": "string",
+                  "description": "The chosen approach and the alternatives it beat, as shown to the approver."
+                },
+                "files": {
+                  "type": "array",
+                  "description": "Files the plan expects to touch, with a one-line change description. Display-only; approval does not apply a patch.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": { "type": "string", "minLength": 1 },
+                      "change": { "type": "string" }
+                    },
+                    "required": ["path"]
+                  }
+                },
+                "diff": {
+                  "type": "string",
+                  "description": "Optional unified-diff preview for the approver. Display-only; it is not applied automatically."
+                },
                 "verification": {
                   "type": "array",
                   "items": { "type": "string" },
@@ -67,6 +87,10 @@ impl AgentTool for SubmitPlanTool {
                         "type": "string",
                         "minLength": 1,
                         "description": "One imperative step, short enough to read as a checklist row."
+                      },
+                      "acceptance": {
+                        "type": "string",
+                        "description": "Optional verifiable check for THIS step (a command or a concrete observable) the reviewer can confirm."
                       },
                       "status": {
                         "type": "string",

@@ -345,12 +345,101 @@ impl BoundarySession<'_> {
     }
 }
 
-/// Print-slot twin of [`commit_boundary_drafts`]: the shared slot may hold no
-/// manager (`--no-session`), and every write re-checks the run identity under
-/// the same lock acquisition as the append.
+/// Storage-slot view the boundary-draft commit loop needs.
+///
+/// `AgentSession` stores an unconditional manager behind its slot; the print
+/// host's slot wraps `Option` (`None` = `--no-session`). Everything else about
+/// committing drafts is identical, so [`commit_boundary_drafts_with`] runs the
+/// one body over either shape and each host supplies only its slot view and
+/// its slot-specific blocking compaction append.
+trait BoundarySlot: Send + 'static {
+    /// The manager installed in the slot, if any.
+    fn manager_mut(&mut self) -> Option<&mut SessionManager>;
+
+    /// Append one compaction draft on the blocking pool, pinned to the
+    /// run-bound session identity (the async lock is released across it, so
+    /// the identity is re-checked under the blocking lock acquisition).
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
+    fn append_compaction(
+        session: Arc<tokio::sync::Mutex<Self>>,
+        expected_session_id: Option<String>,
+        append: BoundaryCompactionDraft,
+    ) -> impl std::future::Future<Output = crate::Result<Option<String>>> + Send;
+}
+
+impl BoundarySlot for SessionManager {
+    fn manager_mut(&mut self) -> Option<&mut SessionManager> {
+        Some(self)
+    }
+
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
+    fn append_compaction(
+        session: Arc<tokio::sync::Mutex<Self>>,
+        expected_session_id: Option<String>,
+        append: BoundaryCompactionDraft,
+    ) -> impl std::future::Future<Output = crate::Result<Option<String>>> + Send {
+        async move {
+            append_compaction_if_session(CompactionAppend {
+                session: &session,
+                expected_session_id: expected_session_id.as_deref(),
+                summary: append.summary,
+                first_kept_entry_id: append.first_kept_entry_id,
+                tokens_before: append.tokens_before,
+                details: append.details,
+                usage: None,
+                // Extension boundary draft: from_hook = true (upstream
+                // gates file-op carry-over on `!fromHook`).
+                from_hook: true,
+            })
+            .await
+        }
+    }
+}
+
 #[cfg(feature = "print")]
-async fn commit_boundary_drafts_shared(
-    session: &Arc<tokio::sync::Mutex<Option<SessionManager>>>,
+impl BoundarySlot for Option<SessionManager> {
+    fn manager_mut(&mut self) -> Option<&mut SessionManager> {
+        self.as_mut()
+    }
+
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
+    fn append_compaction(
+        session: Arc<tokio::sync::Mutex<Self>>,
+        expected_session_id: Option<String>,
+        append: BoundaryCompactionDraft,
+    ) -> impl std::future::Future<Output = crate::Result<Option<String>>> + Send {
+        async move {
+            append_compaction_shared_if_session(&session, expected_session_id.as_deref(), append)
+                .await
+        }
+    }
+}
+
+/// Commit boundary entry drafts to session storage (upstream
+/// `_applyBoundaryDrafts`): `custom`, `custom_message`, `context_edit`, and
+/// `compaction` drafts are supported.
+///
+/// `run_session_id` is the identity bound at run start: a draft produced by a
+/// run whose storage was swapped away must not enter the replacement session.
+/// Every draft is checked against the manager under the same lock acquisition
+/// as its append (the compaction draft is re-checked inside the blocking
+/// append because its async lock is released across the summarizer-style
+/// blocking write, and once more when the lock is re-acquired afterwards).
+///
+/// The one body behind [`commit_boundary_drafts`] (AgentSession's slot) and
+/// [`commit_boundary_drafts_shared`] (print's `Option` slot): same locks held,
+/// same draft ordering, same persisted lines.
+async fn commit_boundary_drafts_with<S: BoundarySlot>(
+    session: &Arc<tokio::sync::Mutex<S>>,
     run_session_id: Option<&str>,
     drafts: &JsonValue,
 ) {
@@ -361,7 +450,8 @@ async fn commit_boundary_drafts_shared(
         return;
     }
     let mut guard = session.lock().await;
-    let Some(manager) = guard.as_mut() else {
+    let Some(manager) = guard.manager_mut() else {
+        // Print's shared slot may hold no manager (`--no-session`).
         return;
     };
     if let Some(expected) = run_session_id {
@@ -378,15 +468,19 @@ async fn commit_boundary_drafts_shared(
             .get("type")
             .and_then(JsonValue::as_str)
             .unwrap_or_default();
+        // A compaction draft must run on the blocking pool (its projection +
+        // first-write fsync are blocking); the async lock is released first so
+        // the blocking task can acquire it. Ordering with the other drafts is
+        // preserved by committing sequentially.
         if kind == "compaction" {
             let Some(summary) = draft.get("summary").and_then(JsonValue::as_str) else {
                 continue;
             };
             drop(guard);
-            let result = append_compaction_shared_if_session(
-                session,
-                run_session_id,
-                SharedCompactionAppend {
+            let result = S::append_compaction(
+                Arc::clone(session),
+                run_session_id.map(str::to_owned),
+                BoundaryCompactionDraft {
                     summary: summary.to_owned(),
                     first_kept_entry_id: draft
                         .get("firstKeptEntryId")
@@ -415,9 +509,12 @@ async fn commit_boundary_drafts_shared(
                 Ok(Some(_)) => {}
             }
             guard = session.lock().await;
+            // The blocking append released the async lock: a swap may have
+            // landed in that window, in which case the remaining drafts must
+            // not be written to the replacement either.
             if let Some(expected) = run_session_id {
                 if guard
-                    .as_ref()
+                    .manager_mut()
                     .is_some_and(|manager| manager.id() != expected)
                 {
                     tracing::debug!(
@@ -430,7 +527,7 @@ async fn commit_boundary_drafts_shared(
             }
             continue;
         }
-        let Some(manager) = guard.as_mut() else {
+        let Some(manager) = guard.manager_mut() else {
             return;
         };
         let result = match kind {
@@ -472,15 +569,36 @@ async fn commit_boundary_drafts_shared(
             crate::ext_diag!("[ext] failed to append boundary draft: {error}");
         }
     }
+    drop(guard);
+}
+
+/// AgentSession-slot wrapper; see [`commit_boundary_drafts_with`].
+async fn commit_boundary_drafts(
+    session: &Arc<tokio::sync::Mutex<SessionManager>>,
+    run_session_id: Option<&str>,
+    drafts: &JsonValue,
+) {
+    commit_boundary_drafts_with(session, run_session_id, drafts).await;
+}
+
+/// Print-slot wrapper; see [`commit_boundary_drafts_with`]: the shared slot may
+/// hold no manager (`--no-session`), and every write re-checks the run identity
+/// under the same lock acquisition as the append.
+#[cfg(feature = "print")]
+async fn commit_boundary_drafts_shared(
+    session: &Arc<tokio::sync::Mutex<Option<SessionManager>>>,
+    run_session_id: Option<&str>,
+    drafts: &JsonValue,
+) {
+    commit_boundary_drafts_with(session, run_session_id, drafts).await;
 }
 
 /// The compaction fields one boundary `compaction` draft carries into the
-/// print slot's blocking append. The draft shape fixes `usage` to `None` and
+/// slot's blocking append. The draft shape fixes `usage` to `None` and
 /// `from_hook` to `true` (upstream boundary drafts never carry usage), so
-/// those two stay constants of the callee instead of arguments every caller
+/// those two stay constants of the append instead of arguments every caller
 /// repeats.
-#[cfg(feature = "print")]
-struct SharedCompactionAppend {
+struct BoundaryCompactionDraft {
     summary: String,
     first_kept_entry_id: Option<String>,
     tokens_before: u64,
@@ -492,7 +610,7 @@ struct SharedCompactionAppend {
 async fn append_compaction_shared_if_session(
     session: &Arc<tokio::sync::Mutex<Option<SessionManager>>>,
     expected_session_id: Option<&str>,
-    append: SharedCompactionAppend,
+    append: BoundaryCompactionDraft,
 ) -> crate::Result<Option<String>> {
     let session = Arc::clone(session);
     let expected_session_id = expected_session_id.map(str::to_owned);
@@ -783,8 +901,13 @@ impl AgentSession {
                     &session_events,
                     &message,
                 );
-                let dispatch_entry_appended =
-                    dispatch_entry_appended_to_plugins || wants_subscriber;
+                // Build the wire message BEFORE moving it into storage: the
+                // append takes the message by value, and the entry payload
+                // still needs its JSON after the write. This replaces a
+                // clone of the whole message. No JSON is built when neither
+                // a plugin nor a subscriber consumed the payload.
+                let dispatch_message = (dispatch_entry_appended_to_plugins || wants_subscriber)
+                    .then(|| (message_json(&message), wants_subscriber));
                 // Append off the async runtime: the JSONL write is blocking
                 // I/O, so the manager lock is acquired on the blocking pool.
                 // The `entry_appended` dispatch (a JS handler with a long call
@@ -792,17 +915,9 @@ impl AgentSession {
                 // storage lock. The identity guard runs inside that same
                 // blocking lock acquisition, so a storage swap cannot land
                 // between the check and the write.
-                let appended = if dispatch_entry_appended {
-                    append_message_if_session(&session, session_id.as_deref(), message.clone())
-                        .await
-                        .map(|entry_id| {
-                            entry_id.map(|entry_id| (entry_id, Some((message, wants_subscriber))))
-                        })
-                } else {
-                    append_message_if_session(&session, session_id.as_deref(), message)
-                        .await
-                        .map(|entry_id| entry_id.map(|entry_id| (entry_id, None)))
-                };
+                let appended = append_message_if_session(&session, session_id.as_deref(), message)
+                    .await
+                    .map(|entry_id| entry_id.map(|entry_id| (entry_id, dispatch_message)));
                 match appended {
                     Ok(Some((entry_id, dispatch_message))) => {
                         // The message is durably in storage: mark its ordinal
@@ -810,35 +925,45 @@ impl AgentSession {
                         // the entry id (the recovery omission targets it).
                         ledger.handle(ordinal);
                         ledger.record_entry(ordinal, &entry_id);
-                        if let Some((message, wants_subscriber)) = &dispatch_message {
+                        if let Some((message_wire, wants_subscriber)) = dispatch_message {
                             // One wire payload per entry: the plugin dispatch
                             // and the session-level event share the same
-                            // upstream `SessionEntry` shape.
+                            // upstream `SessionEntry` shape. The tree is built
+                            // once; the plugin face borrows it and the session
+                            // event takes the SAME `entry` back out, so a
+                            // consumer pair never deep-clones the message.
                             crate::agent_session::events::note_entry_appended_wire_build();
                             // Field-by-field: `json!` would re-serialize the
                             // already-built message value, deep-copying the
                             // whole assistant/tool-result payload per entry.
                             let mut entry = serde_json::Map::with_capacity(2);
                             entry.insert("id".to_owned(), JsonValue::String(entry_id));
-                            entry.insert("message".to_owned(), message_json(message));
-                            let entry_json = JsonValue::Object(entry);
+                            entry.insert("message".to_owned(), message_wire);
+                            let mut payload = serde_json::Map::with_capacity(2);
+                            payload.insert(
+                                "type".to_owned(),
+                                JsonValue::String("entry_appended".to_owned()),
+                            );
+                            payload.insert("entry".to_owned(), JsonValue::Object(entry));
+                            let mut payload = JsonValue::Object(payload);
                             if dispatch_entry_appended_to_plugins {
                                 if let Some(plugins) = &plugins {
-                                    emit_plugin_event(
+                                    emit_plugin_event_in_place(
                                         plugins,
                                         "entry_appended",
-                                        serde_json::json!({
-                                            "type": "entry_appended",
-                                            "entry": entry_json.clone(),
-                                        }),
+                                        &mut payload,
                                     )
                                     .await;
                                 }
                             }
-                            if *wants_subscriber {
+                            if wants_subscriber {
+                                let entry = payload
+                                    .as_object_mut()
+                                    .and_then(|payload| payload.remove("entry"))
+                                    .unwrap_or(JsonValue::Null);
                                 crate::agent_session::events::emit_session_event_to(
                                     &session_events,
-                                    SessionEvent::EntryAppended { entry: entry_json },
+                                    SessionEvent::EntryAppended { entry },
                                 );
                             }
                         }
@@ -1447,138 +1572,246 @@ pub async fn emit_session_compact_failed(
     }
 }
 
-/// Commit boundary entry drafts to session storage (upstream
-/// `_applyBoundaryDrafts`): `custom`, `custom_message`, `context_edit`, and
-/// `compaction` drafts are supported.
-///
-/// `run_session_id` is the identity bound at run start: a draft produced by a
-/// run whose storage was swapped away must not enter the replacement session.
-/// Every draft is checked against the manager under the same lock acquisition
-/// as its append (the compaction draft is re-checked inside the blocking
-/// append because its async lock is released across the summarizer-style
-/// blocking write).
-async fn commit_boundary_drafts(
-    session: &Arc<tokio::sync::Mutex<SessionManager>>,
-    run_session_id: Option<&str>,
-    drafts: &JsonValue,
-) {
-    let Some(draft_list) = drafts.as_array() else {
-        return;
-    };
-    if draft_list.is_empty() {
-        return;
+// Test-only module. The bare `#[cfg(test)]` line makes the test region
+// explicit to the source-hygiene scanner (whose `.expect(` exemption starts
+// at that line); it intersects with the feature gate below, so the compiled
+// code is unchanged.
+#[cfg(test)]
+#[cfg(all(test, feature = "print", feature = "session"))]
+mod boundary_draft_equiv_tests {
+    use super::*;
+
+    /// Fixed cwd so the two runs' session headers compare verbatim.
+    const SCENARIO_CWD: &str = "C:/pir-f14-settle/cwd";
+
+    fn temp_session_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-f14-settle-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp session dir");
+        dir
     }
-    let mut guard = session.lock().await;
-    if let Some(expected) = run_session_id {
-        if guard.id() != expected {
-            tracing::debug!(
-                expected_session_id = expected,
-                "dropped boundary drafts after the session storage was swapped"
-            );
-            return;
+
+    /// Which run-session identity the boundary is dispatched with.
+    #[derive(Clone, Copy)]
+    enum RunId {
+        Matching,
+        Mismatched,
+        Absent,
+    }
+
+    fn run_id_for(mode: RunId, session_id: &str) -> Option<String> {
+        match mode {
+            RunId::Matching => Some(session_id.to_owned()),
+            RunId::Mismatched => Some("swapped-away-session".to_owned()),
+            RunId::Absent => None,
         }
     }
-    for draft in draft_list {
-        let kind = draft
-            .get("type")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default();
-        // A compaction draft must run on the blocking pool (its projection +
-        // first-write fsync are blocking); the async lock is released first so
-        // the blocking task can acquire it. Ordering with the other drafts is
-        // preserved by committing sequentially.
-        if kind == "compaction" {
-            let Some(summary) = draft.get("summary").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            drop(guard);
-            let result = append_compaction_if_session(CompactionAppend {
-                session,
-                expected_session_id: run_session_id,
-                summary: summary.to_owned(),
-                first_kept_entry_id: draft
-                    .get("firstKeptEntryId")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned),
-                tokens_before: draft
-                    .get("tokensBefore")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0),
-                details: draft.get("details").cloned().filter(|d| !d.is_null()),
-                usage: None,
-                // Extension boundary draft: from_hook = true (upstream
-                // gates file-op carry-over on `!fromHook`).
-                from_hook: true,
+
+    /// The same boundary draft list for both runs. `seed` is the per-session
+    /// id of the pre-appended `custom_message` the context edit targets (ids
+    /// are minted per session, so each run substitutes its own).
+    fn scenario_drafts(seed: &str) -> JsonValue {
+        serde_json::json!([
+            { "type": "custom", "customType": "note", "data": { "k": 1 } },
+            {
+                "type": "custom_message",
+                "customType": "greeting",
+                "content": "hi",
+                "display": true,
+                "details": { "n": 2 }
+            },
+            // Editable target on the active branch: appends a context edit.
+            // (An explicit `"replacement": null` reaches the append as
+            // `Some(Null)` and is rejected by the same validation on both
+            // paths, so the fixture uses a string replacement.)
+            { "type": "context_edit", "targetId": seed, "replacement": "edited" },
+            // Unknown target: the append fails and is only diagnosed.
+            { "type": "context_edit", "targetId": "missing0", "replacement": "nope" },
+            // The blocking-pool path (drops the async lock, then re-acquires it).
+            {
+                "type": "compaction",
+                "summary": "boundary summary",
+                "firstKeptEntryId": seed,
+                "tokensBefore": 42,
+                "details": { "from": "test" }
+            },
+            // Malformed / unsupported drafts: skipped without writing.
+            { "type": "custom" },
+            { "type": "context_edit" },
+            { "type": "not_a_kind" }
+        ])
+    }
+
+    /// Replace the ids and timestamps every session mints with placeholders,
+    /// mapped by first appearance, so two independent runs of the same commit
+    /// sequence compare byte for byte.
+    fn normalized_transcript(path: &std::path::Path) -> Vec<String> {
+        let raw = std::fs::read_to_string(path).expect("read session transcript");
+        let mut seen_ids: Vec<String> = Vec::new();
+        raw.lines()
+            .map(|line| {
+                let mut value: JsonValue = serde_json::from_str(line).expect("session line JSON");
+                normalize_volatile(&mut value, &mut seen_ids);
+                serde_json::to_string(&value).expect("re-serialize session line")
             })
-            .await;
-            match result {
-                Ok(None) => {
-                    tracing::debug!(
-                        expected_session_id = run_session_id.unwrap_or("<unknown>"),
-                        "dropped a boundary compaction draft after the session storage was \
-                         swapped"
-                    );
-                    return;
-                }
-                Err(error) => {
-                    crate::ext_diag!("[ext] failed to append boundary draft: {error}");
-                }
-                Ok(Some(_)) => {}
-            }
-            guard = session.lock().await;
-            // The blocking append released the async lock: a swap may have
-            // landed in that window, in which case the remaining drafts must
-            // not be written to the replacement either.
-            if let Some(expected) = run_session_id {
-                if guard.id() != expected {
-                    tracing::debug!(
-                        expected_session_id = expected,
-                        "dropped the remaining boundary drafts after the session storage was \
-                         swapped"
-                    );
-                    return;
+            .collect()
+    }
+
+    fn normalize_volatile(value: &mut JsonValue, seen_ids: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, entry) in map.iter_mut() {
+                    match key.as_str() {
+                        "timestamp" => *entry = JsonValue::String("<timestamp>".to_owned()),
+                        "id" | "parentId" | "targetId" | "firstKeptEntryId" => {
+                            if let JsonValue::String(raw) = entry {
+                                let index = match seen_ids.iter().position(|seen| seen == raw) {
+                                    Some(index) => index,
+                                    None => {
+                                        seen_ids.push(raw.clone());
+                                        seen_ids.len() - 1
+                                    }
+                                };
+                                *entry = JsonValue::String(format!("<id:{index}>"));
+                            }
+                        }
+                        _ => normalize_volatile(entry, seen_ids),
+                    }
                 }
             }
-            continue;
-        }
-        let result = match kind {
-            "custom" => {
-                let Some(custom_type) = draft.get("customType").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                guard.append_custom_entry(
-                    custom_type,
-                    draft.get("data").cloned().filter(|data| !data.is_null()),
-                )
+            JsonValue::Array(items) => {
+                for item in items {
+                    normalize_volatile(item, seen_ids);
+                }
             }
-            "custom_message" => {
-                let Some(custom_type) = draft.get("customType").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                guard.append_custom_message_entry(
-                    custom_type,
-                    draft
-                        .get("content")
-                        .cloned()
-                        .unwrap_or(JsonValue::Array(Vec::new())),
-                    draft
-                        .get("display")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
-                    draft.get("details").cloned().filter(|d| !d.is_null()),
-                )
-            }
-            "context_edit" => {
-                let Some(target_id) = draft.get("targetId").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                guard.append_context_edit(target_id, draft.get("replacement").cloned())
-            }
-            _ => continue,
-        };
-        if let Err(error) = result {
-            crate::ext_diag!("[ext] failed to append boundary draft: {error}");
+            _ => {}
         }
     }
-    drop(guard);
+
+    fn entry_types(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<JsonValue>(line)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("type")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Commit [`scenario_drafts`] through both slot shapes and return the two
+    /// normalized transcripts.
+    async fn commit_through_both_slots(mode: RunId) -> (Vec<String>, Vec<String>) {
+        let direct_dir = temp_session_dir("direct");
+        let shared_dir = temp_session_dir("shared");
+
+        let mut direct = SessionManager::create(SCENARIO_CWD, &direct_dir).expect("direct session");
+        let mut shared = SessionManager::create(SCENARIO_CWD, &shared_dir).expect("shared session");
+        // A conversation entry materializes the JSONL file (the manager writes
+        // lazily until the first user/assistant message) and gives the
+        // context-edit draft an editable, on-branch target.
+        let direct_seed = direct
+            .append_message(user_message("seed", Vec::new()))
+            .expect("direct seed");
+        let shared_seed = shared
+            .append_message(user_message("seed", Vec::new()))
+            .expect("shared seed");
+        let direct_path = direct.path().to_path_buf();
+        let shared_path = shared.path().to_path_buf();
+        let direct_run_id = run_id_for(mode, direct.id());
+        let shared_run_id = run_id_for(mode, shared.id());
+
+        {
+            let slot = Arc::new(tokio::sync::Mutex::new(direct));
+            commit_boundary_drafts(
+                &slot,
+                direct_run_id.as_deref(),
+                &scenario_drafts(&direct_seed),
+            )
+            .await;
+        }
+        {
+            let slot = Arc::new(tokio::sync::Mutex::new(Some(shared)));
+            commit_boundary_drafts_shared(
+                &slot,
+                shared_run_id.as_deref(),
+                &scenario_drafts(&shared_seed),
+            )
+            .await;
+        }
+
+        let direct_transcript = normalized_transcript(&direct_path);
+        let shared_transcript = normalized_transcript(&shared_path);
+        // Both managers (and their writer locks) were dropped with their
+        // slots, so the temp session dirs are removable.
+        let _ = std::fs::remove_dir_all(&direct_dir);
+        let _ = std::fs::remove_dir_all(&shared_dir);
+        (direct_transcript, shared_transcript)
+    }
+
+    /// The regression this pair of twins kept re-introducing: a fix landing in
+    /// one commit loop but not the other. Both slot shapes must persist BYTE-
+    /// identical transcripts (modulo the per-session ids/timestamps) for the
+    /// same draft list.
+    #[tokio::test]
+    async fn direct_and_shared_slots_persist_identical_transcripts() {
+        let (direct, shared) = commit_through_both_slots(RunId::Matching).await;
+        assert_eq!(direct, shared, "direct and shared slots diverged");
+        assert_eq!(
+            entry_types(&direct),
+            [
+                "session",
+                "message",
+                "custom",
+                "custom_message",
+                "context_edit",
+                "compaction"
+            ],
+            "unexpected persisted transcript: {direct:#?}"
+        );
+        // Non-vacuity: the context edit and the compaction cut both target the
+        // seed entry (the first non-header entry's id).
+        let seed_line: JsonValue = serde_json::from_str(&direct[1]).expect("seed line");
+        let seed_id = seed_line
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .expect("seed id");
+        let edit_line: JsonValue = serde_json::from_str(&direct[4]).expect("edit line");
+        assert_eq!(
+            edit_line.get("targetId").and_then(JsonValue::as_str),
+            Some(seed_id)
+        );
+        let compaction_line: JsonValue = serde_json::from_str(&direct[5]).expect("compaction line");
+        assert_eq!(
+            compaction_line
+                .get("firstKeptEntryId")
+                .and_then(JsonValue::as_str),
+            Some(seed_id)
+        );
+    }
+
+    /// A run whose storage was swapped away must be dropped on both paths.
+    #[tokio::test]
+    async fn swapped_run_identity_drops_drafts_on_both_slots() {
+        let (direct, shared) = commit_through_both_slots(RunId::Mismatched).await;
+        assert_eq!(direct, shared, "direct and shared slots diverged");
+        assert_eq!(entry_types(&direct), ["session", "message"]);
+    }
+
+    /// An unbound run identity (defensive path) commits on both slots.
+    #[tokio::test]
+    async fn absent_run_identity_commits_on_both_slots() {
+        let (direct, shared) = commit_through_both_slots(RunId::Absent).await;
+        assert_eq!(direct, shared, "direct and shared slots diverged");
+        assert_eq!(direct.len(), 6);
+    }
 }

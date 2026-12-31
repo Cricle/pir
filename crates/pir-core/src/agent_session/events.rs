@@ -932,6 +932,24 @@ pub fn summarization_retry_observer(
     })
 }
 
+/// Number of per-handler clones the session-event fan-out performed
+/// (dispatch only; the LAST handler takes the event by move). Test seam for
+/// the single-subscriber no-clone contract.
+static SESSION_EVENT_FANOUT_CLONES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+#[doc(hidden)]
+pub fn session_event_fanout_clones() -> usize {
+    SESSION_EVENT_FANOUT_CLONES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[doc(hidden)]
+pub fn reset_session_event_fanout_clones() {
+    SESSION_EVENT_FANOUT_CLONES.store(0, Ordering::Relaxed);
+}
+
 /// Deliver one [`SessionEvent`] to every subscriber of `handlers` (the
 /// snapshot is taken under the lock so a handler that subscribes/unsubscribes
 /// re-entrantly cannot deadlock the dispatch).
@@ -944,13 +962,16 @@ pub fn emit_session_event_to(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     // The LAST handler takes the event by value: only the earlier handlers of
-    // a multi-handler fan-out pay for their own clone.
+    // a multi-handler fan-out pay for their own clone. A host that registers
+    // a single subscriber (the RPC stdout bridge folds its terminal-run
+    // watchers into one) therefore dispatches without any deep clone.
     let mut pending = snapshot.into_iter().peekable();
     while let Some(handler) = pending.next() {
         if pending.peek().is_none() {
             handler(event);
             return;
         }
+        SESSION_EVENT_FANOUT_CLONES.fetch_add(1, Ordering::Relaxed);
         handler(event.clone());
     }
 }
@@ -1316,5 +1337,72 @@ pub fn agent_event_to_json(event: &AgentEvent) -> serde_json::Value {
             "type": "compaction",
             "turn": turn,
         }),
+    }
+}
+
+#[cfg(test)]
+mod fanout_tests {
+    use super::*;
+
+    /// The RPC host relies on the fan-out contract: subscribers run in
+    /// registration order, and a single subscriber receives the event by
+    /// move (no deep clone of the payload). The clone count is the seam a
+    /// multi-subscriber fan-out must raise by exactly `n - 1`.
+    #[test]
+    fn session_event_fanout_moves_into_single_subscriber_and_keeps_order() {
+        // (1) One subscriber: the moved event reaches it, zero clones.
+        reset_session_event_fanout_clones();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        let single: SessionEventHandler = Arc::new(move |event: SessionEvent| {
+            assert!(matches!(
+                event,
+                SessionEvent::AgentSettled { aborted: true }
+            ));
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        emit_session_event_to(
+            &std::sync::RwLock::new(vec![single]),
+            SessionEvent::AgentSettled { aborted: true },
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "the handler must run");
+        assert_eq!(
+            session_event_fanout_clones(),
+            0,
+            "a single subscriber must take the event by move, never clone it"
+        );
+
+        // (2) Three subscribers: registration order, and the last one takes
+        // the event by move (exactly `n - 1` clones).
+        reset_session_event_fanout_clones();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handlers: Vec<SessionEventHandler> = Vec::new();
+        for index in 0..3usize {
+            let order = Arc::clone(&order);
+            handlers.push(Arc::new(move |event: SessionEvent| {
+                let entry = match event {
+                    SessionEvent::EntryAppended { entry } => entry,
+                    other => panic!("unexpected event: {other:?}"),
+                };
+                assert_eq!(entry["id"], "e1");
+                order.lock().unwrap().push(index);
+            }));
+        }
+        emit_session_event_to(
+            &std::sync::RwLock::new(handlers),
+            SessionEvent::EntryAppended {
+                entry: serde_json::json!({ "id": "e1", "message": { "role": "user" } }),
+            },
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![0, 1, 2],
+            "subscribers must run in registration order"
+        );
+        assert_eq!(
+            session_event_fanout_clones(),
+            2,
+            "only the handlers before the last pay a clone"
+        );
     }
 }

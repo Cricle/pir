@@ -19,7 +19,7 @@ impl AgentPlugin for ModePlugin {
             let args = args.to_owned();
             Box::pin(async move { handle_mode_command(&state, &args) })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             COMMAND_NAME,
             Some(
                 // Deliberately no mode labels: which modes exist is whatever
@@ -31,6 +31,8 @@ impl AgentPlugin for ModePlugin {
                  a mode that accepts plans exits by submitting one. Run /approvals to decide \
                  pending approvals. Use --force to leave a busy session in an emergency.",
             ),
+            Some("<label>|normal|auto [--json] [--force]"),
+            true,
             Some(CommandBackend::Rust(handler)),
         );
         let settings_state = Arc::clone(&self.state);
@@ -39,13 +41,15 @@ impl AgentPlugin for ModePlugin {
             let args = args.to_owned();
             Box::pin(async move { handle_foreman_command(&state, &args).await })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             FOREMAN_COMMAND_NAME,
             Some(
                 "Foreman panel and settings: /foreman [panel|status|report|clean] or \
                  /foreman worktree on|off, /foreman router inline|process, \
                  /foreman approvals auto|manual",
             ),
+            Some("[panel|status|report|clean|worktree|router|approvals]"),
+            false,
             Some(CommandBackend::Rust(settings_handler)),
         );
         let approvals_state = Arc::clone(&self.state);
@@ -54,9 +58,11 @@ impl AgentPlugin for ModePlugin {
             let args = args.to_owned();
             Box::pin(async move { handle_approvals_command(&state, &args).await })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             APPROVALS_COMMAND_NAME,
             Some("Review pending foreman worker and plan approvals"),
+            None,
+            false,
             Some(CommandBackend::Rust(approvals_handler)),
         );
         // `/check` exists because `--check` had no exit: the flag persisted a
@@ -69,12 +75,14 @@ impl AgentPlugin for ModePlugin {
             let args = args.to_owned();
             Box::pin(async move { handle_check_command(&state, &args) })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             CHECK_COMMAND_NAME,
             Some(
                 "Inspect or change the session's declared verification command: \
                  /check | /check set <command> | /check clear",
             ),
+            Some("[set <command>|clear]"),
+            false,
             Some(CommandBackend::Rust(check_handler)),
         );
         // `ctrl+shift+m` opens the full-screen panel. The shortcut and the
@@ -105,6 +113,9 @@ impl AgentPlugin for ModePlugin {
             "session_start".to_owned(),
             "before_agent_start".to_owned(),
             "tool_call".to_owned(),
+            // Prose fallback: a plan written as text instead of a
+            // `submit_plan` call gets one nudge to submit it.
+            "agent_end".to_owned(),
             // The normal band's `running <tool>` segment. Both frames carry a
             // plain `toolName`, so the handler stores a name and repaints; the
             // end frame clears the segment when the call that named itself
@@ -330,6 +341,18 @@ impl AgentPlugin for ModePlugin {
                     PluginEventOutcome::None
                 }
                 "before_agent_start" => {
+                    // A new run starts with no submission; a user prompt also
+                    // resets the one-nudge budget. The nudge's own follow-up
+                    // run keeps the budget so a model that ignores it cannot
+                    // loop.
+                    self.state
+                        .plan_submit_seen
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if event.payload.get("messageType").and_then(Value::as_str) == Some("user") {
+                        self.state
+                            .plan_prose_nudges
+                            .store(0, std::sync::atomic::Ordering::SeqCst);
+                    }
                     // Every prompt is a task boundary for the declared-check
                     // floor: `complete_contract` retires a satisfied contract,
                     // so a multi-prompt session would lose the floor after the
@@ -434,6 +457,10 @@ impl AgentPlugin for ModePlugin {
                         }
                     };
                     with_transition(outcome, transition)
+                }
+                "agent_end" => {
+                    self.maybe_nudge_prose_plan(&event);
+                    PluginEventOutcome::None
                 }
                 "tool_call" => {
                     let mode = self.state.mode();
@@ -591,11 +618,52 @@ impl AgentPlugin for ModePlugin {
                                 terminate: false,
                             };
                         }
+                        let input = event.payload.get("input");
+                        let details = pir_builtin_mode::PlanDetails {
+                            approach: input
+                                .and_then(|input| input.get("approach"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|approach| !approach.is_empty())
+                                .map(str::to_owned),
+                            files: input
+                                .and_then(|input| input.get("files"))
+                                .and_then(Value::as_array)
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|item| {
+                                            let path = item
+                                                .get("path")
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|path| !path.is_empty())?;
+                                            Some(pir_builtin_mode::PlanFileEntry {
+                                                path: path.to_owned(),
+                                                change: item
+                                                    .get("change")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or_default()
+                                                    .trim()
+                                                    .to_owned(),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            diff: input
+                                .and_then(|input| input.get("diff"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|diff| !diff.is_empty())
+                                .map(str::to_owned),
+                        };
                         let (id, created) = match self.state.submit_plan(
                             &call_id,
                             &plan,
                             verification,
                             tasks,
+                            details,
                         ) {
                             ApprovalRequestOutcome::Accepted { id, created } => (id, created),
                             ApprovalRequestOutcome::QueueFull => {
@@ -612,6 +680,9 @@ impl AgentPlugin for ModePlugin {
                                     };
                             }
                         };
+                        self.state
+                            .plan_submit_seen
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         if created {
                             // Open the plan panel immediately so the user can
                             // decide without hunting for a chord. The plan
@@ -624,7 +695,7 @@ impl AgentPlugin for ModePlugin {
                                 .and_then(|context| context.events_arc())
                             {
                                 events.emit(
-                                    crate::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+                                    crate::plugins::builtin::mode::channels::PLAN_PANEL_OPEN_CHANNEL,
                                     serde_json::json!({ "id": id, "source": "submit_plan" }),
                                 );
                             }
@@ -769,6 +840,29 @@ impl AgentPlugin for ModePlugin {
                             }),
                             terminate: false,
                         };
+                    }
+                    if definition
+                        .as_ref()
+                        .is_some_and(|definition| definition.accepts_plans && tool == "bash")
+                    {
+                        let command = event
+                            .payload
+                            .get("input")
+                            .and_then(|input| input.get("command"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if let Some(violation) = pir_builtin_mode::readonly_bash_violation(command)
+                        {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(format!(
+                                    "Plan mode allows only read-only shell commands: {violation}. \
+                                     Use `git status|diff|log|show`, `ls`, `pwd`, or read files \
+                                     with the read tool; delegate anything else."
+                                )),
+                                terminate: false,
+                            };
+                        }
                     }
                     if definition.as_ref().is_some_and(|definition| {
                         definition.subagent == SubagentPolicy::ReadOnlyChildren
@@ -1007,8 +1101,21 @@ impl AgentPlugin for ModePlugin {
         self.subscribe_todo_bus(ctx);
         self.subscribe_subagent_bus(ctx);
         self.register_message_renderers(ctx);
+        // `/mode` argument completion reads the live registry, so it belongs
+        // to the context bind rather than `register()` (where the completion
+        // service does not exist yet). First registration wins per command,
+        // making a rebind idempotent.
+        if let Some(services) = ctx.completions() {
+            services.register_argument(
+                "mode",
+                Arc::new(super::completions::ModeArgumentCompletions::new(
+                    Arc::clone(&self.state),
+                )),
+            );
+        }
         self.state.refresh_status();
         self.state.refresh_approval_status();
+        super::mode_commands::apply_start_plan_mode(&self.state);
     }
 
     fn on_reload(&self) -> PluginFuture<'_, anyhow::Result<()>> {
@@ -1039,6 +1146,13 @@ impl AgentPlugin for ModePlugin {
         Box::pin(async {
             // The sidecar/journal stay for a later resume; only the live
             // in-memory state is cleared.
+            //
+            // A run that ends while the gate still holds it (the host dropped
+            // the gate's last `agent_before_settle` continuation) never
+            // verified: persist that as UNVERIFIED before the shutdown
+            // snapshot, so `REWORK` cannot outlive the run and be read as a
+            // finished gate by a later status/exit check.
+            self.state.finalize_open_gate();
             self.state.journal_snapshot(true);
             self.state.close_journal();
             self.state.set_mode_silent(ModeId::normal());

@@ -428,6 +428,10 @@ fn expected_builtin_events() -> Vec<(&'static str, EventInterest)> {
                 "session_start".to_owned(),
                 "before_agent_start".to_owned(),
                 "tool_call".to_owned(),
+                // Prose fallback: a plan written as text instead of a
+                // `submit_plan` call gets one nudge to submit it, so the mode
+                // plugin subscribes to `agent_end` too.
+                "agent_end".to_owned(),
                 // The status band shows `running <tool>` for the duration of a
                 // tool call, so the mode plugin also subscribes to the
                 // execution brackets.

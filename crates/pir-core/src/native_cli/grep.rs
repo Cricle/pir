@@ -3,8 +3,13 @@
 //! walk/match loop the `grep` tool uses.
 //!
 //! Supported natively: `-i`, `-F`, `-n`, `-r`/`-R`, `-l`, `-c`, `-w`,
-//! `--include=GLOB`, `--exclude=GLOB`, `-C N`, `--color=never`, and one or
-//! more file or directory arguments (a directory walks recursively).
+//! `--include=GLOB`, `--exclude=GLOB`, `-C N`, `--color=never`,
+//! `--no-ignore`, and one or more file or directory arguments (a directory
+//! walks recursively). A recursive walk honors `.gitignore`/`.ignore` by
+//! default (ripgrep's practical behavior — a repo's `target/` is not
+//! searched); `--no-ignore` restores GNU grep's search-everything behavior.
+//! Multi-file output is ordered by `(path, line)` (deterministic, the order
+//! the parallel walker's results are sorted into) rather than readdir order.
 //! Everything else (`-v`, `-A`/`-B`, `-E`/`-G`/`-P`, `--exclude-dir`, `-e`,
 //! reading stdin, BRE backreferences, …) falls back to the system `grep` with
 //! the original argv.
@@ -49,6 +54,9 @@ struct Options {
     context: usize,
     include: Vec<String>,
     exclude: Vec<String>,
+    /// `--no-ignore`: search ignored files too (GNU grep semantics). The
+    /// default honors `.gitignore`/`.ignore`, like `rg`.
+    no_ignore: bool,
     pattern: String,
     paths: Vec<String>,
 }
@@ -89,6 +97,7 @@ impl Options {
                     "files-with-matches" => options.files_with_matches = true,
                     "count" => options.count = true,
                     "word-regexp" => options.word = true,
+                    "no-ignore" => options.no_ignore = true,
                     "include" | "exclude" | "context" => {
                         let value = match inline {
                             Some(value) => value,
@@ -213,8 +222,9 @@ fn execute(mut options: Options) -> RunOutcome {
             word: options.word,
             globs: &options.include,
             excludes: &options.exclude,
-            // GNU grep searches ignored/hidden files too.
-            respect_ignore: false,
+            // Honors `.gitignore`/`.ignore` like rg; `--no-ignore` restores
+            // GNU grep's search-everything behavior.
+            respect_ignore: !options.no_ignore,
             limit: usize::MAX,
             // GNU grep context flags are not ported here; the native path
             // falls back for them.

@@ -3,7 +3,10 @@
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::protocol::{ServerEnvelope, ServerHelloError, ServerHelloV8, PROTOCOL_VERSION};
+use crate::protocol::{
+    decode_value, CborOptions, FrameDecoder, FrameOptions, ServerEnvelope, ServerHelloError,
+    ServerHelloV8, PROTOCOL_VERSION,
+};
 
 use super::connection::{send_envelope, ConnectionCtx};
 use super::ServerError;
@@ -12,6 +15,43 @@ const HELLO_TYPE: &str = "hello";
 const HELLO_ERROR_TYPE: &str = "hello_error";
 const AUTH_PREFIX: &[u8] = b"PIR-AUTH ";
 const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Pre-decode greeting peek: the `version` of a `hello` frame in `chunk` when
+/// it is OUTSIDE the supported range, `None` for anything else.
+///
+/// [`ClientMessageDecoder`](crate::protocol::ClientMessageDecoder) applies the
+/// full client schema to every frame, and that schema requires
+/// `hello.version == PROTOCOL_VERSION` (the same rule [`handle_hello`] uses).
+/// A foreign version would therefore fail at decode, before the handshake
+/// could answer with the `hello_error{code:"version"}` frame the protocol
+/// defines for version skew. This peek only frames the bytes and decodes the
+/// envelope fields `type`/`version`, so the connection loop can hand a foreign
+/// hello to [`handle_hello`] — which sends the exact pre-existing reply and
+/// closes — while every other frame (valid hello, request, incomplete,
+/// malformed) falls through to the normal decoder unchanged.
+///
+/// Best-effort by design: framing/CBOR errors and incomplete frames return
+/// `None`; the decoder reports them exactly as before.
+pub(super) fn peek_foreign_hello_version(
+    frames: &mut FrameDecoder,
+    chunk: &[u8],
+    options: FrameOptions,
+) -> Option<i64> {
+    let complete = frames.push(chunk).ok()?;
+    let cbor_options = CborOptions {
+        max_byte_length: options.max_frame_length,
+        ..CborOptions::default()
+    };
+    // Pre-greeting the greeting is the first frame; anything else is the
+    // handshake's "hello is required" case, not a version-skew reply.
+    let frame = complete.first()?;
+    let value = decode_value(frame, cbor_options).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some(HELLO_TYPE) {
+        return None;
+    }
+    let version = value.get("version").and_then(Value::as_i64)?;
+    (version != PROTOCOL_VERSION).then_some(version)
+}
 
 /// Process one message received before the protocol greeting completes.
 ///

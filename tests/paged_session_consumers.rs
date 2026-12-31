@@ -5,7 +5,8 @@
 //! the skipped prefix stays on disk. The host commands that operate on the
 //! whole session therefore either widen first
 //! (`session_resolve::ensure_full_transcript` — `/export`, `/share`, `/bug`,
-//! `/session`, `/compact` and the RPC read commands) or STREAM the prefix
+//! `/session`, `/compact`, the RPC read commands and the phone passthrough's
+//! `get_fork_messages`) or STREAM the prefix
 //! (`tui::terminal::fork_user_messages_streamed` for the `/fork` listing, and
 //! `SessionManager::for_each_tree_row` — which the TUI maps to picker rows
 //! through `tui::terminal::tree_entries_streamed` — for the `/tree` listing).
@@ -25,7 +26,11 @@
 //! Classification of the remaining consumers (documented, tested elsewhere):
 //! rendering/replay sees the window BY DESIGN and shows the "opened paged"
 //! notice; `/sessions` + `/resume` listings stream the file (bounded peek);
-//! the server snapshot path opens fully.
+//! the server snapshot path opens fully. The attach TAB TITLE is the one
+//! replay-adjacent read that must NOT use the window: it streams the skipped
+//! prefix for the session's first user message
+//! (`AgentSession::first_user_text`, pinned by
+//! `paged_attach_titles_the_tab_from_the_files_first_user_message`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -487,6 +492,169 @@ fn fork_listing_streams_the_prefix_without_widening() {
         "the walk read the skipped prefix from disk"
     );
     assert!(manager.is_paged(), "the listing never widens the session");
+}
+
+// ---------------------------------------------------------------------------
+// (c) widen-before-command: the phone `get_fork_messages` passthrough
+// ---------------------------------------------------------------------------
+
+/// The phone host answers `get_fork_messages` through the same raw-entry walk
+/// as the RPC handler, and that walk is a WHOLE-SESSION read. On a tail-first
+/// manager it must therefore widen first
+/// (`AgentSession::phone_raw_command` calls `ensure_full_transcript`) — or a
+/// user turn in the skipped prefix silently stops being a fork point and the
+/// phone client offers a truncated fork selector built from the resident tail
+/// window only.
+///
+/// The command is dispatched through the real `PhoneCommand::Raw` path (the
+/// same one `tests/phone_session_unit.rs` exercises on a fully resident
+/// session), against a manager whose prefix turn is provably NOT resident
+/// before the call. The optional legacy shape rides along: a v2-migrated
+/// `hookMessage` is a `message` entry whose STORED role is `custom`
+/// (`FileEntry::Message` + `StoredMessage::Custom`), it projects as `User` for
+/// the LLM, and it must not be offered as a fork point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_get_fork_messages_widens_a_paged_session() {
+    use std::io::Write as _;
+
+    use pir::plugins::builtin::phone::session::{ForwardedCommand, PhoneCommand};
+    use pir::session_manager::types::{CustomRole, StoredCustomMessage};
+
+    let fixture = fixture("phone-fork");
+
+    // Append the legacy record AFTER `fixture()` so it lands in the resident
+    // tail window of the paged open (its exclusion must not be explainable by
+    // the page boundary).
+    let legacy_custom_id = "legacy-custom-message";
+    {
+        let entry = FileEntry::Message(MessageEntry {
+            id: legacy_custom_id.to_owned(),
+            parent_id: None,
+            timestamp: "2026-10-17T00:00:00.000Z".to_owned(),
+            message: StoredMessage::Custom(StoredCustomMessage {
+                role: CustomRole::Custom,
+                custom_type: Some("legacy-note".to_owned()),
+                content: serde_json::json!([
+                    { "type": "text", "text": "LEGACY_CUSTOM_TEXT" }
+                ]),
+                display: Some(true),
+                details: None,
+                timestamp: Some(1),
+            }),
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.path)
+            .expect("open the fixture for the legacy entry");
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&entry).expect("legacy entry json")
+        )
+        .expect("append the legacy custom entry");
+    }
+
+    let manager = paged(&fixture.path);
+    // The regression PREMISE, checked before the command can widen anything:
+    // the manager is still paged, the fixture's first user turn lives in the
+    // skipped prefix, and the legacy custom entry is resident.
+    assert!(manager.is_paged(), "the fixture must open tail-first");
+    assert!(
+        !manager
+            .resident_entries()
+            .iter()
+            .any(|entry| entry.id() == Some(fixture.prefix_entry_id.as_str())),
+        "fixture invariant: the first user turn must be outside the resident window"
+    );
+    assert!(
+        manager
+            .resident_entries()
+            .iter()
+            .any(|entry| entry.id() == Some(legacy_custom_id)),
+        "fixture invariant: the legacy custom entry must be resident"
+    );
+
+    // `recording_factory` builds the same `AgentSession` the RPC/attach path
+    // does, so the dispatch below is the production phone passthrough and not
+    // a reimplementation of it.
+    let agent =
+        recording_factory(Arc::new(AtomicUsize::new(0)))(Some(manager)).expect("build session");
+    assert!(
+        agent
+            .with_session_manager(|manager| manager.is_paged())
+            .await
+            .expect("session storage"),
+        "the manager must still be paged when the command starts"
+    );
+
+    let reply = Arc::clone(&agent)
+        .phone_dispatch_command(ForwardedCommand {
+            command: PhoneCommand::Raw {
+                command: serde_json::json!({ "type": "get_fork_messages" }),
+            },
+            raw: serde_json::json!({ "type": "get_fork_messages" }),
+            request_id: None,
+            client_id: 0,
+            active_session_id: None,
+        })
+        .await
+        .expect("phone get_fork_messages");
+    let messages = reply
+        .data
+        .as_ref()
+        .and_then(|data| data.get("messages"))
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("missing messages: {:?}", reply.data));
+
+    let prefix_row = messages
+        .iter()
+        .find(|message| message["entryId"].as_str() == Some(fixture.prefix_entry_id.as_str()))
+        .unwrap_or_else(|| {
+            panic!(
+                "the prefix user turn is missing from the fork list ({} messages)",
+                messages.len()
+            )
+        });
+    assert!(
+        prefix_row["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("message 00000")),
+        "the prefix row carries the first turn's text: {prefix_row}"
+    );
+    // Every row must name the stored entry `fork` needs (the projection path
+    // answered empty ids for rows that cannot be forked).
+    for message in messages {
+        assert!(
+            message["entryId"].as_str().is_some_and(|id| !id.is_empty()),
+            "a fork point must carry a non-empty entry id: {message}"
+        );
+    }
+    // The legacy `custom` record is a message entry with an id of its own, but
+    // its STORED role is not `user`, so it is not a fork point.
+    assert!(
+        !messages
+            .iter()
+            .any(|message| { message["entryId"].as_str() == Some(legacy_custom_id) }),
+        "a legacy StoredMessage::Custom entry must not be a fork point"
+    );
+    assert!(
+        !messages.iter().any(|message| {
+            message["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("LEGACY_CUSTOM_TEXT"))
+        }),
+        "a legacy StoredMessage::Custom entry must not be a fork point"
+    );
+    // The prefix turn reached the answer because the command widened the paged
+    // manager; a resident-only walk (the previous behavior) answered the tail
+    // window and this test would fail the assertion above.
+    assert!(
+        !agent
+            .with_session_manager(|manager| manager.is_paged())
+            .await
+            .expect("session storage"),
+        "get_fork_messages must widen a paged session before walking"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,4 +1470,649 @@ fn prefix_stream_refuses_an_over_long_entry_line_instead_of_allocating() {
         "the error names the over-long line: {error}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The TUI attach replay uses `transcript_resident`: it must render the
+/// resident tail without widening (otherwise a 100 MB session is fully loaded
+/// on open and the "opened paged" notice/load-more cursor never appear).
+/// `transcript()` keeps its whole-history widen contract for RPC/export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcript_resident_does_not_widen_a_paged_session() {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-paged-consumers-resident-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let mut manager = SessionManager::create("C:\\repo", &dir).expect("create session");
+    let path = manager.path().to_path_buf();
+    for index in 0..140 {
+        manager
+            .append_message(user_message(format!(
+                "resident {index} {}",
+                "x".repeat(16 * 1024)
+            )))
+            .expect("append");
+    }
+    drop(manager);
+
+    let paged = open_session_tail_first(&path).expect("tail-first open");
+    assert!(paged.is_paged(), "fixture must page");
+    let agent =
+        recording_factory(Arc::new(AtomicUsize::new(0)))(Some(paged)).expect("build session");
+
+    let resident = agent.transcript_resident().await;
+    assert!(!resident.is_empty());
+    assert!(
+        agent
+            .with_session_manager(|manager| manager.is_paged())
+            .await
+            .expect("session manager"),
+        "the replay view must not widen the manager"
+    );
+
+    // The whole-history reader still widens (control).
+    let all = agent.transcript().await;
+    assert!(all.len() >= resident.len());
+    assert!(
+        !agent
+            .with_session_manager(|manager| manager.is_paged())
+            .await
+            .expect("session manager"),
+        "transcript() keeps its widen contract"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit P2: a paged attach used to title the tab from the first user message
+/// of the RESIDENT window — on a tail-first open that is a MID-SESSION prompt,
+/// so the tab was labelled with a message from the middle of the conversation.
+/// [`pir::agent_session::AgentSession::first_user_text`] streams the skipped
+/// prefix for the session's first user text (no widen, no transcript
+/// materialization), the production attach replay feeds it to
+/// `announce_session_attached`, and the replay keeps rendering the resident
+/// window. A non-paged session is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_attach_titles_the_tab_from_the_files_first_user_message() {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-paged-consumers-title-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let mut manager = SessionManager::create("C:\\repo", &dir).expect("create session");
+    let path = manager.path().to_path_buf();
+    // The SESSION's first prompt, padded so the tail-first window cannot reach
+    // it (its first line is the tab title preview).
+    let mut first_prompt = "session first prompt marker\n".to_owned();
+    first_prompt.push_str(&"y".repeat(16 * 1024));
+    manager
+        .append_message(user_message(first_prompt.clone()))
+        .expect("append first prompt");
+    for index in 0..140 {
+        manager
+            .append_message(user_message(format!(
+                "resident {index} {}",
+                "x".repeat(16 * 1024)
+            )))
+            .expect("append");
+    }
+    drop(manager);
+
+    let paged = open_session_tail_first(&path).expect("tail-first open");
+    assert!(paged.is_paged(), "fixture must page");
+    let agent =
+        recording_factory(Arc::new(AtomicUsize::new(0)))(Some(paged)).expect("build session");
+
+    // Precondition of the audited bug: the replay window's first user message
+    // is NOT the session's first prompt.
+    let resident = agent.transcript_resident().await;
+    let resident_first = resident
+        .iter()
+        .find_map(|message| match message {
+            Message::User(user) => user.content.iter().find_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the resident window holds user turns");
+    assert!(
+        !resident_first.starts_with("session first prompt marker"),
+        "the fixture must place a different prompt at the window's head: {resident_first}"
+    );
+
+    let path_text = path.display().to_string();
+    let outcome = pir::tui::terminal::attach_replay_probe(&agent, Some(path_text.clone())).await;
+    let expected = pir::tui::app::session_tab_title(None, Some(&first_prompt), &path_text);
+    assert_eq!(
+        outcome.title.as_deref(),
+        Some(expected.as_str()),
+        "the tab title must come from the SESSION's first user message, not the window's"
+    );
+    assert_eq!(expected, "session first prompt marker");
+    assert!(
+        outcome.still_paged,
+        "the attach replay must not widen the paged manager"
+    );
+    assert!(
+        outcome.replayed_entries > 0,
+        "the attach must still replay the resident window"
+    );
+    assert_eq!(
+        agent.first_user_text().await.as_deref(),
+        Some(first_prompt.as_str()),
+        "the helper returns the stored first prompt verbatim"
+    );
+
+    // NON-PAGED control: same attach path, the first NON-EMPTY user message
+    // titles the tab exactly as before.
+    let small_dir = dir.join("small");
+    std::fs::create_dir_all(&small_dir).expect("create small dir");
+    let mut small = SessionManager::create("C:\\repo", &small_dir).expect("create small session");
+    let small_path = small.path().to_path_buf();
+    small
+        .append_message(user_message("   \n ".to_owned()))
+        .expect("append blank prompt");
+    small
+        .append_message(user_message("small session first prompt".to_owned()))
+        .expect("append first prompt");
+    small
+        .append_message(assistant_message("ack", 0.0))
+        .expect("append reply");
+    drop(small);
+    let full = SessionManager::open(&small_path).expect("full open");
+    assert!(!full.is_paged());
+    let small_agent =
+        recording_factory(Arc::new(AtomicUsize::new(0)))(Some(full)).expect("build session");
+    let outcome = pir::tui::terminal::attach_replay_probe(
+        &small_agent,
+        Some(small_path.display().to_string()),
+    )
+    .await;
+    assert_eq!(
+        outcome.title.as_deref(),
+        Some("small session first prompt"),
+        "a non-paged attach keeps its first non-empty user message as the title"
+    );
+    assert!(!outcome.still_paged);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/tree` navigation to a RESIDENT row replays the new position with
+/// `transcript_resident` (no widen) — and the switch RESET the UI's load-more
+/// state (`OlderPages::mark_session_reset`). The navigation must therefore
+/// re-announce the paged state, exactly like every other attach/replay, or a
+/// still-paged session is left showing only its tail window with no way to
+/// scroll up and no "opened paged" notice.
+///
+/// A navigation that had to WIDEN (a prefix row) announces `None`, matching
+/// the now-full view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_navigation_reannounces_the_paged_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-paged-consumers-tree-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let mut manager = SessionManager::create("C:\\repo", &dir).expect("create session");
+    let path = manager.path().to_path_buf();
+    for index in 0..140 {
+        manager
+            .append_message(user_message(format!(
+                "navigation {index} {}",
+                "x".repeat(16 * 1024)
+            )))
+            .expect("append");
+    }
+    drop(manager);
+
+    let paged = open_session_tail_first(&path).expect("tail-first open");
+    assert!(paged.is_paged(), "fixture must page");
+    let resident_ids: Vec<String> = paged
+        .resident_entries()
+        .iter()
+        .filter_map(|entry| entry.id().map(str::to_owned))
+        .collect();
+    let agent =
+        recording_factory(Arc::new(AtomicUsize::new(0)))(Some(paged)).expect("build session");
+
+    // The baseline: the startup attach's own announce.
+    let startup = pir::tui::terminal::announce_paged_session_probe(&agent).await;
+    assert!(
+        startup.notice.is_some(),
+        "the paged attach must announce the notice"
+    );
+    assert_eq!(startup.cursors.len(), 1, "one OlderCursor frame");
+    assert!(
+        startup.cursors[0].is_some(),
+        "the load-more cursor must exist"
+    );
+
+    // A RESIDENT row (the newest user turn): the manager stays paged.
+    let resident_target = resident_ids.last().expect("resident entries").clone();
+    let navigation = agent
+        .navigate_tree(&resident_target, false, None, false, 0)
+        .await
+        .expect("session storage")
+        .expect("navigation");
+    assert!(!navigation.cancelled && !navigation.aborted);
+    assert!(
+        agent
+            .with_session_manager(|manager| manager.is_paged())
+            .await
+            .expect("session manager"),
+        "a resident-row navigation must not widen"
+    );
+    let after = pir::tui::terminal::announce_paged_session_probe(&agent).await;
+    assert!(
+        after.notice.is_some(),
+        "the still-paged view must re-announce the notice"
+    );
+    assert_eq!(
+        after.cursors, startup.cursors,
+        "the load-more cursor must survive the /tree switch"
+    );
+
+    // A PREFIX row (the worker widens on the action, then navigates): the
+    // announce reports the full view — no notice, and `None` resets the UI.
+    let full = SessionManager::open(&path).expect("full open");
+    let prefix_id = full
+        .entries()
+        .iter()
+        .filter(|entry| !entry.is_header())
+        .filter_map(|entry| entry.id().map(str::to_owned))
+        .find(|id| !resident_ids.contains(id))
+        .expect("the fixture must keep entries in the skipped prefix");
+    let widened = recording_factory(Arc::new(AtomicUsize::new(0)))(Some(
+        open_session_tail_first(&path).expect("tail-first open"),
+    ))
+    .expect("build session");
+    widened
+        .with_session_manager(|manager| manager.widen_to_full())
+        .await
+        .expect("widen")
+        .expect("widen result");
+    let navigation = widened
+        .navigate_tree(&prefix_id, false, None, false, 0)
+        .await
+        .expect("session storage")
+        .expect("navigation");
+    assert!(!navigation.cancelled && !navigation.aborted);
+    let full_announce = pir::tui::terminal::announce_paged_session_probe(&widened).await;
+    assert!(
+        full_announce.notice.is_none(),
+        "a widened session must not claim to be paged"
+    );
+    assert_eq!(full_announce.cursors, vec![None]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page boundary that falls BETWEEN an assistant tool call and its
+/// `toolResult` used to break the block: the newer page's conversion DROPPED
+/// the orphan result (no call in its message run) and the older chunk's card
+/// stayed PENDING (no result in its run) — a stuck "running" block with no
+/// output. The orphan now renders as a settled card, and prepending the page
+/// that holds the call rejoins the pair by call id: ONE card, settled, showing
+/// the result output and the call's tool name/arguments.
+#[test]
+fn page_boundary_between_a_tool_call_and_its_result_shows_one_settled_card() {
+    use std::collections::BTreeMap;
+
+    use pir::tui::app::ChatEntry;
+    use pir::tui::terminal::{prepend_older_entries, transcript_entries_from_messages};
+
+    const CALL_ID: &str = "call/page-boundary";
+    const RESULT_MARK: &str = "BOUNDARY_RESULT_MARK";
+    const MAX_BYTES: usize = 1024 * 1024;
+    /// The tail page keeps TWO entries: the result and the final answer. The
+    /// page's first entry is therefore the result, whose call is in the prefix.
+    const MAX_ENTRIES: usize = 2;
+
+    fn tool_card(entry: &ChatEntry) -> Option<(bool, String, String, serde_json::Value)> {
+        match entry {
+            ChatEntry::ToolExecution {
+                call_id: Some(call_id),
+                tool_name,
+                args,
+                output,
+                pending,
+                ..
+            } if call_id == CALL_ID => Some((
+                *pending,
+                tool_name.clone(),
+                output.to_string(),
+                args.as_ref().clone(),
+            )),
+            _ => None,
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-paged-consumers-tool-boundary-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let mut manager = SessionManager::create("C:\\repo", &dir).expect("create session");
+    manager
+        .append_message(user_message("first turn".to_owned()))
+        .expect("append user");
+    manager
+        .append_message(Message::Assistant(AssistantMessage {
+            api: "fake".into(),
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: CALL_ID.into(),
+                name: "bash".into(),
+                arguments: BTreeMap::from([(
+                    "command".to_owned(),
+                    serde_json::json!("echo boundary"),
+                )]),
+                thought_signature: None,
+                namespace: None,
+                arguments_error: None,
+            })],
+            stop_reason: StopReason::ToolUse,
+            timestamp: 0,
+            ..Default::default()
+        }))
+        .expect("append tool call");
+    manager
+        .append_message(Message::ToolResult(ToolResultMessage {
+            role: ToolResultRole::ToolResult,
+            tool_call_id: CALL_ID.into(),
+            tool_name: "bash".into(),
+            content: vec![ContentBlock::Text(TextContent {
+                text: RESULT_MARK.into(),
+                text_signature: None,
+            })],
+            details: None,
+            usage: None,
+            added_tool_names: Vec::new(),
+            structured_content: None,
+            nested_calls: None,
+            is_error: false,
+            duration_ms: Some(7),
+            timestamp: 0,
+        }))
+        .expect("append tool result");
+    manager
+        .append_message(Message::Assistant(AssistantMessage {
+            api: "fake".into(),
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            content: vec![ContentBlock::Text(TextContent {
+                text: "final answer".into(),
+                text_signature: None,
+            })],
+            stop_reason: StopReason::Stop,
+            timestamp: 0,
+            ..Default::default()
+        }))
+        .expect("append final answer");
+    let path = manager.path().to_path_buf();
+    drop(manager);
+
+    let paged = SessionManager::open_paged(&path, MAX_BYTES, MAX_ENTRIES).expect("open paged");
+    assert!(paged.is_paged(), "fixture must page");
+    // The attach replay: the resident tail STARTS with the orphan result.
+    let mut entries =
+        transcript_entries_from_messages(paged.build_context_entries().expect("window projection"));
+    let cards: Vec<_> = entries.iter().filter_map(tool_card).collect();
+    assert_eq!(
+        cards.len(),
+        1,
+        "the orphan result must render instead of being dropped: {entries:?}"
+    );
+    let (pending, tool_name, output, args) = cards[0].clone();
+    assert!(!pending, "an orphan result is settled, not running");
+    assert!(output.contains(RESULT_MARK), "the result text must render");
+    assert_eq!(tool_name, "bash", "the result record names the tool");
+    assert_eq!(
+        args,
+        serde_json::json!({}),
+        "the arguments live on the call, in the skipped prefix"
+    );
+
+    // The load-more chunk with the CALL: its card has no result of its own.
+    let cursor = paged.prefix_cursor().expect("paged cursor");
+    let page = paged
+        .read_older_page(cursor, MAX_BYTES, MAX_ENTRIES)
+        .expect("read older page")
+        .expect("older page");
+    let chunk_messages: Vec<Message> = page
+        .entries()
+        .iter()
+        .flat_map(|entry| {
+            pir::session_manager::projection::session_entry_to_context_messages(entry)
+        })
+        .collect();
+    let chunk = transcript_entries_from_messages(chunk_messages);
+    let chunk_cards: Vec<_> = chunk.iter().filter_map(tool_card).collect();
+    assert_eq!(chunk_cards.len(), 1, "the chunk carries the call's card");
+    assert!(
+        chunk_cards[0].0,
+        "the chunk's card is pending until its page is rejoined"
+    );
+
+    let mut window = pir::tui::terminal::TranscriptWindow::new();
+    let mut streaming = None;
+    let mut tools = std::collections::HashMap::new();
+    let inserted =
+        prepend_older_entries(&mut entries, chunk, &mut window, &mut streaming, &mut tools);
+    assert!(inserted > 0, "the chunk's other entries are inserted");
+
+    // Exactly ONE card for the call, settled, with BOTH halves' payloads.
+    let cards: Vec<_> = entries.iter().filter_map(tool_card).collect();
+    assert_eq!(
+        cards.len(),
+        1,
+        "the split pair must merge by call id, not duplicate: {entries:?}"
+    );
+    let (pending, tool_name, output, args) = cards[0].clone();
+    assert!(!pending, "the rejoined card is settled");
+    assert_eq!(tool_name, "bash");
+    assert!(output.contains(RESULT_MARK), "the result output survives");
+    assert_eq!(args, serde_json::json!({ "command": "echo boundary" }));
+    // The rejoined card sits right after the assistant message that made the
+    // call (the chunk's duplicate pending card was dropped, not prepended).
+    let card_index = entries
+        .iter()
+        .position(|entry| tool_card(entry).is_some())
+        .expect("card index");
+    assert!(
+        matches!(entries[card_index - 1], ChatEntry::Assistant(_)),
+        "the settled card follows its assistant message: {entries:?}"
+    );
+    assert_eq!(window.start(), inserted);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SAME-CALL-ID REUSE regression for the page-boundary merge
+/// (`merge_split_tool_entries`, reached through `prepend_older_entries`).
+///
+/// The merge re-joins a tool call and its `toolResult` that a page boundary
+/// split by matching them on call id. Its candidate set must stay the
+/// EMPTY-ARGS orphan result cards: the newer page's conversion renders an
+/// orphan result with `{}` because the call — and its arguments — lived in the
+/// skipped prefix. A provider may REUSE a call id later in the session, and
+/// such a card carries its OWN real arguments. Matching on the id alone would
+/// either overwrite that card's payload (a map keeping the last match) or
+/// leave the orphan without its arguments (a map keeping the reused card).
+/// Only the card still awaiting its arguments may be filled.
+#[test]
+fn split_pair_merge_with_a_reused_call_id_only_fills_the_empty_args_orphan() {
+    use std::sync::Arc;
+
+    use pir::tui::app::ChatEntry;
+    use pir::tui::terminal::{prepend_older_entries, TranscriptWindow};
+
+    const CALL_ID: &str = "call/reused-id";
+
+    /// A settled replay card. The orphan result carries the result record's
+    /// tool name and EMPTY arguments (the call is in the skipped prefix); a
+    /// later card that reused the id carries its own real arguments.
+    fn settled(call_id: &str, tool_name: &str, args: serde_json::Value, output: &str) -> ChatEntry {
+        ChatEntry::ToolExecution {
+            call_id: Some(call_id.to_owned()),
+            tool_name: tool_name.to_owned(),
+            args: Arc::new(args),
+            output: Arc::from(output),
+            is_error: false,
+            blocked: false,
+            duration_ms: Some(5),
+            pending: false,
+            details: None,
+            started_at: None,
+            preview: None,
+            images: Arc::new(Vec::new()),
+        }
+    }
+
+    /// The older chunk's half of a split pair: the call with its arguments.
+    fn pending_call(call_id: &str, tool_name: &str, args: serde_json::Value) -> ChatEntry {
+        ChatEntry::ToolExecution {
+            call_id: Some(call_id.to_owned()),
+            tool_name: tool_name.to_owned(),
+            args: Arc::new(args),
+            output: Arc::from(""),
+            is_error: false,
+            blocked: false,
+            duration_ms: None,
+            pending: true,
+            details: None,
+            started_at: None,
+            preview: None,
+            images: Arc::new(Vec::new()),
+        }
+    }
+
+    // Resident tail: the split pair's orphan result FIRST (empty args — the
+    // call lives in the skipped prefix), then a LATER settled card that reused
+    // the same id with real arguments, then a live streaming entry whose
+    // stored index must shift with the prepend.
+    let mut entries = vec![
+        settled(CALL_ID, "bash", serde_json::json!({}), "ORPHAN_RESULT"),
+        settled(
+            CALL_ID,
+            "bash",
+            serde_json::json!({ "command": "new" }),
+            "REUSED_RESULT",
+        ),
+        ChatEntry::Streaming {
+            live: true,
+            thinking: String::new(),
+            text: "streaming answer".to_owned(),
+        },
+    ];
+    // The older chunk ends with the very call that produced the orphan
+    // result; its other entry is ordinary history.
+    let chunk = vec![
+        ChatEntry::User("older turn".to_owned()),
+        pending_call(CALL_ID, "bash", serde_json::json!({ "command": "old" })),
+    ];
+
+    let mut window = TranscriptWindow::new();
+    let mut streaming = Some(2usize);
+    let mut tools = std::collections::HashMap::from([(CALL_ID.to_owned(), 1usize)]);
+    let inserted =
+        prepend_older_entries(&mut entries, chunk, &mut window, &mut streaming, &mut tools);
+
+    // (1) The chunk's pending call card was consumed by the merge: only its
+    // user turn is inserted, so the shift is exactly one entry and no pending
+    // card survives.
+    assert_eq!(inserted, 1, "only the chunk's non-tool entry is inserted");
+    assert_eq!(
+        entries.len(),
+        4,
+        "orphan + reused card + streaming + one inserted chunk entry"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !matches!(entry, ChatEntry::ToolExecution { pending: true, .. })),
+        "the chunk's pending card must be dropped, never inserted: {entries:?}"
+    );
+    assert!(matches!(entries[0], ChatEntry::User(_)));
+
+    // (2) The EMPTY-ARGS orphan gained the split call's name and arguments;
+    // its result payload is untouched.
+    let (pending, tool_name, args, output) = match &entries[1] {
+        ChatEntry::ToolExecution {
+            pending,
+            tool_name,
+            args,
+            output,
+            ..
+        } => (
+            *pending,
+            tool_name.clone(),
+            args.as_ref().clone(),
+            output.to_string(),
+        ),
+        other => panic!("the orphan result must sit at index 1: {other:?}"),
+    };
+    assert!(!pending, "the orphan result stays settled");
+    assert_eq!(tool_name, "bash");
+    assert_eq!(
+        args,
+        serde_json::json!({ "command": "old" }),
+        "the empty-args orphan gains the OLD call's arguments"
+    );
+    assert_eq!(output, "ORPHAN_RESULT", "the result payload survives");
+
+    // (3) The later card that reused the id keeps its OWN payload: neither its
+    // arguments nor its output may be rewritten from the old call.
+    match &entries[2] {
+        ChatEntry::ToolExecution {
+            pending,
+            tool_name,
+            args,
+            output,
+            ..
+        } => {
+            assert!(!pending);
+            assert_eq!(tool_name, "bash");
+            assert_eq!(
+                args.as_ref().clone(),
+                serde_json::json!({ "command": "new" }),
+                "a reused call id must not be overwritten by the old call"
+            );
+            assert_eq!(output.to_string(), "REUSED_RESULT");
+        }
+        other => panic!("the reused-id card must sit at index 2: {other:?}"),
+    }
+
+    // (4) Insertion count and index shift: the window and every live index
+    // moved by exactly one; the streaming entry is untouched payload-wise.
+    assert_eq!(window.start(), inserted);
+    assert_eq!(streaming, Some(3), "the streaming index shifted by one");
+    assert_eq!(
+        tools.get(CALL_ID),
+        Some(&2),
+        "the tool index shifted by one"
+    );
+    assert!(matches!(
+        entries[3],
+        ChatEntry::Streaming { live: true, .. }
+    ));
 }

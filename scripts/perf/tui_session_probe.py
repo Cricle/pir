@@ -168,8 +168,10 @@ def run_tui(cli, session_path, agent, out_dir, label, timeout, prompt, observe_s
             pty.write(b"\x1b[5~")        # page up
             time.sleep(0.35)
         marks.append(["scrolled", sampler.mark()])
-        pty.write(b"[<64;40;20M")        # ESC-less wheel-up (the console shape)
-        time.sleep(0.4)
+        # Do not send the ESC-less report as one bulk write: ConPTY treats that
+        # as pasted composer text, so a following `/quit` becomes a real turn.
+        # The one-byte console shape is covered by
+        # scripts/tui_conpty/scenarios/s34_console_mouse_no_typing.py.
         pty.write(b"\x1b[<64;40;20M")    # ESC-prefixed wheel-up
         time.sleep(1.0)
         marks.append(["wheeled", sampler.mark()])

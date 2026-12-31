@@ -63,6 +63,12 @@ struct MemoryArgs {
     text: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    /// Provenance anchors, camelCase `sources` (the tool schema declares the
+    /// array for merge/absorb). `remember` accepts at most ONE entry and
+    /// treats it as the record's anchor; silently dropping the array let an
+    /// outside anchor bypass `strictSources`/`verifySource`.
+    #[serde(default)]
+    sources: Vec<String>,
     #[serde(default)]
     confidence: Option<f64>,
     #[serde(default)]
@@ -171,8 +177,6 @@ struct MemoryArgs {
     max_sections: Option<usize>,
     #[serde(default)]
     task_size: Option<String>,
-    #[serde(default)]
-    sources: Vec<String>,
     #[serde(default)]
     allow_long_text: Option<bool>,
     #[serde(default)]
@@ -522,12 +526,10 @@ async fn dispatch(service: &Arc<MemoryService>, args: MemoryArgs) -> anyhow::Res
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("remember requires text"))?;
             validate_tool_write(kind, args.scope.as_deref().unwrap_or("repo"))?;
+            let anchor = remember_source_anchor(args.source.as_deref(), &args.sources)?;
             let mut memory =
                 NewMemory::new(kind, args.scope.as_deref().unwrap_or("repo"), subject, text);
-            memory.source = args
-                .source
-                .clone()
-                .unwrap_or_else(|| "agent:pir".to_string());
+            memory.source = anchor;
             memory.confidence = args.confidence.unwrap_or(0.9).clamp(0.0, 1.0);
             // The model cannot mint `verified`/`authored` trust. `inferred` is
             // the only lower level it may explicitly request.
@@ -1071,6 +1073,10 @@ async fn dispatch(service: &Arc<MemoryService>, args: MemoryArgs) -> anyhow::Res
         "checkpoint" => {
             let in_place = args.in_place.unwrap_or(false);
             let value = require_cm_recovery(service, move |cm| cm.checkpoint_op(in_place)).await?;
+            // The checkpoint persisted everything pending: without clearing
+            // the flag, `/memory status` kept reporting `dirty: true` after a
+            // successful checkpoint (r2 (c)).
+            service.mark_clean();
             Ok(ok_json(value))
         }
         "reindex" => {
@@ -1381,6 +1387,33 @@ fn validate_tool_write(kind: &str, scope: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The single provenance anchor a `remember` request stores.
+///
+/// cm-memory 0.3.1's `NewMemory` has no `sources` LIST, so a `sources` array on
+/// remember cannot be stored as such. Silently ignoring it (the pre-fix shape)
+/// let an outside anchor bypass `strictSources`/`verifySource`: the record was
+/// written with the default `agent:pir` source and the array vanished.
+/// Instead, one entry becomes THE anchor — cm's `SourcePolicy` and
+/// `verify_source` validate it exactly like `source` — and a multi-entry list
+/// is refused with a clear error.
+fn remember_source_anchor(source: Option<&str>, sources: &[String]) -> anyhow::Result<String> {
+    match (source, sources) {
+        (None, []) => Ok("agent:pir".to_string()),
+        (Some(source), []) => Ok(source.to_string()),
+        (None, [single]) => Ok(single.clone()),
+        (Some(source), [single]) if source == single.as_str() => Ok(source.to_string()),
+        (Some(source), [single]) => anyhow::bail!(
+            "remember got both source {source:?} and sources [{single:?}]; pass one anchor"
+        ),
+        (_, sources) => anyhow::bail!(
+            "remember accepts one source anchor, got {} entries in `sources`; \
+             multi-source records belong to action \"merge\" (a dropped list \
+             would bypass strictSources/verifySource)",
+            sources.len()
+        ),
+    }
+}
+
 async fn require_cm<T, F>(service: &Arc<MemoryService>, create: bool, f: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
@@ -1595,3 +1628,45 @@ Actions: init, append, remember, recall, context, search, brief, pack, get, scan
 frame, claim, release, finish, feedback/use, govern, audit, conflicts, similar, merge, forget, purge, \
 explore, wiki, absorb, checkpoint, reindex, verify, doctor, import, export, skill, version, help.\n\
 Parameters mirror the `cm` CLI flags (camelCase JSON). See the tool description for details.";
+
+#[cfg(test)]
+mod tests {
+    use super::remember_source_anchor;
+
+    /// r2 (a): a `sources` array is no longer silently dropped on remember —
+    /// one entry becomes THE anchor (so cm's `SourcePolicy`/`verify_source`
+    /// see it), and a multi-entry list is a clear error instead of an
+    /// unvalidated write.
+    #[test]
+    fn remember_source_anchor_rules() {
+        assert_eq!(
+            remember_source_anchor(None, &[]).unwrap(),
+            "agent:pir",
+            "the historical default survives"
+        );
+        assert_eq!(
+            remember_source_anchor(Some("src/lib.rs:main"), &[]).unwrap(),
+            "src/lib.rs:main"
+        );
+        let one = vec!["crates/x.rs:fn".to_string()];
+        assert_eq!(
+            remember_source_anchor(None, &one).unwrap(),
+            "crates/x.rs:fn",
+            "a single sources entry becomes the anchor"
+        );
+        assert_eq!(
+            remember_source_anchor(Some("crates/x.rs:fn"), &one).unwrap(),
+            "crates/x.rs:fn"
+        );
+        assert!(
+            remember_source_anchor(Some("a.rs"), &one).is_err(),
+            "two conflicting anchors are refused"
+        );
+        let many = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let error = remember_source_anchor(None, &many).unwrap_err().to_string();
+        assert!(
+            error.contains("one source anchor") && error.contains("strictSources"),
+            "multi-source remember must explain the refused validation: {error}"
+        );
+    }
+}

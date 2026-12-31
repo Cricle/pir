@@ -11,8 +11,9 @@
 //!      (`src/ai/types/model/compat.rs`),
 //!    - `models.schema.json` model items ⇄ `PiModelConfig`
 //!      (`src/ai/providers/pi_config.rs`),
-//!    - `keybindings.schema.json` action ids ⇄ the three Rust keybinding
-//!      registries (`src/tui/keybindings.rs`, `src/config/keybindings.rs`,
+//!    - `keybindings.schema.json` action ids ⇄ the one keybinding registry
+//!      (`crates/pir-keymap/src/registry.rs`) plus the legacy surfaces that
+//!      still name ids (`src/tui/keybindings.rs`, `src/config/keybindings.rs`,
 //!      `src/tui/altscreen_search.rs`),
 //!    - `settings.schema.json` properties ⇄ the `Settings` structs and the
 //!      documented defaults in `src/config/defaults.rs`,
@@ -619,6 +620,8 @@ fn keybindings_schema_enumerates_every_rust_action_id() {
     let schema = read_schema("keybindings");
     let mut rust_ids = BTreeSet::new();
     for source in [
+        // The one registry: every id, scope and description lives here now.
+        "crates/pir-keymap/src/registry.rs",
         "crates/pir-tui/src/keybindings.rs",
         "crates/pir-core/src/config/keybindings.rs",
         "crates/pir-tui/src/altscreen_search.rs",
@@ -642,12 +645,13 @@ fn keybindings_schema_enumerates_every_rust_action_id() {
     let mut documented: BTreeSet<String> = keys_of(properties);
     documented.remove("$schema");
 
-    // 90 upstream action ids plus pir's `app.tools.output` (a pir-only
-    // action, documented in the schema and bound in `TuiAction`).
+    // Phase 4: 96 ids from `pir_keymap::KEYMAP_DEFINITIONS` (the old 91 plus
+    // `app.thinking.select`, `app.view.agentCycle`, `app.session.nextTab`,
+    // `app.session.prevTab` and `tui.autocomplete.close`).
     assert_eq!(
         rust_ids.len(),
-        91,
-        "the union of the three Rust registries is the 91 action ids"
+        96,
+        "the union of the Rust registries is the 96 action ids"
     );
     assert_eq!(
         documented, rust_ids,
@@ -684,9 +688,36 @@ fn keybindings_schema_enumerates_every_rust_action_id() {
     let pattern = key_value[0]["pattern"]
         .as_str()
         .expect("key pattern is a string");
-    for literal in ["ctrl", "shift", "alt", "super", "pageUp", "f12", "escape"] {
-        assert!(pattern.contains(literal), "key pattern covers {literal}");
+    // One case-insensitive literal per parser alias (`ctrl` is published as
+    // `[cC][tT][rR][lL]`; ECMA-262 has no inline `(?i)` flag).
+    let ci = |word: &str| -> String {
+        word.chars()
+            .map(|character| {
+                format!(
+                    "[{}{}]",
+                    character.to_ascii_lowercase(),
+                    character.to_ascii_uppercase()
+                )
+            })
+            .collect()
+    };
+    for literal in [
+        "ctrl", "control", "shift", "alt", "meta", "opt", "super", "cmd", "command", "win",
+        "pageup", "escape",
+    ] {
+        assert!(
+            pattern.contains(&ci(literal)),
+            "key pattern covers {literal}"
+        );
     }
+    assert!(
+        pattern.contains("[fF](?:[1-9]|1[0-2])"),
+        "key pattern covers f1-f12"
+    );
+    assert!(
+        !pattern.contains(&ci("clear")),
+        "the schema must not accept the unsupported `clear` key"
+    );
 }
 
 // ---------------------------------------------------------------------------

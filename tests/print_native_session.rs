@@ -296,6 +296,96 @@ fn print_reports_a_failure_before_an_unverified_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--mode json` is strict JSONL: every stdout line is one JSON object, even
+/// for a frame larger than the stdout buffer.
+///
+/// Measured once in a 10.5 KB `message_end` frame (acc1 r4): a torn write left
+/// a bare `, '473.00', …, "isError":false}}` fragment on its own line, which
+/// breaks every strict JSONL consumer. This pins the contract for a large
+/// frame (one delta > 8 KB) end to end through the real binary.
+#[test]
+fn print_json_mode_emits_only_json_lines_for_a_large_frame() {
+    let body: &'static str = Box::leak("y".repeat(12_000).into_boxed_str());
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Text(body)]);
+    let dir = temp_dir("json-large-frame");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Write a long answer.",
+            "--mode",
+            "json",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut agent_end = 0;
+    let mut lines = 0;
+    for (index, line) in stdout.lines().enumerate() {
+        assert!(!line.is_empty(), "stdout line {} is empty", index + 1);
+        let value: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|error| {
+            panic!(
+                "stdout line {} is not JSON ({error}): {:.160}",
+                index + 1,
+                line
+            )
+        });
+        assert!(
+            value.is_object(),
+            "stdout line {} is not a JSON object: {:.160}",
+            index + 1,
+            line
+        );
+        if value["type"] == "agent_end" {
+            agent_end += 1;
+        }
+        lines += 1;
+    }
+    assert!(lines > 0, "no frames on stdout");
+    assert_eq!(agent_end, 1, "exactly one agent_end frame");
+    assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same truncation under `--mode json` is a failed request too.
+///
+/// `docs/cli.md` promises both modes report the same codes; before this, a
+/// truncated/empty final answer exited 0 in JSON mode (only text mode mapped
+/// `stopReason: length` to 1), so a JSON consumer that reads the status saw
+/// success for a response that never finished.
+#[test]
+fn print_reports_a_truncated_answer_in_json_mode() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Truncated("I have fixed the")]);
+    let dir = temp_dir("truncated-json");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--mode",
+            "json",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a truncated run must never exit 0 in json mode: stderr={stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The floor arms only when `--check` is declared: the same text-only run is a
 /// plain success without it. This is the byte-for-byte-no-change guarantee for
 /// every caller that never opted into a verifier.
@@ -363,8 +453,11 @@ fn print_dispatches_native_todos_command_without_a_model_request() {
         request_count == 0,
         "the native command must consume the turn (zero model requests), got {request_count}"
     );
+    // `todos` no longer requires a UI: in print mode it reports the current
+    // (empty) list on the stderr command channel. Pin the exact envelope AND
+    // payload — an unrelated line containing "todos" must not satisfy this.
     assert!(
-        stderr.contains("[ext] command:todos: /todos requires interactive mode"),
+        stderr.contains("[ext] command:todos: No todos yet. Ask the agent to add some!"),
         "native command output missing from stderr: {stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);

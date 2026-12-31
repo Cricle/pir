@@ -25,7 +25,12 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [features]
-default = []
+# The native shell owns no HTTP client of its own; it must still select the
+# engine's TLS backend because `pir-core` requires exactly one. `tls-native`
+# is the default (and what the shipped desktop build links).
+default = ["tls-native"]
+tls-native = ["pir-core/tls-native"]
+tls-rustls = ["pir-core/tls-rustls"]
 # Headless bridge/state APIs; useful for embedding and unit tests without GUI
 # system libraries.
 headless = []

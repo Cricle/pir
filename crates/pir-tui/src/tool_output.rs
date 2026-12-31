@@ -189,10 +189,16 @@ impl ToolOutputOverlay {
                 let max = state.rows.len().saturating_sub(state.viewport.max(1));
                 state.offset = (state.offset + 1).min(max);
             }
-            "\u{1b}[5~" | "\u{1b}[I" => {
+            // PgUp/PgDn are the numeric `CSI 5~`/`CSI 6~` forms ONLY.
+            // `CSI I`/`CSI O` are the xterm FOCUS IN/OUT reports (the exact
+            // bytes `terminal_input::event_input_data` emits for
+            // `Event::FocusGained`/`FocusLost`), and `ESC O` is also the SS3
+            // introducer; neither may page. They, like every unknown chunk,
+            // fall through to the no-op arm.
+            "\u{1b}[5~" => {
                 state.offset = state.offset.saturating_sub(viewport as usize);
             }
-            "\u{1b}[6~" | "\u{1b}[O" => {
+            "\u{1b}[6~" => {
                 let max = state.rows.len().saturating_sub(state.viewport.max(1));
                 state.offset = (state.offset + viewport as usize).min(max);
             }
@@ -347,4 +353,109 @@ pub fn latest_tool_output(entries: &[crate::app::ChatEntry]) -> Option<ToolOutpu
             call_line,
         })
     })
+}
+
+#[cfg(test)]
+mod pager_key_tests {
+    use super::*;
+
+    fn overlay(rows: usize) -> ToolOutputOverlay {
+        let output = (0..rows)
+            .map(|row| format!("line {row}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ToolOutputOverlay::new(
+            ToolOutputSource {
+                tool_name: "bash".to_owned(),
+                exit: Some(0),
+                output,
+                is_error: false,
+                blocked: false,
+                call_line: "$ seq 0 40".to_owned(),
+            },
+            40,
+        )
+    }
+
+    fn offset(pager: &ToolOutputOverlay) -> usize {
+        pager
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offset
+    }
+
+    /// A render with a 10-row dock budget pins `viewport` = 6 (10 - 4 fixed
+    /// rows), which is the paging unit these tests move by.
+    fn primed(rows: usize) -> ToolOutputOverlay {
+        let pager = overlay(rows);
+        let _ = pager.render(40, Some(10));
+        pager
+    }
+
+    /// FIX-F25-2: the pager's key map. PgUp/PgDn are `CSI 5~`/`CSI 6~`; the
+    /// focus reports `CSI I`/`CSI O` (what the encoder emits for
+    /// `FocusGained`/`FocusLost`) are NOT page keys and must leave the
+    /// offset alone, as does every unknown chunk.
+    #[test]
+    fn pager_key_map_ignores_focus_reports() {
+        use crossterm::event::Event;
+
+        let pager = primed(40);
+        pager.handle_key("\u{1b}[6~");
+        assert_eq!(offset(&pager), 6, "PgDn pages one viewport down");
+        pager.handle_key("\u{1b}[5~");
+        assert_eq!(offset(&pager), 0, "PgUp pages one viewport up");
+
+        // The exact bytes the terminal-input encoder produces for the two
+        // focus events, plus the plausible unknown variants.
+        let gained = crate::terminal_input::event_input_data(&Event::FocusGained)
+            .expect("focus-in has an input spelling");
+        let lost = crate::terminal_input::event_input_data(&Event::FocusLost)
+            .expect("focus-out has an input spelling");
+        assert_eq!(gained, "\u{1b}[I");
+        assert_eq!(lost, "\u{1b}[O");
+
+        pager.handle_key("\u{1b}[6~");
+        assert_eq!(offset(&pager), 6);
+        for chunk in [
+            gained.as_str(),
+            lost.as_str(),
+            "\u{1b}[1I",
+            "\u{1b}[1;2O",
+            "\u{1b}[O~",
+            "\u{1b}[I~",
+        ] {
+            assert!(
+                matches!(pager.handle_key(chunk), ToolOutputOutcome::None),
+                "{chunk:?} must not close the pager"
+            );
+            assert_eq!(offset(&pager), 6, "{chunk:?} must not page");
+        }
+        pager.handle_key("\u{1b}[5~");
+        assert_eq!(offset(&pager), 0, "PgUp is still the page key");
+    }
+
+    /// The rest of the map, so a future edit to the arms is caught here too.
+    #[test]
+    fn pager_key_map_arrows_top_bottom_and_close() {
+        let pager = primed(40);
+        assert!(matches!(
+            pager.handle_key("\u{1b}[B"),
+            ToolOutputOutcome::None
+        ));
+        assert_eq!(offset(&pager), 1, "Down scrolls one row");
+        pager.handle_key("k");
+        assert_eq!(offset(&pager), 0, "Up scrolls one row");
+        pager.handle_key("\u{1b}[F");
+        let _ = pager.render(40, Some(10));
+        assert_eq!(offset(&pager), 34, "End jumps to the last page");
+        pager.handle_key("g");
+        assert_eq!(offset(&pager), 0, "g jumps to the top");
+        assert!(matches!(
+            pager.handle_key("\u{1b}"),
+            ToolOutputOutcome::Close
+        ));
+        assert!(matches!(pager.handle_key("q"), ToolOutputOutcome::Close));
+    }
 }

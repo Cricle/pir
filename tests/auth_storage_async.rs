@@ -91,7 +91,7 @@ async fn delete_async_waits_on_the_lock_without_blocking_and_completes_after_rel
 /// the predicate now requires that pid to be gone as well.
 #[test]
 fn a_live_owners_lock_is_not_reclaimed_even_when_old() {
-    use pir::config::settings::lock_is_reclaimable_for_test;
+    use pir::config::advisory_lock::lock_is_reclaimable_for_test;
 
     // Old + owner alive → keep the lock.
     assert!(!lock_is_reclaimable_for_test(false, Some(true), true));
@@ -161,7 +161,7 @@ fn a_lock_body_naming_a_dead_pid_is_reclaimable_and_a_live_one_is_not() {
 /// window.
 #[test]
 fn a_takeover_does_not_delete_a_lock_republished_underneath_it() {
-    use pir::config::settings::reclaim_if_owner_is_gone_with_hook_for_test;
+    use pir::config::advisory_lock::reclaim_if_owner_is_gone_with_hook_for_test;
 
     let dir = std::env::temp_dir().join(format!(
         "pir-lock-reclaim-race-{}-{}",

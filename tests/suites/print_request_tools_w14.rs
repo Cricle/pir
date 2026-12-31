@@ -573,27 +573,31 @@ fn assert_declares(names: &[String], expected: &str) {
     );
 }
 
-/// The tools every default run declares: upstream pi's `DEFAULT_TOOL_NAMES`.
-/// The other core built-ins (grep/find/ls/bg_*/powershell) stay registered but
-/// undeclared, and no builtin plugin is default-enabled.
+/// The tools every default run declares: pir's `DEFAULT_TOOL_NAMES` —
+/// upstream pi's four core tools plus the native `grep`. The other core
+/// built-ins (find/ls/bg_*/powershell) stay registered but undeclared, and no
+/// builtin plugin is default-enabled.
 fn assert_core_declared(names: &[String]) {
     for core in ["read", "bash", "edit", "write"] {
         assert_declares(names, core);
     }
-    // Not declared by default (upstream's default surface is exactly four).
+    // pir adds the native `grep` to the default set (a bash `grep -r` walks
+    // ignored build trees); it exists only with `grep-find`.
+    #[cfg(feature = "grep-find")]
+    assert_declares(names, "grep");
+    // Not declared by default.
     for undeclared in ["ls", "bg_status", "bg_abort", "powershell"] {
         assert!(
             !names.iter().any(|name| name == undeclared),
             "`{undeclared}` must stay undeclared on the default run: {names:?}"
         );
     }
+    // `find` is a core tool outside `DEFAULT_TOOL_NAMES`.
     #[cfg(feature = "grep-find")]
-    for undeclared in ["grep", "find"] {
-        assert!(
-            !names.iter().any(|name| name == undeclared),
-            "`{undeclared}` must stay undeclared on the default run: {names:?}"
-        );
-    }
+    assert!(
+        !names.iter().any(|name| name == "find"),
+        "`find` must stay undeclared on the default run: {names:?}"
+    );
 }
 
 /// The builtin-plugin tools a DEFAULT run declares: none (no builtin is
@@ -630,9 +634,10 @@ fn assert_plugin_tools_declared(names: &[String]) {
 // 1. Default `pir print`
 // ---------------------------------------------------------------------------
 
-/// Regression for defect 1's post-fix shape: print declares the core four and
-/// NOTHING else — upstream pi's default surface. Plugin tools stay registered
-/// and callable (the explicit `-e` cases below prove it).
+/// Regression for defect 1's post-fix shape: print declares the default tool
+/// set and NOTHING else — upstream pi's four core tools plus pir's native
+/// `grep`. Plugin tools stay registered and callable (the explicit `-e` cases
+/// below prove it).
 #[test]
 fn default_print_declares_exactly_the_core_four() {
     let case = run_case("default", 0, json!({}), &[]);
@@ -640,15 +645,20 @@ fn default_print_declares_exactly_the_core_four() {
     let names = declared_tools(&case);
     assert_core_declared(&names);
     assert_plugin_tools_declared(&names);
+    let mut expected = vec![
+        "bash".to_owned(),
+        "edit".to_owned(),
+        "read".to_owned(),
+        "write".to_owned(),
+    ];
+    // `grep` joined `DEFAULT_TOOL_NAMES`; the tool only exists under
+    // `grep-find`, and the declaration follows the registry.
+    #[cfg(feature = "grep-find")]
+    expected.push("grep".to_owned());
+    expected.sort();
     assert_eq!(
-        names,
-        vec![
-            "bash".to_owned(),
-            "edit".to_owned(),
-            "read".to_owned(),
-            "write".to_owned()
-        ],
-        "the default print request must declare exactly the four default tools: {names:?}"
+        names, expected,
+        "the default print request must declare exactly the default tools: {names:?}"
     );
 }
 
@@ -727,9 +737,9 @@ fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
 /// Regression for defect 3 (the registry half) plus the declared-set contract.
 ///
 /// Declared set: upstream's exclude-only base is `DEFAULT_TOOL_NAMES` minus the
-/// excluded name (sdk.ts:292-303), so `bash` is gone and read/edit/write
+/// excluded name (sdk.ts:292-303), so `bash` is gone and read/edit/write/grep
 /// survive; the registration-active extension tool (`todo`, named via `-e`)
-/// joins them. Core tools outside `DEFAULT_TOOL_NAMES` (`ls`, `grep`, ...)
+/// joins them. Core tools outside `DEFAULT_TOOL_NAMES` (`ls`, `find`, ...)
 /// stay registered but undeclared.
 ///
 /// Registry: the fix is that plugin tools stay REGISTERED. A request capture

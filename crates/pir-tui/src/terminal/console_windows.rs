@@ -124,28 +124,26 @@ pub(crate) fn wait_for_win_batch_input(
             BatchWaitStep::Expired => return WinBatchWake::Timeout,
             BatchWaitStep::Idle => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let chunk = win_wait_chunk(remaining, wake.has_native_wake());
                 let Some(semaphore) = wake.raw_handle() else {
                     // No native wake handle: bounded slices, never the old
                     // 1 ms tick.
-                    std::thread::sleep(chunk);
+                    std::thread::sleep(win_wait_chunk(remaining, false));
                     continue;
                 };
-                if chunk <= ACTIVE_POLL_TIMEOUT {
-                    // Active cadence: the 1 ms step is the typing-latency
-                    // bound; waiting on two handles per keystroke would cost
-                    // more than it saves.
-                    std::thread::sleep(chunk);
-                    continue;
-                }
+                // With the native semaphore, block ONCE on the console input
+                // handle + the wake handle for the whole remaining time — in
+                // the active regime too. `WaitForMultipleObjects` returns the
+                // instant a key is queued, so the old 1 ms re-check slices
+                // only bought ~1000 wakeups/s during a streaming turn (the
+                // channel is not a pollable handle, but the semaphore is).
+                let millis = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
                 let handles = [batch.input_handle_raw(), semaphore];
-                let millis = u32::try_from(chunk.as_millis()).unwrap_or(u32::MAX);
                 // SAFETY: both handles are live for the call (the batch
                 // reader's shared console input handle and the wake
                 // semaphore); a non-negative millisecond timeout bounds it.
                 #[expect(
                     unsafe_code,
-                    reason = "WaitForMultipleObjects bounds the idle input wait on the console + wake handles"
+                    reason = "WaitForMultipleObjects bounds the input wait on the console + wake handles"
                 )]
                 let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) };
                 if result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1 {

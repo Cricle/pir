@@ -8,6 +8,46 @@
     "$schema": {
       "type": "string"
     },
+    "tui.input.submit": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Submit input"
+    },
+    "tui.input.newLine": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Insert newline"
+    },
+    "tui.input.tab": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Tab / autocomplete"
+    },
+    "tui.autocomplete.close": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Close the autocomplete popup"
+    },
+    "tui.select.up": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Move selection up"
+    },
+    "tui.select.down": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Move selection down"
+    },
+    "tui.select.pageUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Selection page up"
+    },
+    "tui.select.pageDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Selection page down"
+    },
+    "tui.select.confirm": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Confirm selection"
+    },
+    "tui.select.cancel": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Cancel selection"
+    },
     "tui.editor.cursorUp": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Move cursor up"
@@ -56,14 +96,6 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Jump backward to character"
     },
-    "tui.editor.pageUp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Page up"
-    },
-    "tui.editor.pageDown": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Page down"
-    },
     "tui.editor.deleteCharBackward": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Delete character backward"
@@ -100,121 +132,41 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Undo"
     },
-    "tui.input.newLine": {
+    "tui.editor.pageUp": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Insert newline"
+      "description": "Page up"
     },
-    "tui.input.submit": {
+    "tui.editor.pageDown": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Submit input"
-    },
-    "tui.input.tab": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Tab / autocomplete"
-    },
-    "tui.input.copy": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Copy selection"
-    },
-    "tui.select.up": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Move selection up"
-    },
-    "tui.select.down": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Move selection down"
-    },
-    "tui.select.pageUp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Selection page up"
-    },
-    "tui.select.pageDown": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Selection page down"
-    },
-    "tui.select.confirm": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Confirm selection"
-    },
-    "tui.select.cancel": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Cancel selection"
-    },
-    "tui.altScreen.pageUp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport up one page"
-    },
-    "tui.altScreen.pageDown": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport down one page"
-    },
-    "tui.altScreen.halfPageUp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport up half a page"
-    },
-    "tui.altScreen.halfPageDown": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport down half a page"
-    },
-    "tui.altScreen.lineUp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport up one line"
-    },
-    "tui.altScreen.lineDown": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport down one line"
-    },
-    "tui.altScreen.previousPrompt": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Jump to previous semantic prompt"
-    },
-    "tui.altScreen.nextPrompt": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Jump to next semantic prompt"
-    },
-    "tui.altScreen.search": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Search the primary scroll view"
-    },
-    "tui.altScreen.searchNext": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Select the next search match"
-    },
-    "tui.altScreen.searchPrevious": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Select the previous search match"
-    },
-    "tui.altScreen.searchClose": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Close transcript search"
-    },
-    "tui.altScreen.top": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport to top"
-    },
-    "tui.altScreen.bottom": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Scroll viewport to bottom"
+      "description": "Page down"
     },
     "app.interrupt": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Cancel or abort"
+      "description": "Interrupt the current run"
     },
     "app.clear": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Clear editor"
+      "description": "Clear / start a new session"
     },
     "app.exit": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Exit when editor is empty"
+      "description": "Exit pir"
     },
     "app.suspend": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Suspend to background"
+      "description": "Suspend pir"
     },
     "app.thinking.cycle": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Cycle thinking level"
+      "description": "Cycle the thinking level"
+    },
+    "app.thinking.toggle": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Toggle thinking display"
+    },
+    "app.thinking.select": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Open the thinking-level selector"
     },
     "app.thinking.save": {
       "$ref": "#/$defs/KeybindingValue",
@@ -222,51 +174,47 @@
     },
     "app.model.cycleForward": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Cycle to next model"
+      "description": "Cycle to the next model"
     },
     "app.model.cycleBackward": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Cycle to previous model"
+      "description": "Cycle to the previous model"
     },
     "app.model.select": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Open model selector"
+      "description": "Select model (opens selector UI)"
     },
     "app.tools.expand": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle tool output"
+      "description": "Expand tool output"
     },
     "app.tools.output": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Page the last finished tool call's output"
-    },
-    "app.thinking.toggle": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle thinking blocks"
-    },
-    "app.session.toggleNamedFilter": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle named session filter"
-    },
-    "app.editor.external": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Open external editor"
-    },
-    "app.message.copy": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Copy selection or last assistant message"
+      "description": "Page the last finished tool output"
     },
     "app.message.followUp": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Queue follow-up message"
+      "description": "Queue the input as a follow-up"
     },
     "app.message.dequeue": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Restore queued messages"
     },
+    "app.message.copy": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Copy last assistant message"
+    },
     "app.clipboard.pasteImage": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Paste files on macOS, images, or text from clipboard"
+      "description": "Paste image from the clipboard"
+    },
+    "app.editor.external": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Open the external editor"
+    },
+    "app.view.agentCycle": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Cycle the transcript between the main agent and subagents"
     },
     "app.session.new": {
       "$ref": "#/$defs/KeybindingValue",
@@ -274,39 +222,35 @@
     },
     "app.session.tree": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Open session tree"
+      "description": "Open the session tree"
     },
     "app.session.fork": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Fork current session"
+      "description": "Fork from a message"
     },
     "app.session.resume": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Resume a session"
+      "description": "Resume another session"
     },
-    "app.tree.foldOrUp": {
+    "app.session.nextTab": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Fold tree branch or move up"
+      "description": "Next session tab"
     },
-    "app.tree.unfoldOrDown": {
+    "app.session.prevTab": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Unfold tree branch or move down"
+      "description": "Previous session tab"
     },
-    "app.tree.editLabel": {
+    "app.session.toggleNamedFilter": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Edit tree label"
-    },
-    "app.tree.toggleLabelTimestamp": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle tree label timestamps"
+      "description": "Toggle the named-session filter"
     },
     "app.session.togglePath": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle session path display"
+      "description": "Toggle the session path column"
     },
     "app.session.toggleSort": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle session sort mode"
+      "description": "Toggle session sort order"
     },
     "app.session.rename": {
       "$ref": "#/$defs/KeybindingValue",
@@ -318,7 +262,7 @@
     },
     "app.session.deleteNoninvasive": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Delete session when query is empty"
+      "description": "Delete session without confirmation"
     },
     "app.models.save": {
       "$ref": "#/$defs/KeybindingValue",
@@ -334,7 +278,7 @@
     },
     "app.models.toggleProvider": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle all models for provider"
+      "description": "Toggle all models for a provider"
     },
     "app.models.reorderUp": {
       "$ref": "#/$defs/KeybindingValue",
@@ -343,6 +287,22 @@
     "app.models.reorderDown": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Move model down in order"
+    },
+    "app.tree.editLabel": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Edit tree label"
+    },
+    "app.tree.toggleLabelTimestamp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Toggle tree label timestamps"
+    },
+    "app.tree.foldOrUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fold tree branch or move up"
+    },
+    "app.tree.unfoldOrDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Unfold tree branch or move down"
     },
     "app.tree.filter.default": {
       "$ref": "#/$defs/KeybindingValue",
@@ -371,6 +331,66 @@
     "app.tree.filter.cycleBackward": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Tree filter: cycle backward"
+    },
+    "tui.altScreen.pageUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen page up"
+    },
+    "tui.altScreen.pageDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen page down"
+    },
+    "tui.altScreen.halfPageUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen half page up"
+    },
+    "tui.altScreen.halfPageDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen half page down"
+    },
+    "tui.altScreen.lineUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen line up"
+    },
+    "tui.altScreen.lineDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen line down"
+    },
+    "tui.altScreen.previousPrompt": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Jump to the previous semantic prompt"
+    },
+    "tui.altScreen.nextPrompt": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Jump to the next semantic prompt"
+    },
+    "tui.altScreen.search": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Search the primary scroll view"
+    },
+    "tui.altScreen.searchNext": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Next search match"
+    },
+    "tui.altScreen.searchPrevious": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Previous search match"
+    },
+    "tui.altScreen.searchClose": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Close the search box"
+    },
+    "tui.altScreen.top": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen jump to top"
+    },
+    "tui.altScreen.bottom": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Fullscreen jump to bottom"
+    },
+    "tui.input.copy": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Copy editor selection (unsupported in pir)"
     }
   },
   "additionalProperties": {
@@ -381,15 +401,15 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^(?!.*(?:ctrl\\+.*ctrl\\+|shift\\+.*shift\\+|alt\\+.*alt\\+|super\\+.*super\\+))(?:(?:ctrl|shift|alt|super)\\+){0,4}(?:[a-z0-9]|escape|esc|enter|return|tab|space|backspace|delete|insert|clear|home|end|pageUp|pageDown|up|down|left|right|f1|f2|f3|f4|f5|f6|f7|f8|f9|f10|f11|f12|`|-|=|\\[|\\]|\\\\|;|'|,|\\.|/|!|@|#|\\$|%|\\^|&|\\*|\\(|\\)|_|\\+|\\||~|\\{|\\}|:|<|>|\\?)$",
-          "description": "Key identifier with optional ctrl, shift, alt, or super modifiers."
+          "pattern": "^(?!.*(?:[cC][tT][rR][lL]|[cC][oO][nN][tT][rR][oO][lL])\\+.*(?:[cC][tT][rR][lL]|[cC][oO][nN][tT][rR][oO][lL])\\+)(?!.*(?:[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT])\\+.*(?:[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT])\\+)(?!.*(?:[sS][hH][iI][fF][tT])\\+.*(?:[sS][hH][iI][fF][tT])\\+)(?!.*(?:[sS][uU][pP][eE][rR]|[cC][mM][dD]|[cC][oO][mM][mM][aA][nN][dD]|[wW][iI][nN])\\+.*(?:[sS][uU][pP][eE][rR]|[cC][mM][dD]|[cC][oO][mM][mM][aA][nN][dD]|[wW][iI][nN])\\+)(?:(?:[cC][oO][nN][tT][rR][oO][lL]|[cC][oO][mM][mM][aA][nN][dD]|[cC][tT][rR][lL]|[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT]|[sS][hH][iI][fF][tT]|[sS][uU][pP][eE][rR]|[cC][mM][dD]|[wW][iI][nN])\\+){0,4}(?:[eE][nN][tT][eE][rR]|[rR][eE][tT][uU][rR][nN]|[eE][sS][cC]|[eE][sS][cC][aA][pP][eE]|[tT][aA][bB]|[bB][aA][cC][kK][tT][aA][bB]|[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[dD][eE][lL]|[iI][nN][sS][eE][rR][tT]|[iI][nN][sS]|[uU][pP]|[dD][oO][wW][nN]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[hH][oO][mM][eE]|[eE][nN][dD]|[pP][aA][gG][eE][uU][pP]|[pP][gG][uU][pP]|[pP][aA][gG][eE][dD][oO][wW][nN]|[pP][gG][dD][nN]|[sS][pP][aA][cC][eE]|[fF](?:[1-9]|1[0-2])|\\+\\+|\\+|[^+])$",
+          "description": "Key identifier: optional ctrl/control, alt/meta/opt, shift, or super/cmd/command/win modifiers followed by a named key, f1-f12, a single character, or a literal +."
         },
         {
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^(?!.*(?:ctrl\\+.*ctrl\\+|shift\\+.*shift\\+|alt\\+.*alt\\+|super\\+.*super\\+))(?:(?:ctrl|shift|alt|super)\\+){0,4}(?:[a-z0-9]|escape|esc|enter|return|tab|space|backspace|delete|insert|clear|home|end|pageUp|pageDown|up|down|left|right|f1|f2|f3|f4|f5|f6|f7|f8|f9|f10|f11|f12|`|-|=|\\[|\\]|\\\\|;|'|,|\\.|/|!|@|#|\\$|%|\\^|&|\\*|\\(|\\)|_|\\+|\\||~|\\{|\\}|:|<|>|\\?)$",
-            "description": "Key identifier with optional ctrl, shift, alt, or super modifiers."
+            "pattern": "^(?!.*(?:[cC][tT][rR][lL]|[cC][oO][nN][tT][rR][oO][lL])\\+.*(?:[cC][tT][rR][lL]|[cC][oO][nN][tT][rR][oO][lL])\\+)(?!.*(?:[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT])\\+.*(?:[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT])\\+)(?!.*(?:[sS][hH][iI][fF][tT])\\+.*(?:[sS][hH][iI][fF][tT])\\+)(?!.*(?:[sS][uU][pP][eE][rR]|[cC][mM][dD]|[cC][oO][mM][mM][aA][nN][dD]|[wW][iI][nN])\\+.*(?:[sS][uU][pP][eE][rR]|[cC][mM][dD]|[cC][oO][mM][mM][aA][nN][dD]|[wW][iI][nN])\\+)(?:(?:[cC][oO][nN][tT][rR][oO][lL]|[cC][oO][mM][mM][aA][nN][dD]|[cC][tT][rR][lL]|[aA][lL][tT]|[mM][eE][tT][aA]|[oO][pP][tT]|[sS][hH][iI][fF][tT]|[sS][uU][pP][eE][rR]|[cC][mM][dD]|[wW][iI][nN])\\+){0,4}(?:[eE][nN][tT][eE][rR]|[rR][eE][tT][uU][rR][nN]|[eE][sS][cC]|[eE][sS][cC][aA][pP][eE]|[tT][aA][bB]|[bB][aA][cC][kK][tT][aA][bB]|[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[dD][eE][lL]|[iI][nN][sS][eE][rR][tT]|[iI][nN][sS]|[uU][pP]|[dD][oO][wW][nN]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[hH][oO][mM][eE]|[eE][nN][dD]|[pP][aA][gG][eE][uU][pP]|[pP][gG][uU][pP]|[pP][aA][gG][eE][dD][oO][wW][nN]|[pP][gG][dD][nN]|[sS][pP][aA][cC][eE]|[fF](?:[1-9]|1[0-2])|\\+\\+|\\+|[^+])$",
+            "description": "Key identifier: optional ctrl/control, alt/meta/opt, shift, or super/cmd/command/win modifiers followed by a named key, f1-f12, a single character, or a literal +."
           }
         }
       ]

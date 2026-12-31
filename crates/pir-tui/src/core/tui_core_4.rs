@@ -14,8 +14,16 @@ impl TuiCore {
     /// screen row past the painted frame maps to `None` instead of wrapping
     /// into the dock.
     pub(crate) fn publish_follow_layout(&mut self, frame_len: usize) {
+        // Same geometry definition the scrolled path and the scroll math use
+        // (`core::scroll_math::viewport_geometry`), so the mouse mapping can
+        // never anchor the dock on a different row than the painter did.
+        let geometry = crate::core::scroll_math::viewport_geometry(
+            frame_len,
+            self.dock_height,
+            self.rows().max(1),
+        );
         let dock = self.dock_height.min(frame_len);
-        let transcript_end = frame_len.saturating_sub(dock);
+        let transcript_end = geometry.transcript_end;
         let window_start = self.last_window_start.min(transcript_end);
         self.painted_layout = PaintedLayout {
             windowed: false,
@@ -60,7 +68,7 @@ impl TuiCore {
         // (`viewport_geometry`): the offset is already compensated for this
         // frame, so only the bounds clamp is left.
         let geometry =
-            crate::altscreen_search::viewport_geometry(new_lines.len(), self.dock_height, height);
+            crate::core::scroll_math::viewport_geometry(new_lines.len(), self.dock_height, height);
         let transcript_end = geometry.transcript_end;
         let viewport_h = geometry.viewport_height;
         let max = geometry.max_offset;
@@ -94,13 +102,13 @@ impl TuiCore {
         //    paints only the visible rows (`crop(line, 0, visibleRows)`),
         //    where the window end is the box's clip bottom.
         for index in 0..dock_start {
-            let Some(metadata) = crate::terminal_image::get_kitty_image_metadata(&painted[index])
+            let Some(metadata) = crate::core::kitty::get_kitty_image_metadata(&painted[index])
             else {
                 continue;
             };
             let visible_rows = metadata.rows.min(dock_start - index);
             if visible_rows < metadata.rows {
-                painted[index] = crate::terminal_image::crop_kitty_image_line(
+                painted[index] = crate::core::kitty::crop_kitty_image_line(
                     &painted[index],
                     0,
                     visible_rows as i64,
@@ -114,20 +122,20 @@ impl TuiCore {
         //    the transcript row painted at the window top (the window is
         //    bottom-anchored like upstream's follow-end scrollTop).
         if start > 0 {
-            let min_row = start.saturating_sub(crate::terminal_image::get_max_kitty_image_rows());
+            let min_row = start.saturating_sub(crate::core::kitty::get_max_kitty_image_rows());
             for image_row in (min_row..start).rev() {
                 let image_line = &new_lines[image_row];
-                if !crate::terminal_image::is_image_line(image_line) {
+                if !crate::core::kitty::is_image_line(image_line) {
                     continue;
                 }
-                let Some(metadata) = crate::terminal_image::get_kitty_image_metadata(image_line)
+                let Some(metadata) = crate::core::kitty::get_kitty_image_metadata(image_line)
                 else {
                     continue;
                 };
                 let hidden_rows = start - image_row;
                 if hidden_rows < metadata.rows {
                     let visible_rows = dock_start.min(metadata.rows - hidden_rows);
-                    painted[0] = crate::terminal_image::crop_kitty_image_line(
+                    painted[0] = crate::core::kitty::crop_kitty_image_line(
                         image_line,
                         hidden_rows as i64,
                         visible_rows as i64,
@@ -228,7 +236,18 @@ impl TuiCore {
             }
             Self::count_reset_rows(painted.len() as u64);
             let mut out = String::new();
-            if std::mem::take(&mut self.force_clear) {
+            let forced_clear = std::mem::take(&mut self.force_clear);
+            // A geometry change (width/height) or an explicit invalidate
+            // re-anchors the surface: the terminal's own content is not
+            // addressable under the new geometry, so keep the upstream
+            // clear. A PURE row-count change (the streaming window growing
+            // one row at a time) does not: the paint below rewrites the
+            // whole viewport from home and blanks the rows under it, which
+            // ends in the same state as the clear without the visible
+            // full-screen flash (measured 13 `2J` flashes in a 25 tok/s
+            // turn — one per row the answer grew).
+            let geometry_changed = self.previous_width != width || self.previous_height != height;
+            if forced_clear {
                 // Same rule as the main path's clearing full render: a
                 // windowed (tail-only) surface has no rows above the band to
                 // re-emit, so it keeps the screen clear only (PIR-TUI-027).
@@ -238,10 +257,14 @@ impl TuiCore {
                     "\x1b[2J\x1b[H"
                 });
             }
-            // `scrolled_full_output` starts with `2J` + home itself; the
-            // writer-drop keyframe flag needs no extra bytes here.
             self.force_screen_clear = false;
-            out.push_str(&scrolled_full_output(&painted));
+            if forced_clear || geometry_changed {
+                // `scrolled_full_output` starts with `2J` + home itself; the
+                // writer-drop keyframe flag needs no extra bytes here.
+                out.push_str(&scrolled_full_output(&painted));
+            } else {
+                out.push_str(&scrolled_repaint_output(&painted, height));
+            }
             moved = self.append_cursor_sync(&mut out, from_row, total, 0, true);
             self.terminal.write_owned(out);
             // Park the retired baseline in the recycle pool (the buffer that
@@ -270,6 +293,25 @@ impl TuiCore {
     /// clamp so a key/paste/mouse event is painted on the next loop pass
     /// instead of waiting out the remainder of the frame budget.
     pub fn frame_due_at(&self, now: Instant, input_priority: bool) -> bool {
+        self.frame_due_within(now, input_priority, self.min_frame)
+    }
+
+    /// Whether a frame may start at `now`, against an explicit minimum
+    /// interval instead of the input clamp.
+    ///
+    /// The event loop runs a slower STREAMING cadence (30 fps) than the
+    /// 16 ms input clamp: a provider that emits a token every few ms used
+    /// to paint one frame per drained delta burst (60 fps), rebuilding the
+    /// whole frame model that often while a multi-token delta paints the
+    /// same visible rows. Input still bypasses (typing must paint now), and
+    /// the cadence drops back to [`TuiCore::min_frame_interval`] the moment
+    /// the stream settles.
+    pub fn frame_due_within(
+        &self,
+        now: Instant,
+        input_priority: bool,
+        min_frame: Duration,
+    ) -> bool {
         if input_priority {
             return true;
         }
@@ -278,18 +320,24 @@ impl TuiCore {
                 .last_render
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ) >= self.min_frame
+        ) >= min_frame
     }
 
     /// The earliest instant at which the next non-input frame is due. The
     /// event loop clamps its poll timeout to this so a dirty final frame is
     /// never left unpainted just because no further event arrives.
     pub fn next_frame_deadline(&self) -> Instant {
+        self.next_frame_deadline_within(self.min_frame)
+    }
+
+    /// [`TuiCore::next_frame_deadline`] against an explicit minimum interval
+    /// (the event loop's streaming cadence while a run is in flight).
+    pub fn next_frame_deadline_within(&self, min_frame: Duration) -> Instant {
         *self
             .last_render
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            + self.min_frame
+            + min_frame
     }
 
     /// Whether the writer dropped a queued frame after the last render

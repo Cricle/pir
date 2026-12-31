@@ -21,6 +21,10 @@ anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 comrak = { version = "1.3", default-features = false }
+# The provider catalog is embedded at build time (`include_dir!` in stats.rs)
+# rather than read from `crates/pir-core/…` at runtime, so an installed or
+# packaged binary still reports real provider/model counts.
+include_dir = "0.7"
 mime_guess = "2"
 # The protocol version is read from the crate that defines it, so the site
 # cannot advertise a number the binary does not implement.

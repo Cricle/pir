@@ -176,6 +176,23 @@ impl Drop for AssistantMessageEventStream {
     }
 }
 
+/// Register a parked waiter, once per distinct task.
+///
+/// A consumer that is polled to `Pending` repeatedly — a per-delta pump, a
+/// `select!` arm woken by a heartbeat, a timeout tick — would otherwise append
+/// one waker per poll, while only one waker is popped per enqueued event. The
+/// list would then grow for the life of the stream (unbounded memory, O(n)
+/// wake cost). `Waker::will_wake` identifies a re-registration of the same
+/// waiter (the usual executor clone shares the raw data pointer), so repeated
+/// polls re-use their slot; DISTINCT tasks still get their own entry and one
+/// wake per task is enough, because waking a task polls every future it holds.
+fn register_waiter(waiting: &mut VecDeque<Waker>, waker: &Waker) {
+    if waiting.iter().any(|registered| registered.will_wake(waker)) {
+        return;
+    }
+    waiting.push_back(waker.clone());
+}
+
 #[derive(Debug)]
 struct Inner {
     /// Bounded event queue. Every queued non-terminal event owns a full
@@ -190,12 +207,14 @@ struct Inner {
     /// Maximum number of events the queue may hold before producers park.
     capacity: usize,
     /// Consumers parked in `poll_next` / `result` / `drain_and_result`,
-    /// woken one per pushed event (and all on termination).
+    /// woken one per pushed event (and all on termination). Duplicate
+    /// registrations from the same waiter are dropped (see [`register_waiter`]),
+    /// so the list stays bounded by the number of distinct parked consumers.
     event_waiting: VecDeque<Waker>,
     /// Producers parked in `push_await` waiting for queue space, woken one
     /// per popped event (all on termination, after which parked pushes return
     /// `true` as no-ops, and all when the last consumer handle drops, after
-    /// which they return `false`).
+    /// which they return `false`). Deduped like `event_waiting`.
     space_waiting: VecDeque<Waker>,
     done: bool,
     /// `true` once the last consumer handle was dropped. Parked producers
@@ -452,7 +471,7 @@ impl AssistantMessageEventStream {
                 waited = true;
                 inner.push_waits = inner.push_waits.saturating_add(1);
             }
-            inner.space_waiting.push_back(cx.waker().clone());
+            register_waiter(&mut inner.space_waiting, cx.waker());
             Poll::Pending
         })
         .await
@@ -550,7 +569,7 @@ impl AssistantMessageEventStream {
             if inner.done {
                 return Poll::Ready(inner.final_result.clone().flatten());
             }
-            inner.event_waiting.push_back(cx.waker().clone());
+            register_waiter(&mut inner.event_waiting, cx.waker());
             Poll::Pending
         })
         .await
@@ -653,7 +672,7 @@ impl futures_util::Stream for AssistantMessageEventStream {
         if inner.done {
             return Poll::Ready(None);
         }
-        inner.event_waiting.push_back(cx.waker().clone());
+        register_waiter(&mut inner.event_waiting, cx.waker());
         Poll::Pending
     }
 }
@@ -668,5 +687,114 @@ impl AssistantMessageEventStream {
     /// Create an `Error` terminal event.
     pub fn error_event(reason: ErrorReason, error: AssistantMessage) -> AssistantMessageEvent {
         AssistantMessageEvent::Error { reason, error }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    use futures_util::Stream as _;
+
+    use super::*;
+
+    /// A distinct (per-instance) waker source: `Waker::from(Arc<…>)` gives every
+    /// handle its own raw data pointer, so two of them are never `will_wake`.
+    struct NoopWake;
+
+    // `Waker::noop()` returns ONE shared waker; this test needs a distinct raw
+    // data pointer per instance to exercise `will_wake`, so the manual no-op
+    // impl is deliberate.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    fn distinct_waker() -> Waker {
+        Waker::from(Arc::new(NoopWake))
+    }
+
+    /// Polled-to-pending 1000 times, a consumer must re-use its waiter slot
+    /// instead of appending a waker per poll (the queue pops one waker per
+    /// enqueued event, so duplicates would accumulate for the life of the
+    /// stream).
+    #[test]
+    fn repeated_pending_next_polls_keep_the_waiter_list_bounded() {
+        let mut stream = AssistantMessageEventStream::new();
+        let waker = distinct_waker();
+        for _ in 0..1000 {
+            // A fresh clone per poll, exactly what `cx.waker().clone()` does.
+            let registered = waker.clone();
+            let mut cx = Context::from_waker(&registered);
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        }
+        let waiters = stream.lock().event_waiting.len();
+        assert!(
+            waiters <= 1,
+            "1000 pending polls registered {waiters} waiters; expected 1"
+        );
+    }
+
+    /// `result()` / `drain_and_result()` take the same registration path.
+    #[test]
+    fn repeated_pending_result_polls_keep_the_waiter_list_bounded() {
+        let stream = AssistantMessageEventStream::new();
+        let waker = distinct_waker();
+        {
+            let mut pending = std::pin::pin!(stream.result());
+            for _ in 0..1000 {
+                let registered = waker.clone();
+                let mut cx = Context::from_waker(&registered);
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        let waiters = stream.lock().event_waiting.len();
+        assert!(
+            waiters <= 1,
+            "1000 pending result polls registered {waiters} waiters; expected 1"
+        );
+    }
+
+    /// Deduping is by waker identity, not "keep only the newest": two distinct
+    /// consumers must both stay registered.
+    #[test]
+    fn distinct_waiters_each_get_a_slot() {
+        let mut stream = AssistantMessageEventStream::new();
+        let first = distinct_waker();
+        let second = distinct_waker();
+        for waker in [&first, &second] {
+            let mut cx = Context::from_waker(waker);
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        }
+        assert_eq!(stream.lock().event_waiting.len(), 2);
+    }
+
+    /// The re-registration path must not lose a wake: one enqueued event still
+    /// wakes the (single, deduped) consumer exactly once and it sees the event.
+    #[tokio::test]
+    async fn a_deduped_waiter_still_observes_pushed_events() {
+        let mut stream = AssistantMessageEventStream::new();
+        // Park `next()` many times to build up the duplicate registrations the
+        // old code would have kept, then push one event.
+        {
+            let waker = distinct_waker();
+            for _ in 0..50 {
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            }
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "d".into(),
+            partial: Arc::new(AssistantMessage::default()),
+        });
+        let event = futures_util::StreamExt::next(&mut stream).await;
+        assert!(matches!(
+            event,
+            Some(AssistantMessageEvent::TextDelta { .. })
+        ));
     }
 }

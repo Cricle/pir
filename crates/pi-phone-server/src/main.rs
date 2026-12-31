@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -8,6 +8,10 @@ use pir_phone_server::config::Config;
 use pir_phone_server::http;
 use pir_phone_server::state::AppState;
 use pir_phone_server::store::Store;
+
+/// Default `serve --listen`: all IPv4 interfaces, so a phone on the same
+/// network can reach the relay without extra flags.
+const DEFAULT_LISTEN: &str = "0.0.0.0:9989";
 
 #[derive(Parser)]
 #[command(
@@ -39,7 +43,7 @@ enum Command {
     },
     /// Run the HTTP/WebSocket server.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8787")]
+        #[arg(long, default_value = DEFAULT_LISTEN)]
         listen: SocketAddr,
         #[arg(long)]
         public_url: Option<String>,
@@ -216,12 +220,28 @@ async fn serve(
     let config = Config::load(data_dir, listen, public_url, allowed_origins)?;
     let state = AppState::new(config, store);
     let listener = tokio::net::TcpListener::bind(state.config.listen).await?;
-    tracing::info!(
-        "pir-phone-server listening on http://{}",
-        listener.local_addr()?
-    );
+    let bound = listener.local_addr()?;
+    tracing::info!("pir-phone-server listening on {bound}");
+    if bound.ip().is_unspecified() {
+        let port = bound.port();
+        tracing::info!("reachable at http://127.0.0.1:{port}");
+        if let Some(ip) = lan_ipv4() {
+            tracing::info!("reachable at http://{ip}:{port}");
+        }
+    }
     http::serve_with_shutdown(listener, state, shutdown_signal()).await?;
     Ok(())
+}
+
+/// Best-effort LAN IPv4 address: binding and `connect`ing a UDP socket only
+/// selects the default route; no packet is sent.
+fn lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }
 
 async fn shutdown_signal() {
@@ -246,4 +266,34 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse_serve_listen(args: &[&str]) -> SocketAddr {
+        let cli = Cli::try_parse_from(args).expect("CLI should parse");
+        match cli.command {
+            Command::Serve { listen, .. } => listen,
+            _ => panic!("expected the serve subcommand"),
+        }
+    }
+
+    #[test]
+    fn serve_defaults_to_all_interfaces_9989() {
+        assert_eq!(
+            parse_serve_listen(&["pir-phone-server", "serve"]),
+            SocketAddr::from(([0, 0, 0, 0], 9989))
+        );
+    }
+
+    #[test]
+    fn explicit_listen_overrides_the_default() {
+        assert_eq!(
+            parse_serve_listen(&["pir-phone-server", "serve", "--listen", "127.0.0.1:9999"]),
+            SocketAddr::from(([127, 0, 0, 1], 9999))
+        );
+    }
 }

@@ -33,15 +33,32 @@ impl SessionManager {
         max_bytes: usize,
         max_entries: usize,
     ) -> crate::Result<Self> {
+        Self::open_paged_with(path, max_bytes, max_entries, None)
+    }
+
+    /// [`Self::open_paged`] with an explicit storage directory (the paged twin
+    /// of [`Self::open_with`]): `session_dir` replaces the storage directory
+    /// the manager's later writes use (fork/branch/new-session), `None` keeps
+    /// the historical default (the opened file's parent). A host that was
+    /// given a custom `--session-dir` must pass it here, or an entry-based
+    /// fork of a resumed session lands in the header cwd's global store
+    /// instead of the requested directory.
+    #[cfg(feature = "session")]
+    pub fn open_paged_with(
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+        max_entries: usize,
+        session_dir: Option<&Path>,
+    ) -> crate::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let page = tail_page::SessionTailPage::open(&path, max_bytes, max_entries)?;
         let Some(page) = page else {
-            return Self::open(&path);
+            return Self::open_with(&path, session_dir, None);
         };
         let stats = page.stats();
         if stats.whole_file {
             // The page covers the file: the normal open is identical.
-            return Self::open(&path);
+            return Self::open_with(&path, session_dir, None);
         }
         // The PAGED open deliberately skips the full loader, which is also
         // where a torn trailing line is repaired (upstream appends the missing
@@ -54,14 +71,8 @@ impl SessionManager {
         let cwd = std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_owned());
-        let mut manager = Self::new(
-            &cwd,
-            path.parent().unwrap_or(Path::new(".")),
-            None,
-            true,
-            None,
-            None,
-        )?;
+        let store_dir = session_dir.unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")));
+        let mut manager = Self::new(&cwd, store_dir, None, true, None, None)?;
         // The header comes from the FILE'S first line (a bounded probe), not
         // from the page: a tail page of a huge session does not contain it, and
         // loading a header-less entry list would make `load_entries` fall back
@@ -101,7 +112,11 @@ impl SessionManager {
                 .unwrap_or_else(|_| page.file_len()),
             parsed_entries: stats.parsed_entries,
         });
-        manager.unparsed_raw_lines = page.unparsed_lines().to_vec();
+        manager.unparsed_raw_lines = page
+            .unparsed_lines()
+            .iter()
+            .map(|line| Arc::<str>::from(line.as_str()))
+            .collect();
         // The full loader warns per skipped line with its line number; a tail
         // page does not know the absolute line numbers of its window, so the
         // paged open at least names the count and the first skipped row
@@ -251,7 +266,11 @@ impl SessionManager {
         }
         entries.extend(page.entries().iter().cloned());
         self.file_entries = entries;
-        self.unparsed_raw_lines = page.unparsed_lines().to_vec();
+        self.unparsed_raw_lines = page
+            .unparsed_lines()
+            .iter()
+            .map(|line| Arc::<str>::from(line.as_str()))
+            .collect();
         self.paged = Some(PagedWindow {
             page_start: page.page_start(),
             file_bytes: std::fs::metadata(&path)
@@ -296,11 +315,47 @@ impl SessionManager {
     where
         F: FnMut(FileEntry),
     {
+        let mut visited = 0usize;
+        self.walk_prefix(&mut |entry| {
+            visited += 1;
+            callback(entry);
+            std::ops::ControlFlow::<(), ()>::Continue(())
+        })?;
+        Ok(visited)
+    }
+
+    /// Early-exit twin of [`Self::for_each_prefix_entry`]: `visit` returns
+    /// `ControlFlow::Break(value)` to stop the walk at the first match and
+    /// `Continue(())` to keep streaming. A `Break` returns immediately — the
+    /// rest of the prefix is never read or parsed — which is what a
+    /// first-match read (the tab title's first user text) needs: a 100 MB
+    /// prefix used to be parsed to its end for a value its first message
+    /// already answered.
+    ///
+    /// Same bounded streaming (one read buffer plus the longest pending
+    /// line), same skip-unparseable-lines tolerance and the same resident
+    /// anchor handling as [`Self::for_each_prefix_entry`]. A non-paged
+    /// manager has no prefix, so this returns `Ok(None)`.
+    #[cfg(feature = "session")]
+    pub fn find_prefix_entry<T, F>(&self, mut visit: F) -> crate::Result<Option<T>>
+    where
+        F: FnMut(FileEntry) -> std::ops::ControlFlow<T>,
+    {
+        self.walk_prefix(&mut visit)
+    }
+
+    /// The one streaming reader behind both prefix walks: bounded memory,
+    /// entries in file order, `Break` ends the walk and returns its value.
+    #[cfg(feature = "session")]
+    fn walk_prefix<T>(
+        &self,
+        callback: &mut impl FnMut(FileEntry) -> std::ops::ControlFlow<T>,
+    ) -> crate::Result<Option<T>> {
         let Some(paged) = self.paged.as_ref() else {
-            return Ok(0);
+            return Ok(None);
         };
         let Some(path) = self.session_file.as_ref() else {
-            return Ok(0);
+            return Ok(None);
         };
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
@@ -317,7 +372,6 @@ impl SessionManager {
         // read appends are searched for the next newline.
         let mut scanned = 0usize;
         let mut header_version: Option<u32> = None;
-        let mut visited = 0usize;
         let mut consumed = 0u64;
         // PIR-SDK-024: the pinned compaction checkpoint is resident although
         // its line lies before `page_start`; skip it here so a prefix walk plus
@@ -353,8 +407,10 @@ impl SessionManager {
                     }
                     // The anchor stays resident; skip its prefix copy.
                     if resident_anchor_id.is_none() || entry.id() != resident_anchor_id {
-                        visited += 1;
-                        callback(entry);
+                        self.prefix_entries_visited.fetch_add(1, Ordering::Relaxed);
+                        if let std::ops::ControlFlow::Break(value) = callback(entry) {
+                            return Ok(Some(value));
+                        }
                     }
                 }
                 line_start = end + 1;
@@ -369,7 +425,7 @@ impl SessionManager {
                 );
             }
         }
-        Ok(visited)
+        Ok(None)
     }
 
     /// Byte cursor of the oldest RESIDENT entry (the paged window's start):
@@ -497,6 +553,16 @@ impl SessionManager {
             self.paged = None;
             return Ok(());
         };
+        // A missing file is NOT an empty session: the loader returns an empty
+        // `LoadedSessionFile` for a nonexistent path, and widening must not
+        // replace the resident window with a fresh header (that silently
+        // dropped the in-memory transcript when the file was moved away).
+        if !path.exists() {
+            anyhow::bail!(
+                "cannot widen session: the session file is missing: {}",
+                path.display()
+            );
+        }
         let mut loaded = load_entries_from_file(&path)?;
         self.unparsed_raw_lines = std::mem::take(&mut loaded.unparsed_lines);
         let entries = loaded.into_shared_entries();

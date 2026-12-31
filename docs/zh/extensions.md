@@ -401,10 +401,40 @@ export default function (pi) {
 | `registerMode` | 添加会话模式，用 `/mode <label>` 进入。定义是数据：`prompt` 是**字符串**而不是函数（见 [`builtins.md`](builtins.md#定义自己的证据模式)） |
 | `registerMessageRenderer` / `registerEntryRenderer` / `registerMarkdownTransformer` | 自定义记录渲染 |
 | `registerProvider` / `registerVirtualModel` | 添加或路由模型（见 [`providers.md`](providers.md#虚拟模型)） |
-| `registerShortcut` | 绑定快捷键 |
+| `registerShortcut` | 绑定 TUI 快捷键；键语法与共享 keymap 语法一致（见下文） |
 | `registerFlag` | 添加 CLI 参数；由 `pir --help-extensions` 列出，普通 `--help` 不会执行扩展代码 |
 | `registerMCPServer` | 添加 MCP 服务 |
 | `events.on` / `events.emit` | 仅 JS 运行时的事件总线 |
+
+### 快捷键
+
+`pi.registerShortcut(key, { handler, description })` 贡献一个全局快捷键
+（`handler` 必填，`description` 可选）。`key`
+接受与 `keybindings.json` 相同的语法——修饰键 `ctrl`/`control`、`alt`/`meta`/`opt`、
+`shift`、`super`/`cmd`/`command`/`win`（顺序任意），然后是命名键（`enter`、`esc`、
+`tab`、`backtab`、`space`、`backspace`、`delete`、`insert`、`home`、`end`、
+`pageUp`/`pgup`、`pageDown`/`pgdn`、方向键）、`f1`–`f12`、单个字符，或字面量
+`+`。修饰键与键名不区分大小写；`clear` 与重复修饰键会被警告并跳过该注册。
+chord 会被规范化一次（修饰键顺序 `ctrl+alt+shift+super+key`，别名折叠），注册
+获得稳定 id `plugin:<owner>:<canonical-key>`（`owner` 是插件路径；JS 注册用扩展
+自身的源路径）。
+
+注册规则：
+
+- 属于内置默认值的 chord 是**保留**的：插件注册会被警告并跳过，插件不能从 TUI
+  抢走 `ctrl+o` 或 `enter`。
+- 两个插件注册同一 chord 会警告；后注册者胜出（上游 `getShortcuts`），被顶替的
+  id 不再解析。
+- 派发依据是 id 而不是 chord 字符串：按键路由把实时 keymap 解析成 id，再用该 id
+  调用所属的原生或 JS 后端。因此用户重绑能移动处理器而不触碰注册。
+
+用户覆盖按普通层级叠加：同一个 id 上用户层高于内置默认，内置默认高于插件
+贡献；同一作用域内同一 chord 的冲突由更高层胜出（失败者报告为被遮蔽）。
+`settings.json` 的 `keybindings` 中以插件 id 为键的条目可重绑
+（`"plugin:<owner>:ctrl+shift+k": "f7"`），显式 `[]` 则禁用它。由于 id 内嵌
+规范化后的注册键，插件修改 `key` 会得到新 id。`/reload` 会重新执行扩展，因此注册
+被重新收集（带 generation）、重新叠加用户绑定并原子换入实时映射；`/keys` 会以
+`plugin` 来源列出插件 id，`/keys check` 报告被遮蔽的绑定。
 
 `pi.events` 与原生 Rust 事件服务是分开的：JS 发出的事件不会到达原生订阅者，
 反之亦然。

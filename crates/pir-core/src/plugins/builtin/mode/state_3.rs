@@ -68,6 +68,52 @@ impl ModeState {
         }))
     }
 
+    /// Persist `UNVERIFIED` when the run ends in a phase that never verified.
+    ///
+    /// Every non-terminal phase is "the gate did not pass": `REWORK` is the
+    /// gate asking for another turn (the host can settle there when it drops
+    /// the gate's last continuation), and `PLANNING` / `DELEGATING` / `REVIEW`
+    /// mean the run ended before the gate was even reachable — e.g. a foreman
+    /// that refused to delegate and answered directly (measured: journal
+    /// `PLANNING`, process exit 0, no report). The durable state must say so:
+    /// both exit checks (the print host's phase cell and
+    /// [`crate::foreman::unverified_exit_error`]) read the phase.
+    ///
+    /// A run paused on an approval is NOT finished — its phase must survive
+    /// the shutdown so a resume starts where it stopped, so pending approvals
+    /// opt out.
+    pub(crate) fn finalize_open_gate(&self) {
+        if !matches!(
+            self.phase(),
+            Phase::Planning | Phase::Delegating | Phase::Review | Phase::Rework
+        ) {
+            return;
+        }
+        if !self.pending_approvals().is_empty() {
+            return;
+        }
+        let ended_in = self.phase().label().to_owned();
+        self.set_phase(Phase::Unverified);
+        self.journal_append(
+            JournalEvent::Phase {
+                phase: Phase::Unverified.label().to_owned(),
+            },
+            true,
+        );
+        // The delivery report is how a headless host states the verdict in
+        // words. Give it its own reason instead of the payload-derived one:
+        // no settle payload exists at shutdown, and the phase is the precise
+        // fact. A plain `--check` run (no worker) has no report to emit and is
+        // carried by the print host's exit code + stderr notice.
+        self.emit_delivery_report(
+            &Value::Null,
+            delivery_report::Verdict::Unverified,
+            Some(format!(
+                "the run ended before the verification gate passed (phase {ended_in})"
+            )),
+        );
+    }
+
     /// Rebuild the worker/reviewer state from the session transcript (the
     /// sidecar stores the mode; the transcript is the gate journal).
     pub(crate) fn reconstruct_gate(&self, context: &PluginContext) {
@@ -305,6 +351,23 @@ impl ModeState {
         self.refresh_approval_status();
         if let Some(message) = self.resume_transition_message() {
             self.set_pending_transition(message);
+        }
+        // A resumed session with a plan still awaiting a decision should put
+        // the review surface in front of the user instead of making them
+        // remember `ctrl+shift+n`.
+        if let Some(context) = self.context() {
+            if let Some(events) = context.events_arc() {
+                if let Some(record) = self
+                    .pending_approvals()
+                    .into_iter()
+                    .find(|record| record.kind == ApprovalKind::Plan)
+                {
+                    events.emit(
+                        crate::plugins::builtin::mode::channels::PLAN_PANEL_OPEN_CHANNEL,
+                        serde_json::json!({ "id": record.id, "source": "resume" }),
+                    );
+                }
+            }
         }
     }
 
@@ -742,6 +805,7 @@ impl ModeState {
         let report = delivery_report::DeliveryReport {
             verdict,
             changed_files: collected.changed_files,
+            reported_files: collected.reported_files,
             reviewer: collected.reviewer,
             checks: collected.checks,
             worktrees: collected.worktrees,
@@ -771,5 +835,55 @@ impl ModeState {
         );
         self.notify_level(NotifyLevel::Info, &text);
         self.refresh_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// V5-001: a run that ends while the gate is open must persist UNVERIFIED.
+    /// Leaving `REWORK` made the exit checks read a truncated gate as success
+    /// (measured: journal phase REWORK, process exit 0).
+    #[test]
+    fn an_open_gate_finalizes_as_unverified() {
+        let state = ModeState::new();
+        state.set_phase_silent(Phase::Rework);
+        state.finalize_open_gate();
+        assert_eq!(state.phase(), Phase::Unverified);
+    }
+
+    /// The pass path is unchanged: a VERIFIED phase is never rewritten.
+    #[test]
+    fn a_verified_run_is_not_rewritten_by_finalize() {
+        let state = ModeState::new();
+        state.set_phase_silent(Phase::Verified);
+        state.finalize_open_gate();
+        assert_eq!(state.phase(), Phase::Verified);
+    }
+
+    /// V5-009: a run that ended before it ever delegated (PLANNING) is not
+    /// verified work. Leaving the phase made `foreman run` exit 0 with no
+    /// report.
+    #[test]
+    fn a_run_that_never_delegated_finalizes_as_unverified() {
+        let state = ModeState::new();
+        state.set_phase_silent(Phase::Planning);
+        state.finalize_open_gate();
+        assert_eq!(state.phase(), Phase::Unverified);
+    }
+
+    /// A run paused on an approval is not finished: its phase must survive so
+    /// a resume starts where it stopped.
+    #[test]
+    fn a_paused_run_keeps_its_phase() {
+        let state = ModeState::new();
+        state.set_phase_silent(Phase::Delegating);
+        state.request_approval(
+            "call-worker",
+            &serde_json::json!({ "task": "write the file" }),
+        );
+        state.finalize_open_gate();
+        assert_eq!(state.phase(), Phase::Delegating);
     }
 }

@@ -263,6 +263,20 @@ pub type TextUnitsFn = fn(&str) -> u64;
 /// upstream. This weight is for the COMPACTION decision only; the request
 /// path's conservative clamp keeps [`text_token_units`].
 pub fn text_pi_units(text: &str) -> u64 {
+    // ASCII fast path: every ASCII char is exactly one UTF-16 code unit, and
+    // ASCII chars equal bytes, so the sum is the byte length. `str::is_ascii`
+    // is word/SIMD-vectorised; the UTF-16 iterator costs ~2.8x per MB on the
+    // pure-ASCII transcripts that dominate, and this weight runs per message
+    // in every compaction cut-point/chunking estimate. Non-ASCII takes the
+    // unchanged iterator (`encode_utf16` is 2x faster than `chars()` +
+    // `len_utf16` on CJK, measured in `token_bench_breakdown`), so the
+    // returned value is identical for every input.
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
+    // Non-ASCII keeps the iterator the compiler already vectorises well
+    // (`encode_utf16` is 2x faster than `chars() + len_utf16` on CJK, measured
+    // in `token_bench_breakdown`); the sum is the same either way.
     text.encode_utf16().count() as u64
 }
 
@@ -1044,4 +1058,203 @@ pub fn should_compact_tokens(
         return false;
     }
     context_tokens > context_window.saturating_sub(reserve_tokens)
+}
+
+#[cfg(test)]
+mod depth_bench {
+    //! Measurement-only harness for the per-turn token estimators at
+    //! single-conversation depth (~1000 turns). Ignored by default; run with
+    //! `cargo test -p pir-ai-types --lib tokens::depth_bench -- --ignored --nocapture`.
+    //!
+    //! The estimator functions are pure, so this bench is the before/after
+    //! instrument for changes in this file: it builds the same message list
+    //! the depth harness generates (user + assistant tool call + tool result
+    //! per turn) and times each production entry point once per turn.
+
+    use super::*;
+    use std::time::Instant;
+
+    fn turn_messages(index: usize, filler: usize) -> Vec<Message> {
+        let user_text = format!(
+            "Turn {index}: inspect module src/module_{}.rs and explain why the assertion fails. ",
+            index % 40
+        ) + &"Walk the call chain from the entry point down to the helper; "
+            .repeat(filler / 70);
+        let assistant = serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": format!(
+                    "Reading module_{}.rs to locate the failing assertion. The total is \
+                     accumulated before the fallible step, so the expected value differs. ",
+                    index % 40) + &"I will compare the two branches. ".repeat(filler / 40)},
+                {"type": "toolCall", "id": format!("call_{index:04}"), "name": "read",
+                 "arguments": {"path": format!("src/module_{}.rs", index % 40),
+                               "offset": (index % 700) + 1, "limit": 120}},
+            ],
+            "api": "openai-completions",
+            "provider": "gjl",
+            "model": "deepseek-v4.1-flash-1017",
+            "usage": {
+                "input": 900 + index * 260, "output": 48,
+                "cacheRead": 0, "cacheWrite": 0, "reasoning": 0,
+                "totalTokens": 948 + index * 260,
+                "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0,
+                         "cacheWrite": 0.0, "total": 0.0},
+            },
+            "stopReason": "toolUse",
+            "timestamp": 1_798_300_000_000u64 + index as u64,
+        });
+        let result = serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": format!("call_{index:04}"),
+            "toolName": "read",
+            "content": [{"type": "text", "text":
+                "  1  pub fn accumulate(values: &[u64]) -> u64 {\n  2      let mut total = 0;\n"
+                    .to_string()
+                + &"     // context: the fallible conversion below can swallow a partial sum. "
+                    .repeat(filler / 80)}],
+            "isError": false,
+            "durationMs": 9,
+            "timestamp": 1_798_300_000_000u64 + index as u64,
+        });
+        let user = serde_json::json!({
+            "role": "user",
+            "content": [{"type": "text", "text": user_text}],
+            "timestamp": 1_798_300_000_000u64 + index as u64,
+        });
+        [user, assistant, result]
+            .iter()
+            .map(|value| serde_json::from_value(value.clone()).expect("message fixture"))
+            .collect()
+    }
+
+    fn transcript(turns: usize, filler: usize) -> Vec<Message> {
+        let mut messages = Vec::with_capacity(turns * 3);
+        for index in 0..turns {
+            messages.extend(turn_messages(index, filler));
+        }
+        messages
+    }
+
+    fn text_bytes(message: &Message) -> usize {
+        let blocks = match message {
+            Message::User(m) | Message::System(m) | Message::Developer(m) => &m.content,
+            Message::Assistant(m) => &m.content,
+            Message::ToolResult(m) => &m.content,
+        };
+        blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => text.text.len(),
+                ContentBlock::Thinking(thinking) => thinking.thinking.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn best_ms(mut run: impl FnMut() -> u64, reps: usize) -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..reps {
+            let started = Instant::now();
+            std::hint::black_box(run());
+            best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        best
+    }
+
+    #[test]
+    fn text_pi_units_equals_utf16_length_for_every_script() {
+        // The ASCII fast path must be invisible: pi's compaction weight is the
+        // UTF-16 code-unit count of the text for every character class.
+        for text in [
+            "",
+            "ascii only 123 !@#",
+            "汉字仮名한글",
+            "café naïve résumé",
+            "emoji 😀🧑‍🚀🎉",
+            "a\u{200d}b\u{fe0f}",
+            "𝕳𝖊𝖑𝖑𝖔 (astral)",
+        ] {
+            assert_eq!(
+                text_pi_units(text),
+                text.encode_utf16().count() as u64,
+                "{text:?}"
+            );
+        }
+        let mixed = "abc".repeat(1000) + &"汉字".repeat(500) + &"😀".repeat(100);
+        assert_eq!(text_pi_units(&mixed), mixed.encode_utf16().count() as u64);
+    }
+
+    #[test]
+    #[ignore = "measurement harness; run explicitly with --nocapture"]
+    fn token_bench_breakdown() {
+        let turns: usize = std::env::var("PIR_BENCH_TURNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1000);
+        let messages = transcript(turns, 360);
+        let transcript_bytes: usize = messages.iter().map(text_bytes).sum();
+        let prompt = "system prompt ".repeat(250);
+        let replays = 5;
+        println!(
+            "[bench] turns={turns} messages={} text_bytes={transcript_bytes}",
+            messages.len()
+        );
+
+        let floor = best_ms(
+            || estimate_request_messages_tokens_floor(&messages, Some(&prompt), None),
+            replays,
+        );
+        let conservative = best_ms(
+            || estimate_context_tokens_conservative(&messages).tokens,
+            replays,
+        );
+        let normal = best_ms(|| estimate_context_tokens(&messages).tokens, replays);
+        let pi = best_ms(
+            || estimate_context_tokens_over_pi(messages.as_slice()).tokens,
+            replays,
+        );
+        let wire = best_ms(
+            || serde_json::to_vec(&messages).expect("serialize").len() as u64,
+            replays,
+        );
+        // No-usage worst case for the usage-grounded estimators (every message
+        // walks text): strip usage from the assistant messages.
+        let stripped: Vec<Message> = messages
+            .iter()
+            .map(|message| match message {
+                Message::Assistant(assistant) => {
+                    let mut assistant = assistant.clone();
+                    assistant.usage = Usage::default();
+                    Message::Assistant(assistant)
+                }
+                other => other.clone(),
+            })
+            .collect();
+        let stripped_est = best_ms(|| estimate_context_tokens(&stripped).tokens, replays);
+
+        let ascii = "abcdefghij".repeat(transcript_bytes / 10);
+        let cjk = "汉字仮名한글".repeat(transcript_bytes / 12);
+        let pi_ascii = best_ms(|| text_pi_units(&ascii), 20);
+        let uni_ascii = best_ms(|| text_token_units(&ascii), 20);
+        let pi_cjk = best_ms(|| text_pi_units(&cjk), 20);
+        let uni_cjk = best_ms(|| text_token_units(&cjk), 20);
+
+        println!("[bench] floor_estimate            {floor:.3} ms");
+        println!("[bench] estimate_conservative     {conservative:.3} ms");
+        println!("[bench] estimate_normal           {normal:.3} ms");
+        println!("[bench] estimate_pi               {pi:.3} ms");
+        println!("[bench] estimate_no_usage         {stripped_est:.3} ms");
+        println!("[bench] wire_serialize            {wire:.3} ms");
+        println!(
+            "[bench] text_pi_units    ascii {pi_ascii:.3} ms ({} MB)",
+            ascii.len() / 1_000_000
+        );
+        println!("[bench] text_token_units ascii {uni_ascii:.3} ms");
+        println!(
+            "[bench] text_pi_units    cjk   {pi_cjk:.3} ms ({} MB)",
+            cjk.len() / 1_000_000
+        );
+        println!("[bench] text_token_units cjk   {uni_cjk:.3} ms");
+    }
 }

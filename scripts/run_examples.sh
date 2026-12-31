@@ -25,13 +25,16 @@ step() {
 
 run() {
     local example="$1"
-    local features="$2"
+    # `--no-default-features` also drops the default TLS backend, and the TLS
+    # features are mutually exclusive (both/neither are compile errors), so the
+    # examples always name one explicitly.
+    local features="$2,tls-native"
     step cargo run --example "$example" --no-default-features --features "$features"
 }
 
 check() {
     local example="$1"
-    local features="$2"
+    local features="$2,tls-native"
     step cargo check --example "$example" --no-default-features --features "$features"
 }
 
@@ -39,7 +42,7 @@ check() {
 # (the session example and the per-builtin/runtime examples are checked with
 # their own features below). Every SDK example now uses `pir::sdk::testing`,
 # so the offline test doubles live behind `sdk-testkit`.
-step cargo check --examples --no-default-features --features "sdk,sdk-testkit"
+step cargo check --examples --no-default-features --features "sdk,sdk-testkit,tls-native"
 
 # Core offline examples: `sdk` + `sdk-testkit` for the scripted provider.
 run quickstart "sdk,sdk-testkit"

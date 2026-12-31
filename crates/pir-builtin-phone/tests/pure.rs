@@ -138,7 +138,7 @@ fn resync_skips_parent_select() {
 
 #[test]
 fn envelopes_have_stable_shapes() {
-    let hello = hello_frame("id", "name", "win-x64", Some("/w"), true, 5, &[]);
+    let hello = hello_frame("id", "name", "win-x64", Some("/w"), true, 5, &[], &[]);
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["sessions"][0]["id"], PARENT_SESSION_ID);
     assert_eq!(hello["sessions"][0]["hasPendingUiRequest"], true);
@@ -151,6 +151,77 @@ fn envelopes_have_stable_shapes() {
 
     assert_eq!(session_remove_frame("x")["type"], "session-remove");
     assert_eq!(frame_for(None, json!({}))["sessionId"], PARENT_SESSION_ID);
+}
+
+#[test]
+fn hello_advertises_live_pool_sessions_after_the_parent() {
+    let catalog = json!({
+        "activeSessionId": PARENT_SESSION_ID,
+        "sessions": [
+            {
+                "id": PARENT_SESSION_ID,
+                "label": "parent",
+                "kind": "parent",
+                "cwd": "/w",
+            },
+            {
+                "id": "pool-1",
+                "label": "child",
+                "kind": "parallel",
+                "sessionId": "native-1",
+                "cwd": "/w/child",
+                "model": {"id": "m-1", "name": "Model One", "provider": "prov"},
+                "isStreaming": true,
+                "hasPendingUiRequest": true,
+                "pendingUiRequest": {"id": "ui-1", "method": "confirm"},
+                "messageCount": 3,
+                "lastActivityAt": 42,
+            },
+        ],
+    });
+    let pool = pool_session_descriptors(Some(&catalog));
+    assert_eq!(
+        pool.len(),
+        1,
+        "the catalog's parent row is not re-advertised"
+    );
+    let hello = hello_frame("id", "name", "win-x64", Some("/w"), false, 5, &[], &pool);
+    let sessions = hello["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["id"], PARENT_SESSION_ID);
+    assert_eq!(sessions[1]["id"], "pool-1");
+    assert_eq!(sessions[1]["sessionId"], "native-1");
+    assert_eq!(sessions[1]["kind"], "parallel");
+    assert_eq!(sessions[1]["cwd"], "/w/child");
+    assert_eq!(sessions[1]["model"]["id"], "m-1");
+    assert_eq!(sessions[1]["isStreaming"], true);
+    assert_eq!(sessions[1]["hasPendingUiRequest"], true);
+    assert_eq!(sessions[1]["pendingUiRequest"]["id"], "ui-1");
+    assert_eq!(sessions[1]["messageCount"], 3);
+    assert_eq!(sessions[1]["lastActivityAt"], 42);
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|row| row["id"] == PARENT_SESSION_ID)
+            .count(),
+        1,
+        "the parent row must not be duplicated"
+    );
+}
+
+#[test]
+fn pool_rows_without_an_id_are_skipped() {
+    let catalog = json!({
+        "sessions": [
+            {"kind": "parallel", "label": "malformed"},
+            {"id": "pool-1", "kind": "parallel"},
+        ],
+    });
+    let pool = pool_session_descriptors(Some(&catalog));
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0]["id"], "pool-1");
+    assert!(pool_session_descriptors(None).is_empty());
+    assert!(pool_session_descriptors(Some(&json!({}))).is_empty());
 }
 
 #[test]
@@ -199,14 +270,31 @@ fn quota_windows_are_derived_from_usage() {
 }
 
 #[test]
-fn catalog_activity_index_skips_parent() {
+fn catalog_activity_index_reads_the_host_catalog_shape() {
+    // The host catalog is `{ "sessions": [...] }` — the exact fixture
+    // `pool_session_descriptors` reads. The relay event wraps that catalog in
+    // `data`, so a reader must not expect `data.sessions` here.
     let catalog = json!({
-        "data": {"sessions": [
-            {"id": PARENT_SESSION_ID, "lastActivityAt": 1},
-            {"id": "child", "lastActivityAt": 9},
-        ]}
+        "activeSessionId": PARENT_SESSION_ID,
+        "sessions": [
+            {"id": PARENT_SESSION_ID, "kind": "parent", "lastActivityAt": 1},
+            {"id": "child", "kind": "parallel", "sessionId": "native-1", "lastActivityAt": 9},
+        ]
     });
+
     let index = catalog_activity_index(&catalog);
-    assert_eq!(index.len(), 1);
+    assert_eq!(index.len(), 1, "the parent row is never indexed");
     assert_eq!(index.get("child"), Some(&9));
+
+    // Both catalog readers accept the same real-shaped document and skip the
+    // parent the same way, so a reconnect advertises exactly what the index
+    // considers live.
+    let descriptors = pool_session_descriptors(Some(&catalog));
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0]["id"], "child");
+
+    // A relay event is not a host catalog: its rows live under `data`, and
+    // reading them as a catalog would hand back a silently empty index.
+    let relay_event = json!({"channel": "sessions", "event": "catalog", "data": catalog});
+    assert!(catalog_activity_index(&relay_event).is_empty());
 }

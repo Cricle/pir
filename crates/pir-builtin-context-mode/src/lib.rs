@@ -34,8 +34,42 @@ pub use journal::{
 
 /// Tool names owned by the context-mode builtin (the host registers the tool
 /// implementations; the names stay stable here).
-pub const CTX_BATCH_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[3];
-pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[7];
+///
+/// The shared table stays the single source, but each constant is resolved by
+/// NAME at compile time: a bare index (`CTX_TOOL_NAMES[3]`) silently re-points
+/// when a row is inserted or reordered, while [`ctx_tool_name`] fails the
+/// build if the literal is gone.
+pub const CTX_BATCH_TOOL_NAME: &str = ctx_tool_name("ctx_batch");
+pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = ctx_tool_name("ctx_fetch_and_index");
+
+/// Compile-time lookup of one tool name in [`pir_plugin_api::CTX_TOOL_NAMES`].
+const fn ctx_tool_name(expected: &str) -> &'static str {
+    let mut index = 0;
+    while index < pir_plugin_api::CTX_TOOL_NAMES.len() {
+        let candidate = pir_plugin_api::CTX_TOOL_NAMES[index];
+        if str_eq(candidate, expected) {
+            return candidate;
+        }
+        index += 1;
+    }
+    panic!("context-mode tool name is missing from CTX_TOOL_NAMES")
+}
+
+/// `const`-fn string equality (the body of [`ctx_tool_name`]).
+const fn str_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
 
 /// Every user-selectable tool name the context-mode builtin registers, in
 /// registration order.

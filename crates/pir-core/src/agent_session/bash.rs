@@ -594,6 +594,187 @@ impl Drop for ShellTreeKill {
     }
 }
 
+/// Pipe-quiet grace after the out-of-loop shell exits (or the abort kill
+/// fired): the coding-agent bash tool's `EXIT_STDIO_GRACE`
+/// (`coding_agent::tools::bash::config`, whose module is private to `tools`).
+/// Once the shell itself is gone the pipe readers must not be awaited until
+/// EOF: a descendant that inherited the stdout/stderr write ends (`python -m
+/// http.server &`, a `nohup` daemon) holds them open for its whole lifetime,
+/// so a plain read-until-EOF would keep the TUI `!` block / the RPC `bash`
+/// request pending until that process exits. The window re-arms on every
+/// captured chunk, so a still-writing descendant is drained instead of cut
+/// mid-line.
+const SHELL_EXIT_STDIO_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Absolute wall-clock cap on the post-exit pipe drain (the bash tool's
+/// `EXIT_STDIO_ABSOLUTE_CAP`). The quiet grace re-arms on every chunk, so a
+/// chatty descendant that keeps writing would otherwise keep the call alive
+/// forever; the cap bounds it and whatever was captured is returned.
+const SHELL_EXIT_STDIO_ABSOLUTE_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often the read loop wakes to poll the shell's own exit (and, once it is
+/// gone, to re-evaluate the bounded drain). The tool path wakes on the process
+/// exit itself; this path owns a plain read select, so it needs a timer — the
+/// same 50 ms granularity the bash tool's process polling accepts. It is the
+/// only timer in the loop, so it also bounds how long a quiet pipe can park
+/// the call after the shell exited.
+const SHELL_EXIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Test-only override of the two post-exit drain windows, in milliseconds.
+/// Zero means "use the production constants above"; the values are process-
+/// global because the seam has no session to hang off, which is fine for its
+/// only caller (`crates/pir-core/tests/agent_session_shell_drain.rs`, one
+/// binary whose tests all install the same shrunken windows).
+static SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SHELL_EXIT_STDIO_CAP_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: shrink the bounded-drain windows so the timing tests prove the
+/// bounded teardown (the shell's exit code survives a descendant, an abort
+/// unblocks, the capture is cut at the cap) without waiting out the production
+/// 500 ms grace / 5 s cap per case. Production never calls this: with both
+/// overrides at zero the constants above are used unchanged. The note text
+/// keeps naming the production cap — it documents the shipped policy, and the
+/// production path always runs with it.
+#[doc(hidden)]
+pub fn set_shell_exit_drain_windows_for_tests(
+    grace: std::time::Duration,
+    cap: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering;
+    SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS.store(
+        u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    SHELL_EXIT_STDIO_CAP_OVERRIDE_MS.store(
+        u64::try_from(cap.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+fn shell_exit_stdio_grace() -> std::time::Duration {
+    use std::sync::atomic::Ordering;
+    match SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS.load(Ordering::Relaxed) {
+        0 => SHELL_EXIT_STDIO_GRACE,
+        millis => std::time::Duration::from_millis(millis),
+    }
+}
+
+fn shell_exit_stdio_absolute_cap() -> std::time::Duration {
+    use std::sync::atomic::Ordering;
+    match SHELL_EXIT_STDIO_CAP_OVERRIDE_MS.load(Ordering::Relaxed) {
+        0 => SHELL_EXIT_STDIO_ABSOLUTE_CAP,
+        millis => std::time::Duration::from_millis(millis),
+    }
+}
+
+/// Test seam: [`run_shell_command`] is private to this module and the only
+/// caller of the moved regression tests is the crate's integration suite
+/// (`crates/pir-core/tests/agent_session_shell_drain.rs`), which never links
+/// the crate with `cfg(test)`; `#[doc(hidden)] pub` is the in-repo seam
+/// convention.
+#[doc(hidden)]
+pub async fn run_shell_command_for_tests(
+    command: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    abort: Option<AbortSignal>,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> BashResult {
+    run_shell_command(command, cwd, agent_dir, abort, on_chunk).await
+}
+
+/// Test seam for [`back_to_utf8_boundary`]; same rationale as
+/// [`run_shell_command_for_tests`].
+#[doc(hidden)]
+pub fn back_to_utf8_boundary_for_tests(tail: &[u8], excess: usize) -> usize {
+    back_to_utf8_boundary(tail, excess)
+}
+
+/// The note appended when the absolute drain cap (not a quiet pipe) ended the
+/// capture. Same vocabulary as the bash tool's timeout line
+/// (`format_command_timed_out`): "the shell exited …, but background
+/// processes it started kept writing output". Deliberately NOT an error: the
+/// shell ran and exited on its own terms; a descendant outliving it is normal
+/// `&` semantics, and only the capture is incomplete.
+fn background_drain_note(
+    exit_code: Option<i32>,
+    shell_ran_for: Option<std::time::Duration>,
+) -> String {
+    let shell = match (exit_code, shell_ran_for) {
+        (Some(code), Some(ran)) => format!(
+            "The shell exited with code {code} after {:.1} seconds",
+            ran.as_secs_f64()
+        ),
+        (None, Some(ran)) => format!("The shell exited after {:.1} seconds", ran.as_secs_f64()),
+        (Some(code), None) => format!("The shell exited with code {code}"),
+        (None, None) => "The shell exited".to_owned(),
+    };
+    format!(
+        "{shell}, but background processes it started kept writing output; the captured output stops after {} seconds.",
+        SHELL_EXIT_STDIO_ABSOLUTE_CAP.as_secs()
+    )
+}
+
+/// Wait for the shell child to be reaped while observing the abort signal.
+///
+/// The caller can reach the teardown with the shell still running — its pipes
+/// closed themselves (`exec 1>&- 2>&-; sleep …`) or the pipeline ended — so
+/// this wait is the last place `abort_bash` must still be able to cancel the
+/// call: the abort kills the tree and the shell, then the reaping wait runs
+/// (the root is already being terminated, so it cannot block). Returns the
+/// reaped status and whether the run was cancelled.
+async fn reap_shell(
+    child: &mut tokio::process::Child,
+    tree_kill: &mut ShellTreeKill,
+    abort: Option<&AbortSignal>,
+    cancelled: bool,
+    status: Option<std::process::ExitStatus>,
+) -> (Option<std::process::ExitStatus>, bool) {
+    if status.is_some() {
+        return (status, cancelled);
+    }
+    let mut cancelled = cancelled;
+    let mut abort_wait = std::pin::pin!(async {
+        match abort {
+            Some(signal) => signal.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    });
+    // `child.wait()` borrows the child mutably, so the wait is scoped to this
+    // block; the abort kill below runs once that borrow is dropped.
+    let waited = {
+        let wait = child.wait();
+        tokio::pin!(wait);
+        let mut waited = None;
+        tokio::select! {
+            // `if !cancelled`: a completed abort future must never be polled
+            // again (select! would resume a finished async block and panic).
+            _ = &mut abort_wait, if !cancelled => {
+                cancelled = true;
+            }
+            result = &mut wait => waited = Some(result),
+        }
+        waited
+    };
+    match waited {
+        // The shell may exit in the same instant the abort is signalled: a
+        // `child.wait()` that wins the select must still report the abort
+        // (the signal is the caller-visible fact), otherwise a request that
+        // was cancelled is reported as a plain completion.
+        Some(result) => (
+            result.ok(),
+            cancelled || abort.is_some_and(AbortSignal::is_aborted),
+        ),
+        None => {
+            tree_kill.terminate();
+            let _ = child.start_kill();
+            (child.wait().await.ok(), cancelled)
+        }
+    }
+}
+
 /// Run one shell command, capturing interleaved stdout/stderr into a bounded
 /// rolling buffer (the same capture/spill policy as the `bash` tool). The
 /// optional abort signal cancels the process, mirroring `abort_bash`; the
@@ -754,6 +935,19 @@ pub(crate) async fn run_shell_command(
         let mut stdout_done = false;
         let mut stderr_done = stderr.is_none();
         let mut cancelled = false;
+        // Post-exit drain state (the bash tool's bounded teardown, mirrored
+        // from `coding_agent::tools::bash::payloads::drive_shell_to_exit`):
+        // `started_at`/`exit_at` time the shell, `last_data_at` is the
+        // quiet-window clock, `shell_status` the reaped exit, and `drain_cut`
+        // records that the absolute cap (not a quiet pipe) ended the drain
+        // while a write end was still open.
+        let started_at = std::time::Instant::now();
+        let mut exit_at: Option<std::time::Instant> = None;
+        let mut last_data_at = started_at;
+        let mut shell_status: Option<std::process::ExitStatus> = None;
+        let mut drain_cut = false;
+        let mut exit_poll = tokio::time::interval(SHELL_EXIT_POLL_INTERVAL);
+        exit_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Resolves only when the abort signal fires (never with no signal);
         // borrowed by every select iteration so the signal stays alive.
         let mut abort_wait = std::pin::pin!(async {
@@ -781,6 +975,7 @@ pub(crate) async fn run_shell_command(
                             }
                         }
                         Ok(count) => {
+                            last_data_at = std::time::Instant::now();
                             let chunk = stdout_decoder.decode(&stdout_buf[..count], false);
                             if !chunk.is_empty() {
                                 if let Some(on_chunk) = on_chunk {
@@ -804,6 +999,7 @@ pub(crate) async fn run_shell_command(
                             }
                         }
                         Ok(count) => {
+                            last_data_at = std::time::Instant::now();
                             let chunk = stderr_decoder.decode(&stderr_buf[..count], false);
                             if !chunk.is_empty() {
                                 if let Some(on_chunk) = on_chunk {
@@ -827,21 +1023,80 @@ pub(crate) async fn run_shell_command(
                     // kill found nothing.
                     tree_kill.terminate();
                     let _ = child.start_kill();
+                    // An abort must UNBLOCK the caller: stop reading now
+                    // instead of waiting for every write end to close. A
+                    // descendant that escaped the tree kill (a detached
+                    // daemon, an MSYS fork the sweep missed) holds the pipes
+                    // for its whole lifetime, so a read-until-EOF kept the
+                    // call alive after `abort_bash` returned. The captured
+                    // output so far is the result; `exit_code` stays `None`
+                    // for a cancelled run.
+                    break;
+                }
+                // The loop's only timer: polls the shell's own exit, and,
+                // once it is gone, wakes the bounded drain below so a quiet
+                // pipe cannot park the select forever on a descendant that
+                // holds the write ends open.
+                _ = exit_poll.tick() => {
+                    if exit_at.is_none() {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            shell_status = Some(status);
+                            exit_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            // Bounded teardown (upstream `waitForChildProcess`, the bash tool's
+            // `EXIT_STDIO_GRACE`/`EXIT_STDIO_ABSOLUTE_CAP`): once the shell
+            // exited, a quiet pipe ends the call after the grace (re-armed on
+            // every chunk so a still-writing descendant is drained), and the
+            // absolute cap ends it even when a descendant keeps writing. The
+            // call never waits for a descendant to release the pipes.
+            if let Some(exit_at) = exit_at {
+                let now = std::time::Instant::now();
+                if now.duration_since(exit_at) >= shell_exit_stdio_absolute_cap() {
+                    drain_cut = !(stdout_done && stderr_done);
+                    break;
+                }
+                if now.duration_since(exit_at.max(last_data_at)) >= shell_exit_stdio_grace() {
+                    break;
                 }
             }
         }
-        let status = child.wait().await.ok();
-        let (output, truncated, full_output_path, full_output_error) = capture.finish();
+        let (shell_status, cancelled) = reap_shell(
+            &mut child,
+            &mut tree_kill,
+            abort.as_ref(),
+            cancelled,
+            shell_status,
+        )
+        .await;
+        let shell_ran_for = exit_at.map(|exit_at| exit_at.duration_since(started_at));
+        let (mut output, truncated, full_output_path, full_output_error) = capture.finish();
+        // A descendant outliving the shell is normal `&` semantics (upstream
+        // kills only on abort/timeout), so the run keeps the shell's own exit
+        // code; the note only records that the capture stopped early. It is
+        // deliberately NOT reported as a failure.
+        if drain_cut {
+            let note =
+                background_drain_note(shell_status.and_then(|status| status.code()), shell_ran_for);
+            if output.is_empty() {
+                output = note;
+            } else {
+                output.push_str("\n\n");
+                output.push_str(&note);
+            }
+        }
         // The command reached its own teardown: backgrounded descendants keep
         // running (upstream kills only on abort/timeout), so the guard must
-        // not fire at scope exit.
+        // not fire at scope exit. An aborted run already killed the tree.
         tree_kill.disarm();
         return BashResult {
             output,
             exit_code: if cancelled {
                 None
             } else {
-                status.and_then(|status| status.code())
+                shell_status.and_then(|status| status.code())
             },
             cancelled,
             truncated,
@@ -849,13 +1104,18 @@ pub(crate) async fn run_shell_command(
             full_output_error,
         };
     }
-    let status = child.wait().await.ok();
+    let (shell_status, cancelled) =
+        reap_shell(&mut child, &mut tree_kill, abort.as_ref(), false, None).await;
     let (output, truncated, full_output_path, full_output_error) = capture.finish();
     tree_kill.disarm();
     BashResult {
         output,
-        exit_code: status.and_then(|status| status.code()),
-        cancelled: false,
+        exit_code: if cancelled {
+            None
+        } else {
+            shell_status.and_then(|status| status.code())
+        },
+        cancelled,
         truncated,
         full_output_path,
         full_output_error,
@@ -930,6 +1190,24 @@ fn create_bash_spill_file_checked() -> Result<(std::fs::File, std::path::PathBuf
     Ok((file, path))
 }
 
+/// Move a trim offset back to a UTF-8 character boundary inside `tail` (the
+/// retained window is decoded text, so cutting mid-character would leave a
+/// leading replacement char). A UTF-8 character has at most three
+/// continuation bytes, so the cut moves back at most three bytes. The offset
+/// is never decremented below zero: an offset of 0 is already a boundary, and
+/// `0usize - 1` would panic in debug and wrap to `usize::MAX` in release
+/// (then the caller's `tail[..excess]` slice unwraps out of range). The bash
+/// tool's capture carries the same guard.
+fn back_to_utf8_boundary(tail: &[u8], excess: usize) -> usize {
+    let mut excess = excess;
+    let mut backed = 0;
+    while excess > 0 && excess < tail.len() && backed < 3 && (tail[excess] & 0xC0) == 0x80 {
+        excess -= 1;
+        backed += 1;
+    }
+    excess
+}
+
 /// Bounded rolling capture for [`run_shell_command`]'s interleaved
 /// stdout/stderr, mirroring the coding-agent bash tool's `ShellCapture`
 /// (whose module is private to `coding_agent::tools`): the in-memory tail is
@@ -973,17 +1251,7 @@ impl BashOutputCapture {
         if self.tail.len() <= BASH_OUTPUT_KEEP_BYTES.saturating_mul(2) {
             return;
         }
-        let mut excess = self.tail.len() - BASH_OUTPUT_KEEP_BYTES;
-        // Keep the retained tail starting at a UTF-8 character boundary: the
-        // chunks are decoded text, so the cut would otherwise split a
-        // multi-byte character and leave a leading replacement char. A UTF-8
-        // character has at most three continuation bytes, so the cut moves
-        // back at most three bytes.
-        let mut backed = 0;
-        while excess < self.tail.len() && backed < 3 && (self.tail[excess] & 0xC0) == 0x80 {
-            excess -= 1;
-            backed += 1;
-        }
+        let excess = back_to_utf8_boundary(&self.tail, self.tail.len() - BASH_OUTPUT_KEEP_BYTES);
         if excess == 0 {
             return;
         }

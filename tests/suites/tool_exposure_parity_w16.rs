@@ -336,6 +336,9 @@ fn exclude_only_declares_the_default_core_set_minus_the_excluded_tool() {
     let expected: Vec<String> = pir::config::settings::DEFAULT_TOOL_NAMES
         .iter()
         .filter(|name| **name != "bash")
+        // A default name whose tool this build compiled out stays undeclared
+        // (the registry, not the selection, decides what exists).
+        .filter(|name| cfg!(feature = "grep-find") || **name != "grep")
         .map(|name| (*name).to_owned())
         .collect();
     let excluded_declared = sorted(excluded.declared.clone());
@@ -357,12 +360,32 @@ fn exclude_only_declares_the_default_core_set_minus_the_excluded_tool() {
             "{name} is not a default tool and must stay undeclared: {excluded_declared:?}"
         );
     }
+    // `grep` IS a default tool now (`DEFAULT_TOOL_NAMES`), so the expected
+    // loop above pins it declared; `find` is still outside the base.
     #[cfg(feature = "grep-find")]
-    for name in ["grep", "find"] {
+    assert!(
+        !excluded_declared.iter().any(|declared| declared == "find"),
+        "find is not a default tool and must stay undeclared: {excluded_declared:?}"
+    );
+
+    // The same exclusion rule removes a newly-default tool too: excluding
+    // `grep` drops it from the base instead of leaving it declared.
+    #[cfg(feature = "grep-find")]
+    {
+        let grep_excluded =
+            print_tool_loadout(registry.clone(), None, &[], &names(&["grep"]), false, false)
+                .expect("valid selection");
+        let grep_declared = sorted(grep_excluded.declared.clone());
         assert!(
-            !excluded_declared.iter().any(|declared| declared == name),
-            "{name} is not a default tool and must stay undeclared: {excluded_declared:?}"
+            !grep_declared.iter().any(|declared| declared == "grep"),
+            "the excluded default tool `grep` is undeclared: {grep_declared:?}"
         );
+        for name in ["read", "bash", "edit", "write"] {
+            assert!(
+                grep_declared.iter().any(|declared| declared == name),
+                "{name} is a default tool and must stay declared: {grep_declared:?}"
+            );
+        }
     }
 
     // Same input, session host: the shared resolver yields the same declared

@@ -35,6 +35,110 @@ pub enum AuthError {
     Origin,
 }
 
+/// How long one token-liveness answer may be reused on the WebSocket hot path.
+/// Revocation is explicit (there is no background reaper), so a few seconds of
+/// staleness only matters for a credential revoked while its socket is idle;
+/// the socket also closes on the next frame once the window lapses.
+pub const TOKEN_LIVENESS_TTL: Duration = Duration::from_secs(5);
+
+/// Upper bound on cached liveness entries. Connections are already capped by
+/// `max_connections`, but tokens outlive sockets, so the map is trimmed.
+const MAX_CACHED_TOKENS: usize = 4_096;
+
+struct LivenessEntry {
+    checked_at: Instant,
+    active: bool,
+}
+
+/// Bounded TTL cache in front of [`Store::token_active`].
+///
+/// Every inbound WS text frame (and every 30 s/60 s ping) used to open a redb
+/// read transaction and JSON-decode the token and user rows. Liveness only has
+/// to be recent, not exact: the cache revalidates at most once per
+/// [`TOKEN_LIVENESS_TTL`], and an administrative revocation calls
+/// [`TokenLiveness::invalidate_all`] so the affected socket closes on its next
+/// frame instead of waiting out the window.
+pub struct TokenLiveness {
+    ttl: Duration,
+    entries: Mutex<HashMap<String, LivenessEntry>>,
+}
+
+impl Default for TokenLiveness {
+    fn default() -> Self {
+        Self::new(TOKEN_LIVENESS_TTL)
+    }
+}
+
+impl TokenLiveness {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `token_id` may still authenticate. A store failure reads as
+    /// inactive (fail closed), matching the historical `unwrap_or(false)`.
+    pub fn is_active(&self, store: &Store, token_id: &str) -> bool {
+        if let Some(active) = self.cached(token_id) {
+            return active;
+        }
+        let active = store.token_active(token_id).unwrap_or(false);
+        self.remember(token_id, active);
+        active
+    }
+
+    /// Forget one token (a revocation that may have cached `true`).
+    pub fn invalidate(&self, token_id: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        entries.remove(token_id);
+    }
+
+    /// Forget every token. Device revocation revokes all of that device's
+    /// tokens without the HTTP layer knowing their ids, and a credential event
+    /// is rare enough that clearing the whole map is the cheap correct answer.
+    pub fn invalidate_all(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        entries.clear();
+    }
+
+    fn cached(&self, token_id: &str) -> Option<bool> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = entries.get(token_id)?;
+        (entry.checked_at.elapsed() < self.ttl).then_some(entry.active)
+    }
+
+    fn remember(&self, token_id: &str, active: bool) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if entries.len() >= MAX_CACHED_TOKENS {
+            let ttl = self.ttl;
+            entries.retain(|_, entry| entry.checked_at.elapsed() < ttl);
+        }
+        if entries.len() >= MAX_CACHED_TOKENS {
+            entries.clear();
+        }
+        entries.insert(
+            token_id.to_owned(),
+            LivenessEntry {
+                checked_at: Instant::now(),
+                active,
+            },
+        );
+    }
+}
+
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     if let Err(error) = getrandom::fill(&mut bytes) {
@@ -103,7 +207,14 @@ fn validate_token(
     if user.disabled_at.is_some() {
         return Err(AuthError::Disabled);
     }
-    let _ = store.touch_token(&row.id);
+    // `last_used_at` is an observability field, not an authorization input.
+    // Writing it on every authenticated request pays a durable redb commit;
+    // one touch per minute is enough for token listings and keeps hot HTTP/WS
+    // paths off the writer for repeated calls with the same row.
+    let now = crate::protocol::now_ms();
+    if crate::store::should_touch_token(row.last_used_at, now) {
+        let _ = store.touch_token(&row.id);
+    }
     Ok(AuthContext {
         user_id: user.id,
         username: user.username,
@@ -251,5 +362,53 @@ fn decrement_ticket_count(counts: &mut HashMap<String, usize>, user_id: &str) {
         if *count == 0 {
             counts.remove(user_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn cached_answer_is_reused_within_the_ttl() {
+        let liveness = TokenLiveness::new(Duration::from_secs(60));
+        liveness.remember("tok", true);
+        assert_eq!(liveness.cached("tok"), Some(true));
+    }
+
+    #[test]
+    fn zero_ttl_never_reuses_an_answer() {
+        let liveness = TokenLiveness::new(Duration::ZERO);
+        liveness.remember("tok", false);
+        assert_eq!(liveness.cached("tok"), None);
+    }
+
+    #[test]
+    fn invalidation_drops_only_the_named_token_then_all() {
+        let liveness = TokenLiveness::new(Duration::from_secs(60));
+        liveness.remember("a", true);
+        liveness.remember("b", true);
+        liveness.invalidate("a");
+        assert_eq!(liveness.cached("a"), None);
+        assert_eq!(liveness.cached("b"), Some(true));
+        liveness.invalidate_all();
+        assert_eq!(liveness.cached("b"), None);
+    }
+
+    #[test]
+    fn capacity_is_bounded_even_for_a_flood_of_tokens() {
+        let liveness = TokenLiveness::new(Duration::from_secs(60));
+        for index in 0..MAX_CACHED_TOKENS + 16 {
+            liveness.remember(&format!("tok-{index}"), true);
+        }
+        let entries = liveness
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            entries.len() <= MAX_CACHED_TOKENS,
+            "cache grew to {} entries",
+            entries.len()
+        );
     }
 }

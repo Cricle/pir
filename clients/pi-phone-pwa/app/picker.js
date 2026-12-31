@@ -173,6 +173,7 @@ export function openModelPicker({ focus = true } = {}) {
   const search = el.modelPickerSearch || node.querySelector("#model-picker-search");
   if (search) {
     search.value = "";
+    el.modelPickerClear?.classList.add("hidden");
     if (focus) {
       search.focus({ preventScroll: true });
       search.select?.();

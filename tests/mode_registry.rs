@@ -765,14 +765,34 @@ async fn an_evidence_mode_gates_on_its_own_submission_and_judge() {
         &host,
         "submit_evidence",
         "call-evidence-2",
-        json!({ "verdict": "pass", "summary": "auditor checked the tree" }),
+        json!({
+            "verdict": "pass",
+            "summary": "auditor checked the tree",
+            // A pass must cite the tool calls its claim rests on, and the
+            // auditor's call is the one that really ran in this turn.
+            "checks": [{
+                "claim": "the auditor accepted the tree",
+                "toolCallIds": ["call-auditor"]
+            }]
+        }),
     )
     .await;
-    let result = emit_settle(
-        &host,
-        completed_turn(vec![judge_result("call-auditor", "auditor", "PASS")]),
-    )
-    .await;
+    // The gate validates a cited id against both halves of the transcript:
+    // the assistant's `toolCall` block and its settled result.
+    let mut messages = completed_turn(vec![judge_result("call-auditor", "auditor", "PASS")]);
+    messages.insert(
+        1,
+        json!({
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-auditor",
+                "name": "subagent",
+                "arguments": {}
+            }]
+        }),
+    );
+    let result = emit_settle(&host, messages).await;
     assert_ne!(
         result["continue"], true,
         "submission plus a successful auditor call must settle: {result}"

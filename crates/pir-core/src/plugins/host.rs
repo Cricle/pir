@@ -6,6 +6,66 @@
 //! factories. Event dispatch, registry resolution (tools/commands/flags/
 //! shortcuts/providers/renderers), and merge semantics are identical for
 //! both runtimes because both implement [`AgentPlugin`].
+//!
+//! # Lock ordering
+//!
+//! The host owns thirteen lock fields plus three shared lock domains it holds
+//! through handles ([`SharedModeRegistry`](super::mode_registry::SharedModeRegistry),
+//! `TerminalInputRegistry`, and the native dialog cell). One rule covers
+//! every acquisition site (verified with grep over this module and
+//! `host/dispatch.rs`): **a leaf lock is never held while another lock is
+//! taken** — each guard is taken, read/written and dropped before the next
+//! one. The only guards held ACROSS other acquisitions are the three
+//! orchestration mutexes, and they are never nested with each other:
+//!
+//! 1. `rebuild_lock` (tokio) — serializes registry rebuilds. While held,
+//!    `rebuild_registry_with` takes, in this order:
+//!    `registration_failures` write, `js_defs` write, `registry` write,
+//!    `native_dispatch` write (each released before the next), then
+//!    `current_mode_registry()` (`registry` read, then `mode_registry`
+//!    publish). Never acquire `bind_lock` or `init_hooks_lock` under it.
+//! 2. `bind_lock` (std) — serializes `bind_context`'s epoch bump → store →
+//!    notify. While held: `current_mode_registry()` (`registry` read, then
+//!    `mode_registry` publish), `context` write, `native_dispatch` read, then
+//!    the `on_context` callbacks. NOT reentrant: binding from inside
+//!    `on_context` deadlocks by design.
+//! 3. `init_hooks_lock` (tokio) — serializes the one-shot `on_init` pass.
+//!    While held it reads `native_dispatch` and awaits each plugin's
+//!    `on_init`; a hook must not re-enter `run_init_hooks`.
+//!
+//! Leaves (no other lock — host, shared domain or JS handle — may be acquired
+//! while one of these guards is held):
+//!
+//! | lock | type | protects |
+//! |---|---|---|
+//! | `native_dispatch` | `RwLock<Arc<NativeDispatch>>` | immutable event/terminal-input/MCP dispatch snapshot; swapped whole under `rebuild_lock` |
+//! | `registry` | `RwLock<Arc<PluginRegistry>>` | resolved tools/commands/flags/shortcuts/providers/modes; swapped whole under `rebuild_lock` |
+//! | `js_defs` | `RwLock<JsDefSnapshot>` | committed JS definition fingerprints + generation |
+//! | `registration_failures` | `RwLock<Vec<RegistrationFailure>>` | failed-`register()` ledger |
+//! | `context` | `RwLock<Option<PluginContext>>` | the bound service context |
+//! | `session_context` | `RwLock<Option<Arc<SessionContextSnapshot>>>` | last pushed session snapshot |
+//! | `session_entries` | `RwLock<Option<Arc<JsonValue>>>` | the `entries` field of that snapshot |
+//! | `mode_registry` | `SharedModeRegistry` (`RwLock` inside) | merged modes published to bound contexts |
+//! | `terminal_input` | `Arc<TerminalInputRegistry>` (`Mutex` inside) | native `onTerminalInput` subscriptions |
+//! | `native_notifications` | `Mutex<VecDeque<Notification>>` | native presentation queue (no JS runtime) |
+//! | `ui_prompt` | `Mutex<UiPromptScopeState>` | outermost UI-prompt depth/identity |
+//! | `session_event_flush` | `Mutex<Option<SessionEventFlush>>` | barrier into the session event queue (cloned, guard dropped, then awaited) |
+//!
+//! Every other multi-lock sequence is sequential, not nested:
+//! `refresh_registry_if_changed` drops the `js_defs` guard before awaiting
+//! `rebuild_lock`; `flush_session_event_backlog` clones
+//! `session_event_flush` and drops the guard before awaiting the flush;
+//! `store_and_notify_native` writes `session_context`, then `session_entries`,
+//! then reads `native_dispatch`, and runs the `on_session_context` callbacks
+//! with NO host lock held. The JS runtime handle (`js`) is an EXTERNAL lock
+//! domain: the host calls into it only without a host leaf guard
+//! (`push_native_notification`/`take_notifications` take the JS queue first,
+//! then `native_notifications`, never the reverse). Plugin callbacks run
+//! without host leaf locks; the two orchestration mutexes above are the only
+//! guards held across them, which is why neither may be re-entered.
+//!
+//! There is no runtime lock-order tracker (rv-core-b): this section IS the
+//! contract. Add a new lock to this table before adding it to [`PluginHost`].
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -37,6 +97,11 @@ use super::plugin::{
     RegistrationContext, ShortcutBackend, ToolBackend,
 };
 use super::registry::{PluginDiagnostic, PluginRegistry, RegisteredPlugin};
+// The keymap-normalized shortcut surface: re-exported here so a UI can reach
+// it as `plugins::host::{ShortcutSnapshot, ShortcutBackendKind, ...}`.
+pub use super::registry::{
+    ShortcutBackendKind, ShortcutBinding, ShortcutSnapshot, PLUGIN_SHORTCUT_ID_PREFIX,
+};
 use super::services::{Subscription, TerminalInputAction, TerminalInputHandler};
 use super::source::{builtin_name, PluginInfo};
 
@@ -105,7 +170,10 @@ impl AgentPlugin for JsExtensionsPlugin {
             );
         }
         for shortcut in self.handle.shortcuts() {
-            ctx.register_shortcut(&shortcut.key, shortcut.description.as_deref(), None);
+            // Keep the wire `sourceInfo` (the extension's own path): it names
+            // the keymap id of a JS binding, and every JS extension registers
+            // through this one adapter plugin.
+            ctx.register_shortcut_def(shortcut, None);
         }
         for provider in self.handle.provider_defs() {
             let Some(id) = provider.get("id").and_then(JsonValue::as_str) else {
@@ -1301,12 +1369,40 @@ impl PluginHost {
             .clone()
     }
 
-    /// Rust-backed shortcuts for the UI key router: `(normalized key,
-    /// description)`, last registration wins. A match dispatches through
-    /// [`Self::invoke_shortcut`]; JS-backed keys are excluded because the
-    /// UI's extension dispatcher already handles them.
+    /// Rust-backed shortcuts for the legacy key router: `(normalized key,
+    /// description)`, last registration wins.
+    ///
+    /// Superseded by [`Self::shortcut_snapshot`], which normalizes native AND
+    /// JS registrations into keymap contributions with stable ids and the
+    /// backend side map. Kept for source compatibility.
     pub fn rust_shortcuts(&self) -> Vec<(String, Option<String>)> {
         self.registry().rust_shortcuts()
+    }
+
+    /// The generation-tagged shortcut snapshot a UI key router consumes:
+    /// every native and JS shortcut normalized into
+    /// [`pir_keymap::Contribution`]s (stable
+    /// `plugin:<owner>:<canonical-key>` ids), the id → backend side map, and
+    /// the parse/reserved/duplicate diagnostics.
+    ///
+    /// `generation` is [`Self::registry_generation`]: a UI drops a snapshot
+    /// that is not newer than the one it applied. This is the ONLY shortcut
+    /// surface a UI needs — the raw JS definitions never leave the host.
+    pub fn shortcut_snapshot(&self) -> ShortcutSnapshot {
+        // Read the generation BEFORE the registry: `rebuild_registry` stores
+        // the registry and then bumps the generation with Release, so a reader
+        // that observes the generation with Acquire is guaranteed to observe
+        // the matching registry. Reading in the opposite order can stamp old
+        // contributions with a newer generation, which the UI (rightly) never
+        // replaces.
+        let generation = self.registry_generation();
+        self.registry().shortcut_snapshot(generation)
+    }
+
+    /// Whether `id` is a normalized plugin shortcut id
+    /// (`plugin:<owner>:<canonical-key>`).
+    pub fn is_shortcut_id(id: &str) -> bool {
+        id.starts_with(PLUGIN_SHORTCUT_ID_PREFIX)
     }
 
     /// The registry-definition generation: `0` after [`PluginHost::build`],
@@ -2765,12 +2861,67 @@ impl PluginHost {
         }
     }
 
+    /// Invoke a keyboard shortcut by its normalized keymap id
+    /// (`plugin:<owner>:<canonical-key>`, see [`ShortcutSnapshot`]).
+    ///
+    /// This is the dispatch contract the TUI uses: the id names exactly one
+    /// registration, so a keypress never depends on re-deriving a chord
+    /// string (case, modifier order and alias differences are gone). Both
+    /// backends share this one path — a Rust handler runs under the native
+    /// call timeout, a JS handler is forwarded to the runtime with the combo
+    /// it registered — and both surface their errors as
+    /// [`CommandOutcome`](crate::extensions::CommandOutcome) here.
+    pub async fn invoke_shortcut_id(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::extensions::CommandOutcome> {
+        let registry = self.registry();
+        let Some((def, backend)) = registry.shortcut_by_id(id) else {
+            anyhow::bail!("shortcut `{id}` is not registered by any plugin");
+        };
+        // The registration's OWN key text (not the canonical id suffix): the
+        // JS side keys its registry by the combo it was registered with.
+        let key = def.key.clone();
+        let backend = backend.cloned();
+        drop(registry);
+        match backend {
+            Some(ShortcutBackend::Rust(handler)) => {
+                let outcome = match self.native_call_timeout() {
+                    Some(limit) => tokio::time::timeout(limit, handler()).await.map_err(|_| {
+                        anyhow::anyhow!("shortcut `{id}` timed out after {} ms", limit.as_millis())
+                    })?,
+                    None => handler().await,
+                };
+                Ok(outcome)
+            }
+            Some(ShortcutBackend::Js) | None => {
+                let Some(js) = &self.js else {
+                    anyhow::bail!("shortcut `{id}` has no JS runtime");
+                };
+                let outcome = js.invoke_shortcut(&key).await;
+                // Same host-registry refresh as `dispatch_command`'s JS arm: a
+                // shortcut may register tools/providers too.
+                if outcome.is_ok() {
+                    self.refresh_registry_if_changed().await;
+                }
+                outcome
+            }
+        }
+    }
+
     /// Invoke a keyboard shortcut (unified resolution happens in the
     /// registry; the TUI calls this with a resolved binding's key).
+    ///
+    /// An argument that is a normalized keymap id (starts with `plugin:`)
+    /// routes to [`Self::invoke_shortcut_id`]; anything else keeps the legacy
+    /// chord-string lookup (last registration wins).
     pub async fn invoke_shortcut(
         &self,
         key: &str,
     ) -> anyhow::Result<crate::extensions::CommandOutcome> {
+        if Self::is_shortcut_id(key) {
+            return self.invoke_shortcut_id(key).await;
+        }
         // Borrow the matching registration (last wins, the same answer
         // `resolve_shortcuts` gives with no reserved-key overrides) instead of
         // cloning and sorting the whole shortcut set per keypress.

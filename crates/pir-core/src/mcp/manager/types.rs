@@ -149,6 +149,55 @@ pub struct StartupDiscoveryProblem {
     pub server: String,
     /// The bounded reason (see [`bounded_reason`]).
     pub message: String,
+    /// Where the server was configured (`mcp.json` path or the registering
+    /// extension), when the registry knows it. The startup warning prints it so
+    /// "command not found" names the file to fix.
+    pub source: Option<String>,
+    /// Whether this problem came from the bounded negative cache
+    /// (`mcp-fail-cache.json`): the connect was skipped on this start because
+    /// the same config failed recently.
+    pub cached: bool,
+}
+
+impl StartupDiscoveryProblem {
+    /// One `[ext]` diagnostic line for the startup warning.
+    ///
+    /// Shape: `MCP server "x" failed to start: <reason>` with the config path
+    /// appended, and a `(cached)` marker for a remembered failure. The reason
+    /// is already bounded by [`bounded_reason`]; the source path is a single
+    /// line by construction (a filesystem path).
+    pub fn diagnostic_line(&self) -> String {
+        let mut line = format!(
+            "[ext] MCP server \"{}\" failed to start{}: {}",
+            self.server,
+            if self.cached { " (cached)" } else { "" },
+            self.message
+        );
+        if let Some(source) = self.source.as_deref().filter(|source| !source.is_empty()) {
+            line.push_str(&format!(" (config: {source})"));
+        }
+        line
+    }
+}
+
+/// The bounded startup reason for a failed server, preferring the connection
+/// state's richer message (it carries the stderr tail and the exit status)
+/// over the bare [`McpError`] text.
+///
+/// `detail` is `ConnectionState::error()`'s message, which the connection
+/// builds as `MCP server "<name>" failed to connect: <cause>`; the startup
+/// warning already names the server, so that prefix is stripped. Everything
+/// after the first line (a stderr tail) stays out of the one-line warning and
+/// is available through `/mcp` and `mcp.log`.
+pub(in crate::mcp) fn startup_failure_reason(
+    server: &str,
+    detail: Option<&str>,
+    fallback: &str,
+) -> String {
+    let text = detail.unwrap_or(fallback);
+    let prefix = format!("MCP server \"{server}\" failed to connect: ");
+    let reason = text.strip_prefix(&prefix).unwrap_or(text);
+    bounded_reason(reason)
 }
 
 /// Outcome of [`McpManager::discover_all_bounded`].
@@ -389,4 +438,60 @@ pub(in crate::mcp) struct ServerConnection {
     /// The manager's [`McpManager::shutdown_epoch`]: read when a connect
     /// attempt starts, re-checked when its client is installed.
     pub(in crate::mcp) shutdown_epoch: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+mod startup_reason_tests {
+    use super::*;
+
+    /// The startup warning must surface the connection's rich message (spawn
+    /// error, exit status) instead of the bare `McpError` text, and must not
+    /// repeat the server name the warning already prints.
+    #[test]
+    fn startup_failure_reason_prefers_the_connection_detail() {
+        let detail = "MCP server \"probe\" failed to connect: MCP transport I/O error: \
+                      failed to spawn \"missing-cmd\" (in C:/work): program not found";
+        assert_eq!(
+            startup_failure_reason("probe", Some(detail), "MCP connection closed"),
+            "MCP transport I/O error: failed to spawn \"missing-cmd\" (in C:/work): program not found"
+        );
+        // A multi-line stderr tail stays out of the one-line warning.
+        let with_tail =
+            "MCP server \"probe\" failed to connect: MCP connection closed (server exited with code 1)\nstderr line";
+        assert_eq!(
+            startup_failure_reason("probe", Some(with_tail), "MCP connection closed"),
+            "MCP connection closed (server exited with code 1)"
+        );
+    }
+
+    #[test]
+    fn startup_failure_reason_falls_back_and_bounds() {
+        assert_eq!(
+            startup_failure_reason("probe", None, "MCP connection closed"),
+            "MCP connection closed"
+        );
+        let long = "x".repeat(MAX_REASON_CHARS + 50);
+        let bounded = startup_failure_reason("probe", None, &long);
+        assert_eq!(bounded.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(bounded.ends_with('…'));
+    }
+
+    /// The warning line names the config file a user has to edit and marks a
+    /// remembered failure, while keeping the reason on one line.
+    #[test]
+    fn diagnostic_line_names_the_config_and_cached_state() {
+        let problem = StartupDiscoveryProblem {
+            server: "probe".to_owned(),
+            message: "failed to spawn \"missing-cmd\": program not found".to_owned(),
+            source: Some("C:/proj/.pi/mcp.json".to_owned()),
+            cached: true,
+        };
+        let line = problem.diagnostic_line();
+        assert_eq!(
+            line,
+            "[ext] MCP server \"probe\" failed to start (cached): failed to spawn \
+             \"missing-cmd\": program not found (config: C:/proj/.pi/mcp.json)"
+        );
+        assert!(!line.contains('\n'));
+    }
 }

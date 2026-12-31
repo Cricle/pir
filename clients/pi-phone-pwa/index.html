@@ -19,19 +19,11 @@
         if (themeMeta) themeMeta.setAttribute("content", dark ? "#0b0c0e" : "#f5f5f1");
       } catch (_) {}
     </script>
-    <script>
-      /*
-       * Base path for reverse-proxied deployments (Tailscale Serve route
-       * /phone-<port>). The server rewrites this placeholder; the default
-       * below keeps direct access working.
-       */
-      window.PI_PHONE_BASE = "/";
-    </script>
     <link rel="manifest" href="manifest.webmanifest?v=10" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=13" />
-    <link rel="stylesheet" href="shell.css?v=13" />
+    <link rel="stylesheet" href="styles.css?v=53" />
+    <link rel="stylesheet" href="shell.css?v=53" />
 
     <!--
       Critical CSS: instant dark background + composer anchoring before
@@ -262,6 +254,7 @@
             <span id="quota-secondary" class="quota-pill"></span>
           </div>
         </div>
+        <button id="jump-to-latest-button" class="jump-to-latest-button hidden" type="button" aria-label="Jump to latest message">↓</button>
         <div class="composer-actions">
           <button id="steer-button" class="secondary hidden" title="Steer the current response">Steer</button>
         </div>
@@ -289,6 +282,7 @@
     <span class="picker-search-wrap">
       <span class="picker-search-icon" data-icon="search" aria-hidden="true"></span>
       <input id="model-picker-search" class="picker-search" type="search" placeholder="Search models…" autocomplete="off" autocapitalize="none" spellcheck="false" />
+      <button type="button" id="model-picker-clear" class="picker-clear hidden" aria-label="Clear search" title="Clear search">×</button>
     </span>
   </div>
   <div id="model-picker-list" class="picker-list" role="listbox" aria-label="Models"></div>
@@ -336,9 +330,8 @@
       </div>
     </div>
 
-    <button id="jump-to-latest-button" class="jump-to-latest-button hidden" type="button" aria-label="Jump to latest message">↓</button>
     <div id="toast-host" class="toast-host" role="status" aria-live="polite"></div>
 
-    <script type="module" src="app.js?v=10"></script>
+    <script type="module" src="app.js?v=50"></script>
   </body>
 </html>

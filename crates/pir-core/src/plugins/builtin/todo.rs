@@ -171,9 +171,9 @@ pub use pir_builtin_todo::{
     replay_from_entries, sanitize_terminal_text, snapshot_from_details, BatchItem, ReplayScan,
     Task, TaskAction, TaskStatus, TodoOp, TodoParams, TodoResponse, TodoState, TodoStats,
     TodoStatsSnapshot, TodoStore, COMMAND_NAME, DEFAULT_PROMPT_GUIDELINES, DEFAULT_PROMPT_SNIPPET,
-    ERR_REQUIRES_INTERACTIVE, MAX_ACTIVE_FORM_CHARS, MAX_BATCH_ITEMS, MAX_DESCRIPTION_CHARS,
-    MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS,
-    MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_DESCRIPTION, TOOL_LABEL, TOOL_NAME,
+    MAX_ACTIVE_FORM_CHARS, MAX_BATCH_ITEMS, MAX_DESCRIPTION_CHARS, MAX_METADATA_BYTES,
+    MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS, MAX_TASKS_PER_SESSION, MSG_NO_TODOS,
+    TOOL_DESCRIPTION, TOOL_LABEL, TOOL_NAME,
 };
 
 /// The engine-side result for one todo mutation: the crate builds the response
@@ -1045,26 +1045,16 @@ impl TodoPlugin {
 
 /// The `/todos` outcome for a state and UI posture.
 ///
-/// `ok` is false only for the non-interactive rejection; the grouped list
-/// rides `error`, the only host-visible text channel a Rust command has today
-/// (the `mcp` builtin's precedent — see the module docs).
-pub fn todos_command_outcome(store: &TodoStore, has_ui: bool) -> CommandOutcome {
-    if !has_ui {
-        return CommandOutcome {
-            ok: false,
-            error: Some(ERR_REQUIRES_INTERACTIVE.to_owned()),
-        };
-    }
+/// The grouped list always rides `error`, the only host-visible text channel a
+/// Rust command has. A UI host additionally opens the interactive overlay; a
+/// non-UI host (RPC/phone) still gets the text list instead of a rejection, so
+/// the phone has the same `todos` capability as the TUI.
+pub fn todos_command_outcome(store: &TodoStore, _has_ui: bool) -> CommandOutcome {
     let state = store.state(&store.active_session());
-    match format_todos_command(&state) {
-        Some(text) => CommandOutcome {
-            ok: true,
-            error: Some(text),
-        },
-        None => CommandOutcome {
-            ok: true,
-            error: Some(MSG_NO_TODOS.to_owned()),
-        },
+    let text = format_todos_command(&state).unwrap_or_else(|| MSG_NO_TODOS.to_owned());
+    CommandOutcome {
+        ok: true,
+        error: Some(text),
     }
 }
 

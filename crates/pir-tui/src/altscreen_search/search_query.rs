@@ -40,18 +40,14 @@ pub(crate) fn find_corpus_matches(corpus: &SearchCorpus, normalized: &str) -> Ve
         // Resume one char after the match start.
         search_from = (folded_start + 1).min(haystack.len()).max(search_from + 1);
         // Translate the folded byte range back to the ORIGINAL corpus text:
-        // spans and segments index `corpus.text` bytes.
-        let (start, end) = match &corpus.fold_offsets {
-            None => (folded_start, folded_end),
-            Some(offsets) => {
-                let original_start = offsets.get(folded_start).copied().unwrap_or(0) as usize;
-                let original_end = offsets
-                    .get(folded_end)
-                    .copied()
-                    .map(|offset| offset as usize)
-                    .unwrap_or(corpus.text.len());
-                (original_start, original_end)
-            }
+        // spans and segments index `corpus.text` bytes. The end of the
+        // haystack is the end of the original text (the sparse fixup table
+        // carries no step for it, and an identity corpus has equal lengths).
+        let start = corpus.original_offset(folded_start);
+        let end = if folded_end == haystack.len() {
+            corpus.text.len()
+        } else {
+            corpus.original_offset(folded_end)
         };
         // Advance to the first span that can overlap the match.
         while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= start {

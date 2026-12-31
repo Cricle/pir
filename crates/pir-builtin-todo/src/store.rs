@@ -366,10 +366,10 @@ impl TodoStore {
         });
         slot.touched = stamp;
         let op = apply_mutation(&mut slot.state, action, params);
-        if !op.is_error() {
-            // A successful mutation changed the state (an error op is
-            // no-touch), so bump the revision without cloning the state just
-            // to diff it.
+        if op.mutated() {
+            // Only a state CHANGE bumps the revision (a read-only list/get,
+            // a no-op update or a clear of nothing reads the same state); the
+            // op knows, so no state clone is needed to diff it.
             slot.revision = slot.revision.wrapping_add(1);
             self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
         }
@@ -411,8 +411,10 @@ impl TodoStore {
                     &TodoOp::Error { message },
                 );
             }
-            self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
-            slot.revision = slot.revision.wrapping_add(1);
+            if op.mutated() {
+                self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
+                slot.revision = slot.revision.wrapping_add(1);
+            }
             return build_response(TaskAction::Batch.as_str(), args, &slot.state, &op);
         }
         // `slot.state` stays untouched until the whole batch succeeds, so the
@@ -433,8 +435,10 @@ impl TodoStore {
             ops.push(op);
         }
         slot.state = working;
-        slot.revision = slot.revision.wrapping_add(1);
-        self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
+        if ops.iter().any(TodoOp::mutated) {
+            slot.revision = slot.revision.wrapping_add(1);
+            self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
+        }
         build_response(
             TaskAction::Batch.as_str(),
             args,

@@ -8,7 +8,7 @@ import type { DocMeta, DocPage, SearchEntry, SiteInfo } from '@/types/doc'
  * Every docs endpoint takes `?lang=`: the server keeps English in the flat
  * `docs/` tree and Chinese under `docs/zh/`, and falls back to the other
  * language when a page has not been translated yet. The response's
- * `lang`/`translated` fields say which one actually answered.
+ * `lang`/`served_in_requested_lang` fields say which one actually answered.
  */
 export type ApiLang = 'en' | 'zh'
 

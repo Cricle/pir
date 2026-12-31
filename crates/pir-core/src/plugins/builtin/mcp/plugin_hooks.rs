@@ -84,9 +84,11 @@ impl AgentPlugin for McpPlugin {
                 run_mcp_command(&manager, &state, &agent_dir, env_scoped_agent_dir, &args).await
             })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             "mcp",
             Some("Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"),
+            Some("[status|login|logout|enable|disable|expose]"),
+            true,
             Some(crate::plugins::CommandBackend::Rust(handler)),
         );
 

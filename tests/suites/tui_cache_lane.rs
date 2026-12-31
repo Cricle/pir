@@ -21,7 +21,9 @@ use std::sync::Arc;
 
 use pir::tui::app::{ChatContainer, ChatEntry, RawCustomRender, RawRender, RawToolRender};
 use pir::tui::core::Component;
-use pir::tui::terminal::{finalize_streaming_segments, PENDING_INPUT_MAX_EVENTS};
+use pir::tui::terminal::{
+    finalize_streaming_segments, finalize_streaming_segments_tracked_from, PENDING_INPUT_MAX_EVENTS,
+};
 use pir::tui::terminal_input::{
     replacement_cap_violation, ReplacementCap, TERMINAL_INPUT_REPLACEMENT_MAX_BYTES,
     TERMINAL_INPUT_REPLACEMENT_MAX_EVENTS,
@@ -250,6 +252,84 @@ fn finalization_is_idempotent() {
     // A second settle (the loop's Idle arm after AssistantDone) finds nothing.
     assert_eq!(finalize_streaming_segments(&mut entries, None), 0);
     assert_eq!(entries.len(), 1);
+}
+
+/// The bounded variant starts scanning at the turn's first live segment. It
+/// must still finalize EVERY live segment of the turn — including the one
+/// below an interleaved tool card — and the reported scan is exactly the
+/// turn's tail (segments plus the card between them).
+#[test]
+fn bounded_finalize_covers_interleaved_segments_from_the_turn_start() {
+    let mut entries = vec![
+        ChatEntry::User("prefix".into()),
+        streaming(true, "alpha"),
+        ChatEntry::Notice {
+            kind: pir::tui::app::NoticeKind::Status,
+            text: "a tool card between segments".into(),
+        },
+        streaming(true, "beta"),
+    ];
+    let outcome = finalize_streaming_segments_tracked_from(
+        &mut entries,
+        Some(assistant_message("alpha beta")),
+        Some(1),
+    );
+    assert_eq!(outcome.finalized, 2, "both live segments must be finalized");
+    assert_eq!(
+        outcome.scanned, 3,
+        "the scan covers the two segments and the tool card between them"
+    );
+    assert_eq!(
+        outcome.changed,
+        Some((1, 4)),
+        "the first live slot was replaced and the later segment removed"
+    );
+    assert_eq!(entries.len(), 3);
+    assert!(
+        matches!(entries.first(), Some(ChatEntry::User(_))),
+        "the prefix is untouched"
+    );
+    assert!(
+        matches!(entries.get(1), Some(ChatEntry::Assistant(_))),
+        "the FIRST live slot becomes the authoritative message"
+    );
+    assert!(matches!(
+        entries.get(2),
+        Some(ChatEntry::Notice { text, .. }) if text.contains("tool card")
+    ));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, ChatEntry::Streaming { live: true, .. })),
+        "no live segment may survive the turn"
+    );
+}
+
+/// The failed-run (`None`) path through the bounded entry point: every live
+/// segment at or below the turn start is settled, text stays, and the scan is
+/// bounded by the turn tail.
+#[test]
+fn bounded_failed_run_settles_every_turn_segment() {
+    let mut entries = vec![
+        streaming(false, "older settled"),
+        streaming(true, "partial one"),
+        ChatEntry::Notice {
+            kind: pir::tui::app::NoticeKind::Status,
+            text: "tool card".into(),
+        },
+        streaming(true, "partial two"),
+    ];
+    let outcome = finalize_streaming_segments_tracked_from(&mut entries, None, Some(1));
+    assert_eq!(outcome.finalized, 2);
+    assert_eq!(outcome.scanned, 3);
+    assert_eq!(outcome.changed, Some((1, 4)));
+    assert_eq!(entries.len(), 4, "the streamed text must stay on screen");
+    for entry in &entries {
+        if let ChatEntry::Streaming { live, text, .. } = entry {
+            assert!(!live, "a failed run must clear the live flag");
+            assert!(!text.is_empty(), "the text is preserved");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

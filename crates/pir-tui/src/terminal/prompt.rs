@@ -226,10 +226,6 @@ impl ExtDispatcher {
         let _ = self.tx.send(ExtRequest::Command { name, args });
     }
 
-    fn invoke_shortcut(&self, key: String) {
-        let _ = self.tx.send(ExtRequest::Shortcut { key });
-    }
-
     pub(crate) fn request_argument_completions(&self, command: String, prefix: String) {
         self.enqueue_completion(ExtRequest::ArgCompletions { command, prefix });
     }
@@ -460,30 +456,11 @@ pub(crate) fn spawn_ext_dispatcher(
                         }
                         request => request,
                     };
-                    let forwards_notifications = matches!(
-                        &request,
-                        ExtRequest::Command { .. } | ExtRequest::Shortcut { .. }
-                    );
+                    let forwards_notifications = matches!(&request, ExtRequest::Command { .. });
                     match request {
                         ExtRequest::Command { name, args } => {
                             if let Some(handle) = handle.as_ref() {
                                 match handle.dispatch_command(&name, &args).await {
-                                    Ok(outcome) => {
-                                        if !outcome.ok {
-                                            if let Some(error) = outcome.error {
-                                                let _ = events.send(WorkerEvent::Error(error));
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        let _ = events.send(WorkerEvent::Error(error.to_string()));
-                                    }
-                                }
-                            }
-                        }
-                        ExtRequest::Shortcut { key } => {
-                            if let Some(handle) = handle.as_ref() {
-                                match handle.invoke_shortcut(&key).await {
                                     Ok(outcome) => {
                                         if !outcome.ok {
                                             if let Some(error) = outcome.error {
@@ -599,81 +576,26 @@ pub(crate) fn spawn_ext_dispatcher(
     spawned.ok().map(|_| dispatcher)
 }
 
-/// Normalize a crossterm key event into the upstream shortcut combo format
-/// (`ctrl+shift+k`, `alt+enter`, `f5`, …) used by `pi.registerShortcut`.
-fn key_combo_string(key: &KeyEvent) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        parts.push("ctrl".to_string());
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        parts.push("alt".to_string());
-    }
-    if key.modifiers.contains(KeyModifiers::SHIFT) {
-        parts.push("shift".to_string());
-    }
-    if key.modifiers.contains(KeyModifiers::SUPER) {
-        parts.push("super".to_string());
-    }
-    let name = match key.code {
-        KeyCode::Char(c) => c.to_lowercase().to_string(),
-        KeyCode::Enter => "enter".to_string(),
-        KeyCode::Esc => "esc".to_string(),
-        KeyCode::Tab => "tab".to_string(),
-        KeyCode::Backspace => "backspace".to_string(),
-        KeyCode::Up => "up".to_string(),
-        KeyCode::Down => "down".to_string(),
-        KeyCode::Left => "left".to_string(),
-        KeyCode::Right => "right".to_string(),
-        KeyCode::Home => "home".to_string(),
-        KeyCode::End => "end".to_string(),
-        KeyCode::PageUp => "pageup".to_string(),
-        KeyCode::PageDown => "pagedown".to_string(),
-        KeyCode::F(number) => format!("f{number}"),
-        other => format!("{other:?}").to_lowercase(),
-    };
-    parts.push(name);
-    parts.join("+")
-}
-
-/// Match `key` against the cached JS extension shortcuts and the Rust-backed
-/// native plugin shortcuts, dispatching the hit on the owning thread. Returns
-/// `true` when the key was consumed by a plugin binding.
+/// Resolve a keypress against the applied plugin shortcut set and dispatch the
+/// hit BY ID on the worker. Returns `true` when the key was consumed by a
+/// plugin binding.
+///
+/// Resolution goes through the live keymap
+/// ([`App::plugin_shortcut_for_key`] → `Keybindings::keys_for_id`), so a user
+/// rebind/disable of a plugin id and a builtin shadowing the same chord both
+/// apply. The id (`plugin:<owner>:<canonical-key>`) is the dispatch contract:
+/// both the native and the JS backend run through the same worker path, so
+/// no chord-string re-derivation (case, modifier order, aliases) happens
+/// anywhere on the UI thread.
 pub(crate) fn try_extension_shortcut(key: &KeyEvent, app: &App, worker: &WorkerHandle) -> bool {
-    let combo = key_combo_string(key);
-    if let Some(dispatcher) = &app.ext_dispatcher {
-        let matches_js = {
-            let shortcuts = app
-                .extension_shortcuts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shortcuts
-                .iter()
-                .any(|shortcut| shortcut.key.eq_ignore_ascii_case(&combo))
-        };
-        if matches_js {
-            dispatcher.invoke_shortcut(combo);
-            return true;
-        }
-    }
-    let matches_native = {
-        let shortcuts = app
-            .native_shortcuts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        shortcuts
-            .iter()
-            .any(|shortcut| shortcut.key.eq_ignore_ascii_case(&combo))
+    let Some(binding) = app.plugin_shortcut_for_key(key) else {
+        return false;
     };
-    if matches_native {
-        // The handler runs on the worker (it may await a modal overlay); the
-        // key is consumed even when the worker is gone so it never leaks into
-        // the editor as literal text.
-        let _ = worker.invoke_plugin_shortcut(combo);
-        true
-    } else {
-        false
-    }
+    // The handler runs on the worker (it may await a modal overlay); the key
+    // is consumed even when the worker is gone so it never leaks into the
+    // editor as literal text.
+    let _ = worker.invoke_plugin_shortcut(binding.id);
+    true
 }
 
 impl CommandProvider for ExtensionCommandProvider {
@@ -747,6 +669,13 @@ pub fn teardown_terminal_modes(ops: &mut dyn TerminalModeOps) -> std::io::Result
     let raw = ops.disable_raw_mode();
     ops.restore_vt_input();
     ops.restore_quick_edit();
+    // NOTE: `ENABLE_MOUSE_INPUT` is deliberately NOT cleared here. Crossterm's
+    // `DisableMouseCapture` runs later (after the transcript dump) and restores
+    // the mode it saved at startup — ConPTY's default carries the mouse bit
+    // (measured 0x01f7), so a clear here is undone by that restore and conhost
+    // re-arms host mouse reporting as the LAST event. Both teardown paths
+    // therefore clear the bit AFTER `DisableMouseCapture` (see
+    // `cleanup_terminal_surface` and `lifecycle::cleanup_terminal`).
     raw
 }
 
@@ -823,6 +752,16 @@ pub fn cleanup_terminal_surface(
     }
     let _ = out.execute(DisableBracketedPaste);
     let _ = out.execute(DisableMouseCapture);
+    // ORDER MATTERS: crossterm's `DisableMouseCapture` restores the console
+    // mode it saved at startup, and a ConPTY child's initial mode already has
+    // `ENABLE_MOUSE_INPUT` set (measured 0x01f7) — so that call RE-ENABLES
+    // mouse reporting (conhost mirrors it as `ESC[?1003;1006h`). Clearing the
+    // bit must therefore happen AFTER it; the earlier clear inside
+    // `teardown_terminal_modes` is undone by this very call.
+    let _ = crate::stdin_buffer::disable_windows_mouse_input();
+    // Last writes on the normal quit path: the explicit pointer/focus disables
+    // the outer terminal honors (`reset_pointer_modes`).
+    let _ = reset_pointer_modes(out);
     // Idempotent: `core.stop` closed the writer; this covers a stop that
     // returned early (empty frame) and documents the teardown order.
     core.terminal().close_writer();

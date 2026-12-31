@@ -31,9 +31,15 @@
 //! `pagedown`, `space`, or a single character (`v`, `1`, …). The settings
 //! value may be one string or an array of strings.
 
-use std::collections::BTreeMap;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// The engine-free keymap crate's scope enum, binding kinds and registry,
+/// re-exported so the TUI's dispatch tables — and the wiring tests — can name
+/// the same rows the snapshot resolves without depending on `pir-keymap`
+/// directly.
+pub use pir_keymap::{
+    BindingDef, BindingKind, DiagnosticKind, KeyScope, ResolveSource, KEYMAP_DEFINITIONS,
+};
 
 /// Every bindable TUI action. The name string is the key used in the
 /// settings `keybindings` object (camelCase).
@@ -125,59 +131,52 @@ impl TuiAction {
         ]
     }
 
-    /// Defaults equal to the previously hardcoded pir key handling — with
-    /// the upstream Windows/WSL variants for the two ids whose win32 chords
-    /// differ (core/keybindings.ts:67-78): follow-up `ctrl+q` (win) /
-    /// `alt+enter`, paste `alt+v`+`ctrl+v` (win) / `ctrl+v`.
-    fn default_bindings(self) -> Vec<KeyCombo> {
-        let windows = pir_core::config::keybindings::use_windows_keybindings();
-        let combos = match self {
-            TuiAction::Submit => vec!["enter"],
-            TuiAction::Newline => vec!["shift+enter", "ctrl+j"],
-            TuiAction::Abort => vec!["esc"],
-            TuiAction::Clear => vec!["ctrl+c"],
-            TuiAction::Exit => vec!["ctrl+d"],
-            TuiAction::HistoryPrevious => vec!["alt+up"],
-            TuiAction::HistoryNext => vec!["alt+down"],
-            TuiAction::AutocompleteAccept => vec!["tab"],
-            TuiAction::AutocompleteClose => vec!["esc"],
-            TuiAction::AutocompleteUp => vec!["up"],
-            TuiAction::AutocompleteDown => vec!["down"],
-            // "backtab": crossterm normalizes Shift+Tab to BackTab on both
-            // Windows (VK_TAB+SHIFT) and Unix (`\x1b[Z`), so the literal
-            // "shift+tab" chord alone never matches a real event.
-            TuiAction::ThinkingCycle => vec!["shift+tab", "backtab"],
-            // `app.model.select` is `ctrl+l` upstream. `ctrl+p` is NOT part
-            // of the selector defaults: it is upstream's
-            // `app.model.cycleForward` and is dispatched as a model cycle
-            // through the `app.*` id table (`matches_app_id`), so a user
-            // override of either id applies independently.
-            TuiAction::ModelSelector => vec!["ctrl+l"],
-            // pir extension, no upstream id: upstream reaches the
-            // thinking-level selector through `/thinking`. DELIBERATE: the
-            // chord also shadows upstream's non-Windows
-            // `app.model.cycleBackward` (`shift+ctrl+p`) — since
-            // cycle-backward is unwired (see above), the chord stays usable
-            // instead of dead.
-            TuiAction::ThinkingSelector => vec!["ctrl+shift+p"],
-            TuiAction::ToolExpand => vec!["ctrl+o"],
-            // Windows terminals that pass Ctrl+V through keep it as a
-            // second paste chord (#11780); terminals that handle it never
-            // deliver the key.
-            TuiAction::Paste if windows => vec!["alt+v", "ctrl+v"],
-            TuiAction::Paste => vec!["ctrl+v"],
-            TuiAction::FollowUp if windows => vec!["ctrl+q"],
-            TuiAction::FollowUp => vec!["alt+enter"],
-            TuiAction::CopyMessage => vec!["ctrl+x"],
-            // No upstream id; `ctrl+shift+a` (subagent run list) and
-            // `ctrl+shift+t` (todo dock) are taken, `ctrl+t` is thinking.
-            TuiAction::AgentViewCycle => vec!["ctrl+shift+s"],
-            // alt+o works in legacy and modern terminals alike; the
-            // ctrl+shift+o alias covers terminals that swallow alt chords.
-            TuiAction::ToolOutput => vec!["alt+o", "ctrl+shift+o"],
-        };
-        combos.into_iter().filter_map(parse_key).collect()
+    /// The registry id this action dispatches. The legacy camelCase name and
+    /// the canonical id both resolve to it.
+    pub fn binding_id(self) -> &'static str {
+        match self {
+            TuiAction::Submit => "tui.input.submit",
+            TuiAction::Newline => "tui.input.newLine",
+            TuiAction::Abort => "app.interrupt",
+            TuiAction::Clear => "app.clear",
+            TuiAction::Exit => "app.exit",
+            TuiAction::HistoryPrevious => "tui.editor.historyPrevious",
+            TuiAction::HistoryNext => "tui.editor.historyNext",
+            TuiAction::AutocompleteAccept => "tui.input.tab",
+            TuiAction::AutocompleteClose => "tui.autocomplete.close",
+            TuiAction::AutocompleteUp => "tui.select.up",
+            TuiAction::AutocompleteDown => "tui.select.down",
+            TuiAction::ThinkingCycle => "app.thinking.cycle",
+            TuiAction::ModelSelector => "app.model.select",
+            TuiAction::ThinkingSelector => "app.thinking.select",
+            TuiAction::ToolExpand => "app.tools.expand",
+            TuiAction::Paste => "app.clipboard.pasteImage",
+            TuiAction::FollowUp => "app.message.followUp",
+            TuiAction::CopyMessage => "app.message.copy",
+            TuiAction::AgentViewCycle => "app.view.agentCycle",
+            TuiAction::ToolOutput => "app.tools.output",
+        }
     }
+
+    /// The scope the action is queried in. The snapshot resolves its chain.
+    pub fn scope(self) -> pir_keymap::KeyScope {
+        use pir_keymap::KeyScope;
+        match self {
+            TuiAction::Submit
+            | TuiAction::Newline
+            | TuiAction::HistoryPrevious
+            | TuiAction::HistoryNext
+            | TuiAction::ToolExpand => KeyScope::Editor,
+            TuiAction::AutocompleteAccept
+            | TuiAction::AutocompleteClose
+            | TuiAction::AutocompleteUp
+            | TuiAction::AutocompleteDown => KeyScope::Autocomplete,
+            _ => KeyScope::Global,
+        }
+    }
+
+    // Defaults live in the unified registry (`KEYMAP_DEFINITIONS`); this
+    // action enum only names the ids the TUI dispatches.
 
     /// Resolve an action from its settings name.
     pub fn from_name(name: &str) -> Option<TuiAction> {
@@ -244,6 +243,28 @@ impl TuiAction {
             _ => None,
         }
     }
+}
+
+/// The [`TuiAction`] whose canonical id is `id` (binding id, `tui.*` id or
+/// `app.*` id). Used by layer merging so a newer spelling of one action wins
+/// across namespaces.
+/// Normalize a freshly parsed settings/`keybindings.json` layer to canonical
+/// ids. Legacy camelCase names are inserted first so a canonical spelling
+/// always wins regardless of the object's iteration order; unknown ids are
+/// kept (not filtered) so [`pir_keymap::resolve`] can report them.
+fn canonical_user_layer(raw: pir_keymap::UserLayer) -> pir_keymap::UserLayer {
+    let mut layer = pir_keymap::UserLayer::new();
+    for (name, entry) in &raw {
+        if let Some(id) = pir_keymap::legacy_alias(name) {
+            layer.entry(id.to_owned()).or_insert_with(|| entry.clone());
+        }
+    }
+    for (name, entry) in raw {
+        if pir_keymap::legacy_alias(&name).is_none() {
+            layer.insert(name, entry);
+        }
+    }
+    layer
 }
 
 /// One upstream `tui.*` keybinding definition (upstream `TUI_KEYBINDINGS`,
@@ -509,17 +530,6 @@ pub fn tui_effective_default_keys(id: &str) -> Option<Vec<&'static str>> {
     )
 }
 
-/// The parsed effective default chords for one registered `tui.*` id (the
-/// platform-resolved [`tui_effective_default_keys_for`] through the shared
-/// key parser).
-fn tui_effective_default_combos_for(id: &str) -> Option<Vec<KeyCombo>> {
-    tui_effective_default_keys(id).map(|keys| {
-        keys.iter()
-            .filter_map(|key| parse_key(key))
-            .collect::<Vec<_>>()
-    })
-}
-
 /// One key chord: a `crossterm` key code plus modifier flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCombo {
@@ -582,81 +592,18 @@ impl KeyCombo {
     }
 }
 
-/// `f1`..=`f12` (the function-key name set both the settings schema and the
-/// upstream key grammar accept).
-fn is_function_key(key: &str) -> bool {
-    key.len() >= 2
-        && key.starts_with('f')
-        && key[1..]
-            .parse::<u8>()
-            .is_ok_and(|number| (1..=12).contains(&number))
-}
-
-/// Parse a key string (`"ctrl+shift+p"`, `"enter"`, `"v"`, …).
+/// Parse a key string (`"ctrl+shift+p"`, `"enter"`, `"v"`, `"ctrl++"`, …).
+///
+/// This is a thin adapter over the one shared grammar
+/// ([`pir_keymap::parse_chord`]): the settings loader, `keybindings.json`,
+/// the schema, plugin registration and terminal event matching all accept
+/// exactly the same spellings (`pgup`, a literal `+`, duplicate-modifier
+/// rejection, alias names). Keeping a second parser here is what let
+/// schema-valid chords be silently dropped.
 pub fn parse_key(spec: &str) -> Option<KeyCombo> {
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut super_mod = false;
-    let mut code = None;
-    let parts: Vec<&str> = spec
-        .split('+')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    for (index, part) in parts.iter().enumerate() {
-        let is_last = index + 1 == parts.len();
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" if !is_last => ctrl = true,
-            "alt" | "meta" | "opt" if !is_last => alt = true,
-            "super" | "cmd" | "command" | "win" if !is_last => super_mod = true,
-            "shift" if !is_last => shift = true,
-            key => {
-                if !is_last {
-                    // Modifier appearing after a key: reject.
-                    return None;
-                }
-                code = Some(match key {
-                    "enter" | "return" => KeyCode::Enter,
-                    "esc" | "escape" => KeyCode::Esc,
-                    "tab" => KeyCode::Tab,
-                    "backtab" => KeyCode::BackTab,
-                    "backspace" => KeyCode::Backspace,
-                    "delete" | "del" => KeyCode::Delete,
-                    "insert" | "ins" => KeyCode::Insert,
-                    "up" => KeyCode::Up,
-                    "down" => KeyCode::Down,
-                    "left" => KeyCode::Left,
-                    "right" => KeyCode::Right,
-                    "home" => KeyCode::Home,
-                    "end" => KeyCode::End,
-                    "pageup" => KeyCode::PageUp,
-                    "pagedown" | "pgdn" => KeyCode::PageDown,
-                    "space" => KeyCode::Char(' '),
-                    // Function keys f1-f12 (upstream named-key grammar; the
-                    // settings schema already accepts them).
-                    _ if is_function_key(key) => KeyCode::F(key[1..].parse::<u8>().ok()?),
-                    _ => {
-                        let mut chars = part.chars();
-                        let first = chars.next()?;
-                        if chars.next().is_some() {
-                            return None;
-                        }
-                        // Settings are case-insensitive for single letters;
-                        // `shift` remains the explicit modifier.
-                        KeyCode::Char(first.to_ascii_lowercase())
-                    }
-                });
-            }
-        }
-    }
-    Some(KeyCombo {
-        code: code?,
-        ctrl,
-        alt,
-        shift,
-        super_mod,
-    })
+    pir_keymap::parse_chord(spec)
+        .ok()
+        .map(|chord| combo_from_chord(&chord))
 }
 
 /// The canonical spelling of one chord spec: parse through [`parse_key`] and
@@ -682,31 +629,207 @@ pub fn canonical_key_spec(spec: &str) -> Option<String> {
     parse_key(spec).map(|combo| super::terminal::combo_text(&combo))
 }
 
+fn combo_from_chord(chord: &pir_keymap::KeyChord) -> KeyCombo {
+    use pir_keymap::KeyCode as KC;
+    let code = match chord.code {
+        KC::Char(c) => KeyCode::Char(c),
+        KC::Enter => KeyCode::Enter,
+        KC::Esc => KeyCode::Esc,
+        KC::Tab => KeyCode::Tab,
+        KC::BackTab => KeyCode::BackTab,
+        KC::Backspace => KeyCode::Backspace,
+        KC::Delete => KeyCode::Delete,
+        KC::Insert => KeyCode::Insert,
+        KC::Up => KeyCode::Up,
+        KC::Down => KeyCode::Down,
+        KC::Left => KeyCode::Left,
+        KC::Right => KeyCode::Right,
+        KC::Home => KeyCode::Home,
+        KC::End => KeyCode::End,
+        KC::PageUp => KeyCode::PageUp,
+        KC::PageDown => KeyCode::PageDown,
+        KC::F(number) => KeyCode::F(number),
+    };
+    KeyCombo {
+        code,
+        ctrl: chord.ctrl,
+        alt: chord.alt,
+        shift: chord.shift,
+        super_mod: chord.super_mod,
+    }
+}
+
+/// Convert one terminal key event into the shared chord grammar.
+fn event_chord(key: &KeyEvent) -> Option<pir_keymap::KeyChord> {
+    use pir_keymap::KeyCode as KC;
+    let code = match key.code {
+        KeyCode::Char(c) => KC::Char(c.to_ascii_lowercase()),
+        KeyCode::Enter => KC::Enter,
+        KeyCode::Esc => KC::Esc,
+        KeyCode::Tab => KC::Tab,
+        KeyCode::BackTab => KC::BackTab,
+        KeyCode::Backspace => KC::Backspace,
+        KeyCode::Delete => KC::Delete,
+        KeyCode::Insert => KC::Insert,
+        KeyCode::Up => KC::Up,
+        KeyCode::Down => KC::Down,
+        KeyCode::Left => KC::Left,
+        KeyCode::Right => KC::Right,
+        KeyCode::Home => KC::Home,
+        KeyCode::End => KC::End,
+        KeyCode::PageUp => KC::PageUp,
+        KeyCode::PageDown => KC::PageDown,
+        KeyCode::F(number) => KC::F(number),
+        _ => return None,
+    };
+    Some(pir_keymap::KeyChord {
+        code,
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+        super_mod: key.modifiers.contains(KeyModifiers::SUPER),
+    })
+}
+
+/// One focused-list action, resolved from the generic `tui.select.*` ids
+/// (upstream `SelectList.handleInput`). Every windowed list in the TUI —
+/// dialogs, selector overlays, the session picker, the settings menu, the
+/// tool-output pager, the trust/auth/import prompts — routes through this
+/// enum, so a `tui.select.*` override moves the key in all of them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Confirm,
+    Cancel,
+}
+
+impl SelectKey {
+    /// The action one resolved binding id names, or `None` for ids outside the
+    /// `tui.select.*` family.
+    pub fn from_id(id: &str) -> Option<SelectKey> {
+        Some(match id {
+            "tui.select.up" => SelectKey::Up,
+            "tui.select.down" => SelectKey::Down,
+            "tui.select.pageUp" => SelectKey::PageUp,
+            "tui.select.pageDown" => SelectKey::PageDown,
+            "tui.select.confirm" => SelectKey::Confirm,
+            "tui.select.cancel" => SelectKey::Cancel,
+            _ => return None,
+        })
+    }
+
+    /// The canonical id this action dispatches.
+    pub fn id(self) -> &'static str {
+        match self {
+            SelectKey::Up => "tui.select.up",
+            SelectKey::Down => "tui.select.down",
+            SelectKey::PageUp => "tui.select.pageUp",
+            SelectKey::PageDown => "tui.select.pageDown",
+            SelectKey::Confirm => "tui.select.confirm",
+            SelectKey::Cancel => "tui.select.cancel",
+        }
+    }
+}
+
+/// The surfaces that can own the focus for one key press.
+///
+/// Every dispatch site builds the context it is in and resolves the key
+/// through [`Self::scope_chain`] — the innermost focused scope first — so the
+/// same chord can mean different things per surface without any global chord
+/// table. The flags are ordered by focus priority: a modal dialog outranks an
+/// overlay, which outranks the search box, the alt-screen viewport, the
+/// autocomplete popup and finally the plain editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyContext {
+    /// A modal extension/internal dialog owns the input.
+    pub dialog: bool,
+    /// A typed selector overlay (model/thinking/tree/scoped-models) is open.
+    pub overlay: bool,
+    /// The autocomplete popup is open over the editor.
+    pub autocomplete: bool,
+    /// The alternate-screen transcript (fullscreen) is the focused surface.
+    pub alt_screen: bool,
+    /// The alt-screen transcript search box owns the input.
+    pub search: bool,
+}
+
+impl KeyContext {
+    /// The plain editor over the global app actions.
+    pub fn editor() -> Self {
+        Self::default()
+    }
+
+    pub fn with_dialog(mut self, open: bool) -> Self {
+        self.dialog = open;
+        self
+    }
+
+    pub fn with_overlay(mut self, open: bool) -> Self {
+        self.overlay = open;
+        self
+    }
+
+    pub fn with_autocomplete(mut self, open: bool) -> Self {
+        self.autocomplete = open;
+        self
+    }
+
+    pub fn with_alt_screen(mut self, open: bool) -> Self {
+        self.alt_screen = open;
+        self
+    }
+
+    pub fn with_search(mut self, open: bool) -> Self {
+        self.search = open;
+        self
+    }
+
+    /// The active scope chain, innermost first.
+    pub fn scope_chain(&self) -> &'static [pir_keymap::KeyScope] {
+        use pir_keymap::KeyScope;
+        if self.dialog {
+            KeyScope::Dialog.chain()
+        } else if self.overlay {
+            KeyScope::Overlay.chain()
+        } else if self.search {
+            KeyScope::Search.chain()
+        } else if self.alt_screen {
+            KeyScope::AltScreen.chain()
+        } else if self.autocomplete {
+            KeyScope::Autocomplete.chain()
+        } else {
+            KeyScope::Editor.chain()
+        }
+    }
+
+    /// [`Keybindings::lookup_chain`] over the active surface.
+    pub fn lookup<'a>(&self, kb: &'a Keybindings, key: &KeyEvent) -> Option<&'a str> {
+        kb.lookup_chain(self.scope_chain(), key)
+    }
+
+    /// [`Keybindings::select_action`] over the active surface.
+    pub fn select_action(&self, kb: &Keybindings, key: &KeyEvent) -> Option<SelectKey> {
+        kb.select_action(self.scope_chain(), key)
+    }
+}
+
 /// The resolved keybinding map (upstream `KeybindingsManager`, minimized).
 #[derive(Debug, Clone)]
 pub struct Keybindings {
-    map: BTreeMap<TuiAction, Vec<KeyCombo>>,
-    /// Settings overrides keyed by the canonical upstream `tui.*` id
-    /// (registered ids only, upstream `rebuild`). The per-id dispatch wiring
-    /// into `terminal.rs` is a recorded follow-up; today this carries the
-    /// override data plane, and the ids that map onto a [`TuiAction`]
-    /// additionally apply through `map` (see [`Keybindings::from_settings`]).
-    id_overrides: BTreeMap<&'static str, Vec<KeyCombo>>,
-    /// Settings overrides for the `app.*` id namespace
-    /// (`pir_core::config::keybindings::default_keybinding_definitions` ids:
-    /// `app.editor.external`, `app.message.dequeue`, `app.models.save`, …).
-    /// Unregistered ids never match, mirroring the `tui.*` behavior.
-    app_overrides: BTreeMap<&'static str, Vec<KeyCombo>>,
-    /// Settings overrides for the `tui.altScreen.*` viewport family (W11-C).
-    /// The family is routed from the app layer (`altscreen_search.rs`), not
-    /// the frozen `tui.*` registry, so its overrides are kept separately and
-    /// read through [`Keybindings::alt_id_combos`]. An explicit empty list is
-    /// an override (it turns the id's upstream default off).
-    alt_overrides: BTreeMap<&'static str, Vec<KeyCombo>>,
-    /// Actions an input source explicitly named (used to layer
-    /// `settings.json` on top of `keybindings.json`: only explicitly named
-    /// actions are copied, never the untouched defaults).
-    explicit: std::collections::BTreeSet<TuiAction>,
+    /// The explicit user layer, alias-normalized to canonical ids. Unknown ids
+    /// are kept (not filtered here) so the resolver can diagnose them; plugin
+    /// ids are kept for the same reason and resolve once contributions are
+    /// layered in.
+    user: pir_keymap::UserLayer,
+    /// Parse diagnostics from the raw settings value (invalid chords,
+    /// non-string entries). `resolve` adds unknown-id and shadowing
+    /// diagnostics when the snapshot is built.
+    load_diagnostics: Vec<pir_keymap::Diagnostic>,
+    /// The resolved registry view all lookups use — the single dispatch truth.
+    snapshot: pir_keymap::KeymapSnapshot,
 }
 
 impl Default for Keybindings {
@@ -716,19 +839,65 @@ impl Default for Keybindings {
 }
 
 impl Keybindings {
-    /// Defaults only (equals the previously hardcoded behavior).
+    /// Defaults only (the unified registry's platform defaults).
     pub fn new() -> Self {
-        let mut map = BTreeMap::new();
-        for action in TuiAction::all() {
-            map.insert(*action, action.default_bindings());
-        }
-        Self {
-            map,
-            id_overrides: BTreeMap::new(),
-            app_overrides: BTreeMap::new(),
-            alt_overrides: BTreeMap::new(),
-            explicit: std::collections::BTreeSet::new(),
-        }
+        let mut bindings = Self {
+            user: pir_keymap::UserLayer::new(),
+            load_diagnostics: Vec::new(),
+            snapshot: pir_keymap::KeymapSnapshot::build(
+                0,
+                pir_keymap::KeyPlatform::host(),
+                &pir_keymap::UserLayer::new(),
+                &[],
+            ),
+        };
+        bindings.snapshot = bindings.build_snapshot();
+        bindings
+    }
+
+    /// Build the registry snapshot from the explicit user layer.
+    fn build_snapshot(&self) -> pir_keymap::KeymapSnapshot {
+        self.build_snapshot_with(&[])
+    }
+
+    /// Build the registry snapshot with plugin/extension contributions layered
+    /// over the built-ins and user overrides.
+    pub fn with_contributions(&self, contributions: &[pir_keymap::Contribution]) -> Self {
+        let mut next = self.clone();
+        next.snapshot = next.build_snapshot_with(contributions);
+        next
+    }
+
+    fn build_snapshot_with(
+        &self,
+        contributions: &[pir_keymap::Contribution],
+    ) -> pir_keymap::KeymapSnapshot {
+        let mut snapshot = pir_keymap::KeymapSnapshot::build(
+            0,
+            pir_keymap::KeyPlatform::host(),
+            &self.user,
+            contributions,
+        );
+        snapshot
+            .diagnostics
+            .extend(self.load_diagnostics.iter().cloned());
+        snapshot
+    }
+
+    /// Same-scope chord collisions from the current snapshot.
+    pub fn conflicts(&self) -> &[pir_keymap::Conflict] {
+        &self.snapshot.conflicts
+    }
+
+    /// Non-fatal resolution diagnostics (unknown ids, invalid chords,
+    /// shadowed bindings).
+    pub fn diagnostics(&self) -> &[pir_keymap::Diagnostic] {
+        &self.snapshot.diagnostics
+    }
+
+    /// The effective binding for one id (default/override/plugin), if any.
+    pub fn keymap_binding(&self, id: &str) -> Option<&pir_keymap::EffectiveBinding> {
+        self.snapshot.binding(id)
     }
 
     /// Resolve from the raw settings `keybindings` value (an object mapping
@@ -741,78 +910,24 @@ impl Keybindings {
     /// one action are present, the canonical id wins (upstream treats the
     /// dotted ids as the primary namespace).
     pub fn from_settings(value: Option<&serde_json::Value>) -> Result<Self, String> {
-        let mut bindings = Self::new();
         let Some(value) = value else {
-            return Ok(bindings);
+            return Ok(Self::new());
         };
-        let Some(object) = value.as_object() else {
+        if !value.is_object() {
             return Err(format!(
                 "keybindings must be an object, got {}",
                 type_name_of(value)
             ));
-        };
-        // First pass: parse every entry to chords, keyed by the raw settings
-        // name (two passes keep the canonical-over-legacy rule independent of
-        // the settings object's entry order). An EXPLICIT EMPTY LIST is kept:
-        // upstream `rebuild` resolves `userKeys === undefined ? defaults :
-        // normalizeKeys(userKeys)`, so `[]` is an override that turns the id's
-        // default chords off (keybindings.ts:263-267). A non-empty list whose
-        // chords all fail to parse keeps the pre-existing fallback (a typo
-        // must not silently unbind a default).
-        let mut parsed: BTreeMap<&str, Vec<KeyCombo>> = BTreeMap::new();
-        for (name, spec) in object {
-            let specs: Vec<&str> = match spec {
-                serde_json::Value::String(text) => vec![text.as_str()],
-                serde_json::Value::Array(list) => {
-                    list.iter().filter_map(serde_json::Value::as_str).collect()
-                }
-                _ => Vec::new(),
-            };
-            let combos: Vec<KeyCombo> = specs.iter().filter_map(|key| parse_key(key)).collect();
-            let explicit_empty = matches!(spec, serde_json::Value::Array(list) if list.is_empty());
-            if !combos.is_empty() || explicit_empty {
-                parsed.insert(name.as_str(), combos);
-            }
         }
-        // Second pass: registered `tui.*` ids land in the id-keyed override
-        // map (upstream `if (!(keybinding in this.definitions)) continue;`),
-        // `app.*` ids land in the app-override map, and each action takes its
-        // canonical id's chords when present.
-        for (name, combos) in &parsed {
-            if let Some(id) = tui_keybinding_definition(name).map(|definition| definition.id) {
-                bindings.id_overrides.insert(id, combos.clone());
-            }
-            // W11-C: the routed `tui.altScreen.*` family accepts overrides
-            // through the app-layer table too (the frozen `tui.*` registry
-            // deliberately omits it).
-            if let Some(id) = super::altscreen_search::alt_screen_id(name) {
-                bindings.alt_overrides.insert(id, combos.clone());
-            }
-            // Every id in the app table accepts an override — including the
-            // startup-hint ids (`app.model.cycleForward`, `app.interrupt`, …)
-            // whose defaults live in [`hint_default_keys`] rather than the
-            // config definitions registry. Upstream has ONE `APP_KEYBINDINGS`
-            // map for both, so a keybindings.json entry for any of them must
-            // win over the default.
-            if let Some(id) = default_app_ids().iter().copied().find(|id| *id == *name) {
-                bindings.app_overrides.insert(id, combos.clone());
-            }
-        }
-        for action in TuiAction::all() {
-            // Canonical ids win over the legacy camelCase name. An action has
-            // at most one canonical id, in the `tui.*` or the `app.*`
-            // namespace (`app.interrupt`, `app.clear`, …), and both spellings
-            // are resolved at their own dispatch site.
-            let canonical = action
-                .upstream_id()
-                .and_then(|id| parsed.get(id))
-                .or_else(|| action.app_upstream_id().and_then(|id| parsed.get(id)));
-            let legacy = parsed.get(action.name());
-            if let Some(combos) = canonical.or(legacy) {
-                bindings.map.insert(*action, combos.clone());
-                bindings.explicit.insert(*action);
-            }
-        }
+        // One grammar, one parser: the settings layer is parsed by
+        // `pir_keymap::user_layer_from_value`, the same entry point the plugin
+        // layer and `/keys` validation use. Invalid chords and non-string
+        // values become diagnostics instead of vanishing here.
+        let (raw, load_diagnostics) = pir_keymap::user_layer_from_value(value);
+        let mut bindings = Self::new();
+        bindings.user = canonical_user_layer(raw);
+        bindings.load_diagnostics = load_diagnostics;
+        bindings.snapshot = bindings.build_snapshot();
         Ok(bindings)
     }
 
@@ -823,7 +938,7 @@ impl Keybindings {
     ///
     /// Precedence, lowest to highest:
     ///
-    /// 1. the hardcoded [`TuiAction`] / registry defaults;
+    /// 1. the [`pir_keymap::KEYMAP_DEFINITIONS`] registry defaults;
     /// 2. every action named in `keybindings.json` (the file loader has
     ///    already migrated legacy names and dropped invalid chords);
     /// 3. the `settings.json` `keybindings` object.
@@ -844,12 +959,13 @@ impl Keybindings {
                 ));
             }
         }
-        // Build the file layer through the same resolver (it migrates legacy
-        // names, keeps explicit empty lists and drops unknown names), then
-        // overlay the settings layer. Overlaying — instead of merging the raw
-        // objects — keeps the documented precedence: a settings entry wins
-        // for its ACTION even when the file spelled the canonical id and the
-        // settings entry used the legacy camelCase name.
+        // Build the file layer through the same parser (it migrates legacy
+        // names and keeps explicit empty lists; unknown ids are retained so
+        // the resolver can diagnose them), then overlay the settings layer.
+        // Overlaying — instead of merging the raw objects — keeps the
+        // documented precedence: a settings entry wins for its ACTION even
+        // when the file spelled the canonical id and the settings entry used
+        // the legacy camelCase name.
         let file_value = file.map(|file| {
             let mut object = serde_json::Map::new();
             for (name, chords) in &file.bindings {
@@ -878,105 +994,109 @@ impl Keybindings {
         Ok(bindings)
     }
 
-    /// Overlay one resolved layer on this one. Only actions the layer
-    /// explicitly named are copied (its untouched defaults must not clobber
-    /// this layer's values); every id-keyed override is merged because the
-    /// override maps only ever contain explicit entries.
+    /// Overlay one resolved layer on this one. Both layers are already
+    /// canonicalized, so a newer layer's entry simply replaces the older one
+    /// for the same id — including an explicit `[]` unbind.
     fn apply_layer(&mut self, layer: &Self) {
-        for action in &layer.explicit {
-            if let Some(combos) = layer.map.get(action) {
-                self.map.insert(*action, combos.clone());
-                self.explicit.insert(*action);
-            }
+        for (id, entry) in &layer.user {
+            self.user.insert(id.clone(), entry.clone());
         }
-        self.id_overrides.extend(
-            layer
-                .id_overrides
-                .iter()
-                .map(|(id, combos)| (*id, combos.clone())),
-        );
-        self.app_overrides.extend(
-            layer
-                .app_overrides
-                .iter()
-                .map(|(id, combos)| (*id, combos.clone())),
-        );
-        self.alt_overrides.extend(
-            layer
-                .alt_overrides
-                .iter()
-                .map(|(id, combos)| (*id, combos.clone())),
-        );
+        self.load_diagnostics
+            .extend(layer.load_diagnostics.iter().cloned());
+        self.snapshot = self.build_snapshot();
     }
 
     /// Does `key` trigger `action`?
     pub fn matches(&self, action: TuiAction, key: &KeyEvent) -> bool {
-        self.map
-            .get(&action)
-            .is_some_and(|combos| combos.iter().any(|combo| combo.matches(key)))
+        let Some(chord) = event_chord(key) else {
+            return false;
+        };
+        self.snapshot.lookup_scope(action.scope(), chord) == Some(action.binding_id())
     }
 
-    /// The resolved chords for one registered `tui.*` id: the settings
-    /// override when present, otherwise the platform-resolved effective
-    /// default (upstream `KEYBINDINGS` over `TUI_KEYBINDINGS` — see
-    /// [`tui_effective_default_keys_for`]; empty for the two history ids).
-    /// `None` for unregistered ids.
+    /// The resolved chords for one registered id (either namespace). The
+    /// snapshot is the single source: defaults, platform variants, user
+    /// overrides, explicit unbinds and plugin ids all resolve there.
     pub fn keys_for_id(&self, id: &str) -> Option<Vec<KeyCombo>> {
-        if let Some(overrides) = self.id_overrides.get(id) {
-            return Some(overrides.clone());
-        }
-        tui_effective_default_combos_for(id)
+        let binding = self.snapshot.binding(id)?;
+        Some(binding.chords.iter().map(combo_from_chord).collect())
     }
 
     /// The settings override for one `tui.altScreen.*` viewport id, if the
-    /// settings value named it (W11-C). `None` means "no override": the
-    /// alt-screen router falls back to the upstream-verbatim defaults in
-    /// `altscreen_search::ALT_SCREEN_KEYBINDINGS`.
+    /// settings value named it (W11-C). `None` means "no override".
     pub fn alt_id_combos(&self, id: &str) -> Option<Vec<KeyCombo>> {
-        self.alt_overrides.get(id).cloned()
-    }
-
-    /// Does `key` match one registered `tui.*` id? (`None`-safe: unregistered
-    /// ids never match.)
-    pub fn matches_id(&self, id: &str, key: &KeyEvent) -> bool {
-        self.keys_for_id(id)
-            .is_some_and(|combos| combos.iter().any(|combo| combo.matches(key)))
-    }
-
-    /// Does the settings value install an EXPLICIT override for `id`? `None`
-    /// for ids no override names. The `tui.altScreen.*` viewport family
-    /// resolves its ids from the app layer (`altscreen_search.rs`), which
-    /// needs to tell "no override, use the upstream default" from "override
-    /// wins, even when it is empty".
-    pub fn has_id_override(&self, id: &str) -> bool {
-        self.id_overrides.contains_key(id)
-    }
-
-    /// The resolved chords for one `app.*` id: the settings override when
-    /// present, otherwise the upstream-verbatim default from
-    /// [`pir_core::config::keybindings::default_keybinding_definitions`], else
-    /// the startup-hint default table ([`hint_default_keys`]) for the ids
-    /// pir's config registry does not register (upstream `APP_KEYBINDINGS`).
-    /// `None` for unregistered ids.
-    pub fn keys_for_app_id(&self, id: &str) -> Option<Vec<KeyCombo>> {
-        if let Some(overrides) = self.app_overrides.get(id) {
-            return Some(overrides.clone());
-        }
-        if let Some(keys) = pir_core::config::keybindings::default_keys_for(id) {
-            return Some(keys.iter().filter_map(|key| parse_key(key)).collect());
-        }
-        hint_default_keys(id).map(|keys| {
-            keys.iter()
-                .filter_map(|key| parse_key(key))
-                .collect::<Vec<_>>()
+        let entry = self.user.get(id)?;
+        Some(match entry {
+            pir_keymap::UserEntry::Unbound => Vec::new(),
+            pir_keymap::UserEntry::Chords(chords) => chords.iter().map(combo_from_chord).collect(),
         })
     }
 
-    /// Does `key` match one `app.*` id? (`None`-safe: unregistered ids never
-    /// match.)
+    /// Does `key` match one registered id? (`None`-safe: unknown ids never
+    /// match. The id's declared scope supplies the lookup chain.)
+    pub fn matches_id(&self, id: &str, key: &KeyEvent) -> bool {
+        let Some(definition) = pir_keymap::definition_by_id(id) else {
+            return false;
+        };
+        let Some(chord) = event_chord(key) else {
+            return false;
+        };
+        // Multi-scope ids (`app.models.save` is valid in both the model and
+        // scoped-models selectors) must match in every declared scope.
+        definition
+            .scopes
+            .iter()
+            .any(|scope| self.snapshot.lookup_scope(*scope, chord) == Some(id))
+    }
+
+    /// Does the settings value install an EXPLICIT override for `id`? `false`
+    /// for ids no override names.
+    pub fn has_id_override(&self, id: &str) -> bool {
+        self.user.contains_key(id)
+    }
+
+    /// The resolved chords for one `app.*` id (same snapshot lookup).
+    pub fn keys_for_app_id(&self, id: &str) -> Option<Vec<KeyCombo>> {
+        self.keys_for_id(id)
+    }
+
+    /// Does `key` match one `app.*` id? (`None`-safe.)
     pub fn matches_app_id(&self, id: &str, key: &KeyEvent) -> bool {
-        self.keys_for_app_id(id)
-            .is_some_and(|combos| combos.iter().any(|combo| combo.matches(key)))
+        self.matches_id(id, key)
+    }
+
+    /// Resolve one key press to the binding id that WINS in `scopes`
+    /// (innermost scope first), or `None` when no scope in the chain binds it.
+    ///
+    /// This is the dispatch primitive: every key handler builds the active
+    /// surface's chain ([`KeyContext::scope_chain`] or a `KeyScope::chain`)
+    /// and matches on the returned id, so one chord can mean different things
+    /// per focused component without any global chord table.
+    pub fn lookup_chain(&self, scopes: &[pir_keymap::KeyScope], key: &KeyEvent) -> Option<&str> {
+        let chord = event_chord(key)?;
+        self.snapshot.lookup(scopes, chord)
+    }
+
+    /// [`Self::lookup_chain`] over one scope's implicit chain
+    /// ([`pir_keymap::KeyScope::chain`]).
+    pub fn lookup(&self, scope: pir_keymap::KeyScope, key: &KeyEvent) -> Option<&str> {
+        self.lookup_chain(scope.chain(), key)
+    }
+
+    /// The focused-list action one key press maps to in `scopes`, resolved
+    /// from the `tui.select.*` ids (`up`/`down`/`pageUp`/`pageDown`/
+    /// `confirm`/`cancel`).
+    ///
+    /// `None` means the key is not a list action for the focused surface —
+    /// including an id the user REBOUND away from its upstream default: an
+    /// override replaces the default chords (upstream `rebuild`), so a
+    /// rebound `tui.select.confirm` really stops Enter from confirming.
+    pub fn select_action(
+        &self,
+        scopes: &[pir_keymap::KeyScope],
+        key: &KeyEvent,
+    ) -> Option<SelectKey> {
+        SelectKey::from_id(self.lookup_chain(scopes, key)?)
     }
 
     /// The display text for one `app.*` id's first binding (the startup
@@ -987,40 +1107,11 @@ impl Keybindings {
             .unwrap_or_default()
     }
 
-    /// The startup-header key text for one hint id (upstream `keyText` over
-    /// `getKeybindings().getKeys(id)`, keybinding-hints.ts:34-36): the
-    /// settings override when the id is registered, else the upstream
-    /// platform default; multiple chords join with `/`. Empty when unbound.
-    ///
-    /// Delta vs upstream: only ids registered in
-    /// [`pir_core::config::keybindings::default_keybinding_definitions`]
-    /// (`app.editor.external`, `app.message.dequeue`) honor settings
-    /// overrides; the remaining hint ids resolve from the platform default
-    /// table because pir's settings plumbing registers only those.
+    /// The startup-header key text for one hint id. Resolves through the same
+    /// snapshot every other lookup uses, so a header hint can never disagree
+    /// with the key that actually dispatches.
     pub fn hint_key_text(&self, id: &str) -> String {
-        if let Some(combos) = self.app_overrides.get(id) {
-            return combos
-                .iter()
-                .map(super::terminal::combo_text)
-                .collect::<Vec<_>>()
-                .join("/");
-        }
-        if let Some(keys) = pir_core::config::keybindings::default_keys_for(id) {
-            let combos: Vec<_> = keys.iter().filter_map(|key| parse_key(key)).collect();
-            if !combos.is_empty() {
-                return combos
-                    .iter()
-                    .map(super::terminal::combo_text)
-                    .collect::<Vec<_>>()
-                    .join("/");
-            }
-            return String::new();
-        }
-        hint_default_combos(id)
-            .iter()
-            .map(super::terminal::combo_text)
-            .collect::<Vec<_>>()
-            .join("/")
+        self.key_text_for(id)
     }
 
     /// The resolved display text for ONE keybinding id, in either namespace:
@@ -1053,17 +1144,11 @@ impl Keybindings {
     /// `ToolRenderContext` / `MessageRenderOptions` / `EntryRenderOptions`.
     pub fn keybinding_hints_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
-        for id in default_app_ids() {
-            map.insert(
-                (*id).to_string(),
-                serde_json::Value::String(self.key_text_for(id)),
-            );
-        }
-        for definition in TUI_KEYBINDING_DEFINITIONS {
-            map.insert(
-                definition.id.to_string(),
-                serde_json::Value::String(self.key_text_for(definition.id)),
-            );
+        // The snapshot is the one id set: every builtin (including the ids
+        // the old hint tables omitted) plus any plugin contributions, with
+        // the user's effective chords.
+        for id in self.snapshot.bindings.keys() {
+            map.insert(id.clone(), serde_json::Value::String(self.key_text_for(id)));
         }
         serde_json::Value::Object(map)
     }
@@ -1104,50 +1189,27 @@ pub fn hint_default_keys_for(
     id: &str,
     platform: pir_core::config::keybindings::KeybindingPlatform,
 ) -> Option<Vec<String>> {
-    let windows = platform.windows_keybindings;
-    let keys: &[&str] = match id {
-        "app.interrupt" => &["esc"],
-        "app.clear" => &["ctrl+c"],
-        "app.exit" => &["ctrl+d"],
-        "app.suspend" if platform.native_windows => &[],
-        "app.suspend" => &["ctrl+z"],
-        "app.thinking.cycle" => &["shift+tab"],
-        "app.thinking.toggle" => &["ctrl+t"],
-        "app.model.cycleForward" => &["ctrl+p"],
-        "app.model.cycleBackward" if windows => &["alt+p"],
-        "app.model.cycleBackward" => &["shift+ctrl+p"],
-        "app.model.select" => &["ctrl+l"],
-        "app.tools.expand" => &["ctrl+o"],
-        // pir-only id (no upstream action pages one tool's output). Registered
-        // here so the settings override and the `/hotkeys` row resolve it the
-        // same way every other `app.*` chord does.
-        "app.tools.output" => &["alt+o"],
-        "app.message.followUp" if windows => &["ctrl+q"],
-        "app.message.followUp" => &["alt+enter"],
-        "app.clipboard.pasteImage" if windows => &["alt+v", "ctrl+v"],
-        "app.clipboard.pasteImage" => &["ctrl+v"],
-        // `app.session.*` (core/keybindings.ts:79-118). Upstream registers
-        // these on the session selector / default editor; pir resolves the
-        // same defaults here because they are outside the config registry.
-        // The four navigation ids are bound to nothing by default.
-        "app.session.new" | "app.session.tree" | "app.session.fork" | "app.session.resume" => &[],
-        "app.session.toggleNamedFilter" => &["ctrl+n"],
-        "app.session.togglePath" => &["ctrl+p"],
-        "app.session.toggleSort" => &["ctrl+s"],
-        "app.session.rename" => &["ctrl+r"],
-        "app.session.delete" => &["ctrl+d"],
-        "app.session.deleteNoninvasive" => &["ctrl+backspace"],
-        _ => return None,
+    // The unified registry is the only default table: the old hand-written
+    // match drifted (model-backward, thinking-cycle, tools.output, dequeue).
+    let definition = pir_keymap::definition_by_id(id)?;
+    let key_platform = pir_keymap::KeyPlatform {
+        native_windows: platform.native_windows,
+        windows_keybindings: platform.windows_keybindings,
+        darwin: false,
     };
-    Some(keys.iter().map(|key| (*key).to_string()).collect())
-}
-
-/// The resolved default chords for one startup-header hint id
-/// ([`hint_default_keys`] parsed through the shared key parser).
-fn hint_default_combos(id: &str) -> Vec<super::keybindings::KeyCombo> {
-    hint_default_keys(id)
-        .map(|keys| keys.iter().filter_map(|key| parse_key(key)).collect())
-        .unwrap_or_default()
+    let mut keys = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for key in definition.default_keys.resolve(key_platform) {
+        let Some(chord) = pir_keymap::parse_chord(key).ok() else {
+            continue;
+        };
+        // Display one spelling per physical chord: `shift+tab` and `backtab`
+        // are the same key.
+        if seen.insert(chord.normalized()) {
+            keys.push((*key).to_string());
+        }
+    }
+    Some(keys)
 }
 
 fn type_name_of(value: &serde_json::Value) -> &'static str {
@@ -1159,65 +1221,4 @@ fn type_name_of(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }
-}
-
-/// Every `app.*` id the TUI accepts an override for: the ids in
-/// [`pir_core::config::keybindings::default_keybinding_definitions`] plus the
-/// ids whose defaults live in [`hint_default_keys`] (upstream has one
-/// `APP_KEYBINDINGS` table covering both, 43 ids). The id strings are
-/// `'static` so they can key the override map.
-///
-/// `app.session.rename` / `app.session.delete` / `app.session.deleteNoninvasive`
-/// resolve and accept overrides and are dispatched by the `/sessions` tab
-/// picker (`terminal::sessions_key_action`), which implements the upstream
-/// rename/delete flows.
-fn default_app_ids() -> &'static [&'static str] {
-    &[
-        "app.interrupt",
-        "app.clear",
-        "app.exit",
-        "app.suspend",
-        "app.thinking.cycle",
-        "app.thinking.toggle",
-        "app.model.cycleForward",
-        "app.model.cycleBackward",
-        "app.model.select",
-        "app.tools.expand",
-        "app.message.followUp",
-        "app.clipboard.pasteImage",
-        "app.editor.external",
-        "app.message.dequeue",
-        "app.thinking.save",
-        "app.message.copy",
-        "app.models.save",
-        "app.tree.editLabel",
-        "app.tree.toggleLabelTimestamp",
-        "app.tree.foldOrUp",
-        "app.tree.unfoldOrDown",
-        "app.models.enableAll",
-        "app.models.clearAll",
-        "app.models.toggleProvider",
-        "app.models.reorderUp",
-        "app.models.reorderDown",
-        "app.tree.filter.default",
-        "app.tree.filter.noTools",
-        "app.tree.filter.userOnly",
-        "app.tree.filter.labeledOnly",
-        "app.tree.filter.all",
-        "app.tree.filter.cycleForward",
-        "app.tree.filter.cycleBackward",
-        "app.session.new",
-        "app.session.tree",
-        "app.session.fork",
-        "app.session.resume",
-        "app.session.toggleNamedFilter",
-        "app.session.togglePath",
-        "app.session.toggleSort",
-        "app.session.rename",
-        "app.session.delete",
-        "app.session.deleteNoninvasive",
-        "tui.altScreen.previousPrompt",
-        "tui.altScreen.nextPrompt",
-        "tui.altScreen.search",
-    ]
 }

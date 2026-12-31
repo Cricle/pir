@@ -360,12 +360,6 @@ impl LiteralFingerprintCache {
         self.order.push_back(key);
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.evictions = 0;
-    }
-
     #[allow(dead_code)] // exercised by the unit-test seam only
     fn stats(&self) -> (usize, u64) {
         (self.entries.len(), self.evictions)
@@ -526,14 +520,6 @@ impl SearchCorpusCache {
         }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.bytes = 0;
-        self.evictions = 0;
-        self.rejected = 0;
-    }
-
     fn stats(&self) -> SessionSearchCacheStats {
         SessionSearchCacheStats {
             entries: self.entries.len(),
@@ -634,14 +620,6 @@ impl LazyCorpusCache {
         self.bytes = self.bytes.saturating_add(corpus.len());
         self.entries.insert(key.clone(), corpus);
         self.order.push_back(key);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.bytes = 0;
-        self.evictions = 0;
-        self.rejected = 0;
     }
 
     fn stats(&self) -> SessionSearchCacheStats {
@@ -813,13 +791,33 @@ pub fn session_search_lazy_corpus_cache_stats() -> SessionSearchCacheStats {
     LAZY_CORPUS_CACHE.with(|cache| cache.borrow().stats())
 }
 
+/// Release every thread-local search corpus cache: the raw transcripts streamed
+/// from listing descriptors, their lowercased/whitespace-normalized views, and
+/// the literal-fingerprint memo.
+///
+/// The interactive session picker is the only caller that builds these on a
+/// long-lived thread. It scans the whole transcript of every listed session on
+/// the first query, then hands the terminal back to a UI that never searches
+/// again — so the picker releases them on return instead of keeping the raw +
+/// lowercased copies resident for the rest of the process (measured on a
+/// 100 MB + 2 MB listing: 236 MB steady after selecting, versus 67 MB for a
+/// direct `--session` attach). The caches are replaced rather than cleared so
+/// their hash-map/queue storage is released too.
+///
+/// Safe to call at any time: a later query simply re-reads and re-normalizes.
+/// Query results are identical with a warm or cold cache (the caches only
+/// memoize field views); the picker regression tests assert that parity.
+pub fn release_session_search_caches() {
+    SEARCH_CORPUS_CACHE.with(|cache| *cache.borrow_mut() = SearchCorpusCache::new());
+    LAZY_CORPUS_CACHE.with(|cache| *cache.borrow_mut() = LazyCorpusCache::new());
+    LITERAL_FINGERPRINT_CACHE.with(|cache| *cache.borrow_mut() = LiteralFingerprintCache::new());
+}
+
 /// Clear the current thread's corpus caches and reset the normalization/load
 /// counters (test seam, R1-L3-012 / R1-L3-013).
 #[doc(hidden)]
 pub fn reset_session_search_corpus_builds() {
-    SEARCH_CORPUS_CACHE.with(|cache| cache.borrow_mut().clear());
-    LAZY_CORPUS_CACHE.with(|cache| cache.borrow_mut().clear());
-    LITERAL_FINGERPRINT_CACHE.with(|cache| cache.borrow_mut().clear());
+    release_session_search_caches();
     SEARCH_CORPUS_BUILDS.with(|builds| builds.set(0));
     SEARCH_CORPUS_BYTES.with(|bytes| bytes.set(0));
     SEARCH_CORPUS_FINGERPRINTS.with(|count| count.set(0));

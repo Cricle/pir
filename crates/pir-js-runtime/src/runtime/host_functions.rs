@@ -93,15 +93,37 @@ fn node_invoke_native<'js>(
     op: String,
     payload: rquickjs::Value<'js>,
 ) -> rquickjs::Result<rquickjs::Value<'js>> {
-    let json = super::native_bridge::js_to_json(&payload)?;
-    let result = {
-        let guard = ctx.userdata::<NodeState>().ok_or_else(native_state_error)?;
-        match guard.0.invoke(&module, &op, &json) {
-            Ok(value) => crate::pir_node::NodeError::ok(value),
-            Err(error) => error.to_json_value(),
+    // This function is the `extern "C"` seam: a Rust panic unwinding out of it
+    // aborts the whole host process. `NodeRuntime::invoke` already converts an
+    // op's panic to an `EIO` envelope; the boundary here also covers the value
+    // bridge (`js_to_json`/`json_to_js`) and turns any remaining panic into the
+    // same error shape the JS side already understands.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> rquickjs::Result<rquickjs::Value<'js>> {
+            let json = super::native_bridge::js_to_json(&payload)?;
+            let result = {
+                let guard = ctx.userdata::<NodeState>().ok_or_else(native_state_error)?;
+                match guard.0.invoke(&module, &op, &json) {
+                    Ok(value) => crate::pir_node::NodeError::ok(value),
+                    Err(error) => error.to_json_value(),
+                }
+            };
+            super::native_bridge::json_to_js(&ctx, &result)
+        },
+    ));
+    match caught {
+        Ok(result) => result,
+        Err(panic) => {
+            let error = crate::pir_node::NodeError::new(
+                "EIO",
+                format!(
+                    "{module}.{op} panicked in the host bridge: {}",
+                    crate::pir_node::panic_text(&*panic)
+                ),
+            );
+            super::native_bridge::json_to_js(&ctx, &error.to_json_value())
         }
-    };
-    super::native_bridge::json_to_js(&ctx, &result)
+    }
 }
 
 /// pir-side adapter supplying the small host facts `pir-node` ops consult.
@@ -623,11 +645,27 @@ fn node_string_call(
     op: &str,
     payload: &str,
 ) -> String {
-    let payload: serde_json::Value =
-        serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
-    match runtime.invoke(module, op, &payload) {
-        Ok(value) => crate::pir_node::NodeError::ok(value).to_string(),
-        Err(error) => error.to_json_value().to_string(),
+    // Same `extern "C"` seam as `node_invoke_native`: a panic must come back as
+    // an error envelope, never as an unwind through the trampoline.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let payload: serde_json::Value =
+            serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+        match runtime.invoke(module, op, &payload) {
+            Ok(value) => crate::pir_node::NodeError::ok(value).to_string(),
+            Err(error) => error.to_json_value().to_string(),
+        }
+    }));
+    match caught {
+        Ok(text) => text,
+        Err(panic) => crate::pir_node::NodeError::new(
+            "EIO",
+            format!(
+                "{module}.{op} panicked in the host bridge: {}",
+                crate::pir_node::panic_text(&*panic)
+            ),
+        )
+        .to_json_value()
+        .to_string(),
     }
 }
 

@@ -65,7 +65,11 @@ pub(in crate::coding_agent::tools) fn output_file_pid(name: &str) -> Option<u32>
 /// marked [`compromised`](Self::compromised): no further bytes are read, and
 /// the call fails closed as a terminal loss that reports only the bytes
 /// captured before the tampering was seen. The file is never treated as an
-/// authoritative capture after that point.
+/// authoritative capture after that point. A directory that merely *vanished*
+/// (a temp cleaner, an outside `rmdir`) or a platform probe that failed
+/// transiently is not tampering: the probe is retried once and a vanished
+/// directory is recreated while the call keeps reading its already-open
+/// handle, so the call keeps its exit code.
 pub(in crate::coding_agent::tools) struct OutputChannel {
     /// The pool directory this channel belongs to (for the live count and the
     /// last-drop removal), shared with the pool.
@@ -80,12 +84,17 @@ pub(in crate::coding_agent::tools) struct OutputChannel {
     /// entry in delete-pending state, so `remove_dir` of the now-empty
     /// private directory would fail.
     pub(in crate::coding_agent::tools) file: Option<std::fs::File>,
-    /// Set once a drain finds the parent directory no longer validates.
+    /// Set once a drain finds the parent directory no longer validates
+    /// (tampering only — a vanished directory is not fatal).
     pub(in crate::coding_agent::tools) compromised: bool,
-    /// Bytes already consumed from the channel (the per-file cap's basis).
+    /// Set once the vanished-directory note was logged for this channel.
+    pub(in crate::coding_agent::tools) dir_vanished_noted: bool,
+    /// Bytes already consumed from the channel (observability: the total this
+    /// call has streamed into the capture; NOT a cap basis any more).
     pub(in crate::coding_agent::tools) read_bytes: u64,
-    /// Set once the channel file grew past [`OUTPUT_FILE_MAX_BYTES`].
-    pub(in crate::coding_agent::tools) overflowed: bool,
+    /// Set once the unread backlog passed [`OUTPUT_FILE_MAX_BYTES`]. Logged
+    /// once; it never turns the call into a failure.
+    pub(in crate::coding_agent::tools) backlog_over_cap: bool,
     /// Cleared when this channel is dropped; the common sweep must not delete
     /// a registered file while this stays true.
     pub(in crate::coding_agent::tools) sweep_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -155,8 +164,9 @@ impl OutputChannel {
                 path,
                 file: Some(file),
                 compromised: false,
+                dir_vanished_noted: false,
                 read_bytes: 0,
-                overflowed: false,
+                backlog_over_cap: false,
                 sweep_live,
             }
         };
@@ -167,50 +177,62 @@ impl OutputChannel {
         &self.path
     }
 
-    /// Whether this channel can no longer produce a trustworthy completion:
-    /// a drain found the parent directory no longer private (its bytes are
-    /// not trustworthy) or the file grew past [`OUTPUT_FILE_MAX_BYTES`] (the
-    /// remainder is not read). Either way the caller fails the call closed as
-    /// a terminal loss instead of reporting a completion.
+    /// Whether this channel can no longer produce a trustworthy completion: a
+    /// drain found the parent directory no longer private, so its bytes cannot
+    /// be attributed to the command. The caller then fails the call closed as a
+    /// terminal loss instead of reporting a completion.
+    ///
+    /// Capacity is deliberately NOT a failure. A file past
+    /// [`OUTPUT_FILE_MAX_BYTES`] only means the writer ran ahead of the reader;
+    /// the bytes keep streaming into the capture exactly like the per-call
+    /// path's pipes, so a command that prints a lot is truncated + spilled,
+    /// never killed (`bash/run.rs` `finalize_shell_result`, `tools/spill.rs`).
     pub(in crate::coding_agent::tools) fn failed(&self) -> bool {
-        self.compromised || self.overflowed
+        self.compromised
     }
 
-    /// Mark the channel overflowed and report it once. Both detection points
-    /// (the size probe and the read loop's own remaining-bytes check) funnelled
-    /// through here so the message cannot drift between them.
-    pub(in crate::coding_agent::tools) fn mark_overflowed(&mut self) {
-        self.overflowed = true;
-        tracing::warn!(
+    /// Record that the unread backlog passed [`OUTPUT_FILE_MAX_BYTES`] and say
+    /// so once. Observability only: the call keeps running and the bytes keep
+    /// streaming into the capture (which spills past its memory window). Both
+    /// detection points (the size probe and the read loop's own pass budget)
+    /// funnel through here so the message cannot drift between them.
+    pub(in crate::coding_agent::tools) fn mark_backlog_over_cap(&mut self) {
+        if self.backlog_over_cap {
+            return;
+        }
+        self.backlog_over_cap = true;
+        tracing::debug!(
             target: "pir::shell_pool",
             limit = OUTPUT_FILE_MAX_BYTES,
-            "shell pool: per-invocation output channel exceeded its byte cap; ending the call"
+            "shell pool: channel backlog passed the per-invocation cap; draining it into the \
+             capture now (the output spills, the command keeps running)"
         );
     }
 
     /// Probe the channel file's size without reading or validating anything
-    /// else. Returns true when the file has grown past the cap (and marks the
-    /// channel overflowed); the caller then ends the call.
+    /// else. Returns true when the unread backlog is past the cap, so the caller
+    /// drains NOW instead of waiting for the next update tick; the call itself
+    /// is never ended by this.
     ///
     /// This is the fast path for [`OUTPUT_CAP_POLL_INTERVAL`]: it is one
     /// `metadata` call, so it is cheap enough to run five times per update
-    /// tick. A failed stat is not an overflow: the read path validates the
+    /// tick. A failed stat is not a backlog signal: the read path validates the
     /// directory and reports that case with its own message.
-    pub(in crate::coding_agent::tools) fn probe_overflowed(&mut self) -> bool {
-        if self.compromised || self.overflowed {
-            return self.overflowed;
+    pub(in crate::coding_agent::tools) fn probe_backlog_over_cap(&mut self) -> bool {
+        if self.compromised {
+            return false;
         }
         let Some(file) = self.file.as_ref() else {
             return false;
         };
-        let grew = file
+        let over = file
             .metadata()
             .map(|metadata| metadata.len() > OUTPUT_FILE_MAX_BYTES)
             .unwrap_or(false);
-        if grew {
-            self.mark_overflowed();
+        if over {
+            self.mark_backlog_over_cap();
         }
-        grew
+        over
     }
 
     /// Append every byte written since the previous drain to `sink`.
@@ -219,55 +241,94 @@ impl OutputChannel {
     /// compromised and reads nothing: bytes that arrived after the directory
     /// lost its private shape cannot be attributed to the command.
     ///
-    /// The channel file is capped at [`OUTPUT_FILE_MAX_BYTES`]: a larger file
-    /// is never read into the capture and marks the channel overflowed (the
-    /// caller terminates the member, so the writer stops and the drop removes
-    /// the file).
+    /// Memory is bounded by the CAPTURE, not by this channel: `sink.append`
+    /// keeps only its rolling window and spills the evicted prefix to the
+    /// full-output file. One pass therefore reads at most
+    /// [`OUTPUT_FILE_MAX_BYTES`] only to bound how much a single tick copies;
+    /// the next pass resumes at the same file offset, so nothing is lost and a
+    /// large (or unbounded) stream ends as a truncated result with the real
+    /// exit code — never as a killed command.
     pub(in crate::coding_agent::tools) fn drain(&mut self, sink: &Capture) {
-        if self.compromised || self.overflowed {
+        if self.compromised {
             return;
         }
-        let Some(directory) = self.path.parent() else {
+        let Some(directory) = self.path.parent().map(Path::to_path_buf) else {
             self.compromised = true;
             return;
         };
-        if !channel_directory_is_intact(directory) {
-            self.compromised = true;
-            reject_channel_directory(
-                &self.dir,
-                directory,
-                "private channel directory was modified mid-call; discarding its output",
-            );
-            return;
+        // Validate, then read (and possibly recreate) under the directory's
+        // lifecycle lock, so a concurrent drop's "validate, then remove_dir"
+        // can never interleave with this drain: the directory a drain validated
+        // is the directory that still exists when it reads.
+        // The `Arc` clone keeps the lifecycle guard independent of `self`, so
+        // the read loop below can still take `&mut self`.
+        let dir = Arc::clone(&self.dir);
+        let _lifecycle = dir
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match channel_directory_state(&directory) {
+            ChannelDirState::Intact => {}
+            ChannelDirState::Vanished => {
+                // A vanished directory is not tampering (a temp cleaner or an
+                // outside `rmdir` removed it). The channel file's already-open
+                // handle still yields this call's bytes, so the call keeps
+                // running and its exit code is preserved instead of being
+                // killed as a protocol loss. Recreate the directory so the rest
+                // of the call and the next call validate again; a path that
+                // appeared meanwhile is never adopted (`ensure_channel_directory`
+                // re-validates it).
+                if !self.dir_vanished_noted {
+                    self.dir_vanished_noted = true;
+                    tracing::debug!(
+                        target: "pir::shell_pool",
+                        path = %directory.display(),
+                        "shell pool: private channel directory vanished mid-call; keeping the                          open channel and recreating the directory"
+                    );
+                }
+                ensure_channel_directory(&dir, &directory);
+            }
+            // `channel_directory_state` already retried a transient platform
+            // probe once; a state that is still unproven fails closed.
+            ChannelDirState::Changed | ChannelDirState::Transient => {
+                self.compromised = true;
+                reject_channel_directory(
+                    &dir,
+                    &directory,
+                    "private channel directory was modified mid-call; discarding its output",
+                );
+                return;
+            }
         }
         let Some(file) = self.file.as_mut() else {
             return;
         };
-        if file
-            .metadata()
-            .map(|metadata| metadata.len() > OUTPUT_FILE_MAX_BYTES)
-            .unwrap_or(false)
-        {
-            self.mark_overflowed();
-            return;
-        }
         let mut buf = [0u8; 8192];
+        // Per-pass copy budget (NOT a capture bound): the capture owns the
+        // memory/spill policy; this only keeps one tick's copy finite.
+        let mut pass_budget = OUTPUT_FILE_MAX_BYTES;
+        let mut consumed = 0u64;
+        let mut hit_budget = false;
         loop {
-            let remaining = OUTPUT_FILE_MAX_BYTES.saturating_sub(self.read_bytes);
-            if remaining == 0 {
-                self.mark_overflowed();
-                return;
+            if pass_budget == 0 {
+                hit_budget = true;
+                break;
             }
-            let want = buf.len().min(remaining as usize);
+            let want = buf.len().min(pass_budget as usize);
             match file.read(&mut buf[..want]) {
                 Ok(0) => break,
                 Ok(count) => {
-                    self.read_bytes = self.read_bytes.saturating_add(count as u64);
+                    consumed = consumed.saturating_add(count as u64);
+                    pass_budget = pass_budget.saturating_sub(count as u64);
                     append_to(sink, &buf[..count]);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
+        }
+        self.read_bytes = self.read_bytes.saturating_add(consumed);
+        if hit_budget {
+            self.mark_backlog_over_cap();
         }
     }
 }

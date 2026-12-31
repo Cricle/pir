@@ -1413,6 +1413,11 @@ fn a_failed_server_produces_a_visible_named_diagnostic() {
         failed: vec![StartupDiscoveryProblem {
             server: "docs".to_owned(),
             message: "MCP server failed to connect: spawn failed".to_owned(),
+            // The registry did not record a config path for this synthetic
+            // failure, and it was not served from the negative cache: the
+            // diagnostic line must stay the plain "failed to start: <reason>".
+            source: None,
+            cached: false,
         }],
         pending: vec!["slow".to_owned()],
         ..StartupDiscoveryReport::default()
@@ -1587,7 +1592,10 @@ fn session_prompt_with(
 /// A healthy and a failed server are both named in the session prompt, with
 /// their states (upstream's `connected · N tools` / `failed: <reason>` shape).
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows spawn-error text")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "the fixture's spawn-failure case is measured on Windows"
+)]
 fn the_session_prompt_lists_ready_and_failed_servers() {
     let tree = Tree::new("prompt-section");
     let agent_dir = tree.0.join("agent");
@@ -1617,9 +1625,22 @@ fn the_session_prompt_lists_ready_and_failed_servers() {
             prompt.contains("- mcp__broken (direct): failed: "),
             "the failed server and its bounded reason are listed: {prompt}"
         );
+        // The reason carries the bounded one-line cause. `bounded_reason` caps
+        // it at 200 chars, and the spawn detail names the configured command
+        // FIRST, so the command and the failed operation survive any cap; the
+        // OS text after the workdir may fall past it on a long temp path.
+        let failed_line = prompt
+            .lines()
+            .find(|line| line.starts_with("- mcp__broken (direct): failed: "))
+            .expect("the failed server line");
         assert!(
-            prompt.contains("program not found"),
-            "the reason carries the bounded cause (one line): {prompt}"
+            failed_line.contains("failed to spawn \"pir-w19-cl27-definitely-not-a-command\""),
+            "the reason carries the bounded cause (one line): {failed_line}"
+        );
+        assert!(
+            failed_line.chars().count() <= 240,
+            "the reason stays bounded (200-char reason cap plus the line prefix): {} chars",
+            failed_line.chars().count()
         );
         // The section never dumps a full config or a multi-line stderr tail.
         assert!(

@@ -10,6 +10,7 @@
 //! paths, so no existing call site changes.
 
 mod auth;
+pub mod flag;
 mod identity;
 mod image;
 mod message_source;

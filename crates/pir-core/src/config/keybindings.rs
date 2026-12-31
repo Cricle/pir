@@ -46,7 +46,10 @@ pub const KEYBINDING_NAME_MIGRATIONS: &[(&str, &str)] = &[
     ("newLine", "tui.input.newLine"),
     ("submit", "tui.input.submit"),
     ("tab", "tui.input.tab"),
-    ("copy", "tui.input.copy"),
+    // pir's `copy` action copies the last assistant message, not the editor
+    // selection (which pir does not have); keep it aligned with the shared
+    // legacy alias table so settings and keybindings.json agree.
+    ("copy", "app.message.copy"),
     ("selectUp", "tui.select.up"),
     ("selectDown", "tui.select.down"),
     ("selectPageUp", "tui.select.pageUp"),
@@ -323,69 +326,7 @@ pub struct LoadedKeybindings {
 /// parses the same names with crossterm events); empty or unparseable chords
 /// are rejected.
 pub fn is_valid_chord(chord: &str) -> bool {
-    let chord = chord.trim();
-    if chord.is_empty() {
-        return false;
-    }
-    let parts: Vec<&str> = chord
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    let Some((key, modifiers)) = parts.split_last() else {
-        return false;
-    };
-    if modifiers.iter().any(|part| {
-        !matches!(
-            part.to_ascii_lowercase().as_str(),
-            "ctrl"
-                | "control"
-                | "alt"
-                | "meta"
-                | "opt"
-                | "shift"
-                | "super"
-                | "cmd"
-                | "command"
-                | "win"
-        )
-    }) {
-        return false;
-    }
-    let key = key.to_ascii_lowercase();
-    matches!(
-        key.as_str(),
-        "enter"
-            | "return"
-            | "esc"
-            | "escape"
-            | "tab"
-            | "backtab"
-            | "backspace"
-            | "delete"
-            | "del"
-            | "insert"
-            | "ins"
-            | "up"
-            | "down"
-            | "left"
-            | "right"
-            | "home"
-            | "end"
-            | "pageup"
-            | "pagedown"
-            | "pgdn"
-            | "space"
-    ) || is_function_key_name(&key)
-        || key.chars().count() == 1
-}
-
-/// `f1`..`f12` (the shared named-key grammar).
-fn is_function_key_name(key: &str) -> bool {
-    let Some(rest) = key.strip_prefix('f') else {
-        return false;
-    };
-    matches!(rest.parse::<u8>(), Ok(1..=12))
+    pir_keymap::parse_chord(chord).is_ok()
 }
 
 /// Parse + migrate a `keybindings.json` body (upstream

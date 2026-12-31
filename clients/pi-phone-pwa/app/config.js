@@ -1,7 +1,6 @@
 const SERVER_KEY = "pi-phone-server";
 const LEGACY_TOKEN_KEY = "pi-phone-token";
 let initialServerResolved = false;
-let initialServerWasExplicit = false;
 
 export function normalizeServerBase(raw) {
   const value = String(raw || "").trim();
@@ -28,7 +27,6 @@ function consumeDeepLink() {
   initialServerResolved = true;
   const selected = deepLinkedServerBase();
   if (!selected) return;
-  initialServerWasExplicit = true;
   localStorage.setItem(SERVER_KEY, selected);
   try {
     const url = new URL(window.location.href);
@@ -58,7 +56,10 @@ export function getServerBase() {
   if (stored) return stored;
   const injected = normalizeServerBase(window.PI_PHONE_SERVER);
   if (injected) return injected;
-  const basePath = String(window.PI_PHONE_BASE || "/").replace(/\/$/, "");
+  // The relay is mounted at the document's directory: "/" for a direct
+  // `http://<host>:9989/` visit, or the reverse-proxy prefix (`/phone-8787/`)
+  // the page was loaded from.
+  const basePath = new URL(".", document.baseURI).pathname.replace(/\/$/, "");
   return `${window.location.origin}${basePath}`;
 }
 
@@ -75,9 +76,6 @@ export function tokenStorageKey(base = getServerBase()) {
 
 export function loadStoredToken(base = getServerBase()) {
   const key = tokenStorageKey(base);
-  // An explicit deep link is an untrusted relay selection. Do not send any
-  // previously stored credential automatically; the user must enter it.
-  if (initialServerWasExplicit) return "";
   const current = localStorage.getItem(key);
   if (current) return current;
   // The legacy key has no server identity. Never migrate it to a remote

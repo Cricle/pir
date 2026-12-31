@@ -271,14 +271,14 @@ fn carry_branch_summary_details(details: Option<&JsonValue>, ops: &mut FileOpera
     };
     if let Some(read) = details.get("readFiles").and_then(JsonValue::as_array) {
         for path in read.iter().filter_map(JsonValue::as_str) {
-            ops.read.insert(path.to_owned());
+            ops.insert_read(path.to_owned());
         }
     }
     if let Some(modified) = details.get("modifiedFiles").and_then(JsonValue::as_array) {
         // Modified files go into edited for proper deduplication (upstream
         // adds to `edited` only; `compute_file_lists` unions with written).
         for path in modified.iter().filter_map(JsonValue::as_str) {
-            ops.edited.insert(path.to_owned());
+            ops.insert_edited(path.to_owned());
         }
     }
 }

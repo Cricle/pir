@@ -121,6 +121,47 @@ pub fn missing_cwd_prompt_step(
     }
 }
 
+/// [`missing_cwd_prompt_step`] with the live keybinding map: the
+/// `tui.select.*` ids own up/down/pageup/pagedown/confirm/cancel (so a
+/// settings override moves the cwd prompt too), and the raw shapes remain the
+/// fallback for keys no id binds.
+pub fn missing_cwd_prompt_step_with(
+    kb: &crate::keybindings::Keybindings,
+    key: &crossterm::event::KeyEvent,
+    selected: usize,
+    option_count: usize,
+) -> MissingCwdPromptStep {
+    use crate::keybindings::SelectKey;
+    let last = option_count.saturating_sub(1);
+    let chain = pir_keymap::KeyScope::Dialog.chain();
+    match kb.select_action(chain, key) {
+        Some(SelectKey::Up | SelectKey::PageUp) => {
+            MissingCwdPromptStep::Move(selected.saturating_sub(1))
+        }
+        Some(SelectKey::Down | SelectKey::PageDown) => {
+            MissingCwdPromptStep::Move((selected + 1).min(last))
+        }
+        Some(SelectKey::Confirm) => missing_cwd_prompt_step(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+            selected,
+            option_count,
+        ),
+        Some(SelectKey::Cancel) => MissingCwdPromptStep::Choose(MissingCwdChoice::Cancel),
+        None => {
+            // A chord another binding owns in this focus is not a list key:
+            // a rebound `tui.select.confirm`/`cancel` really moves Enter/Esc.
+            // The raw shapes remain the fallback only for chords no binding
+            // claims at all.
+            if kb.lookup_chain(chain, key).is_some() {
+                MissingCwdPromptStep::Ignore
+            } else {
+                missing_cwd_prompt_step(key.code, key.modifiers, selected, option_count)
+            }
+        }
+    }
+}
+
 /// What a decision asks the caller to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingCwdResolution {
@@ -234,6 +275,24 @@ pub fn prompt_missing_session_cwd(
     issue: &MissingSessionCwd,
     fallback_cwd: &str,
 ) -> MissingCwdChoice {
+    prompt_missing_session_cwd_with(issue, fallback_cwd, None)
+}
+
+/// [`prompt_missing_session_cwd`] resolving its keys through the live map
+/// (`Some`) or the registered defaults (`None`).
+pub fn prompt_missing_session_cwd_with(
+    issue: &MissingSessionCwd,
+    fallback_cwd: &str,
+    keybindings: Option<&crate::keybindings::Keybindings>,
+) -> MissingCwdChoice {
+    let default_keybindings;
+    let kb = match keybindings {
+        Some(kb) => kb,
+        None => {
+            default_keybindings = crate::keybindings::Keybindings::new();
+            &default_keybindings
+        }
+    };
     let prompt = missing_cwd_prompt(issue, fallback_cwd);
     let mut selected = prompt.default_selection();
     let raw_was_enabled = terminal::is_raw_mode_enabled().unwrap_or(false);
@@ -246,12 +305,7 @@ pub fn prompt_missing_session_cwd(
         render_prompt(&prompt, selected);
         match crossterm::event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                match missing_cwd_prompt_step(
-                    key.code,
-                    key.modifiers,
-                    selected,
-                    prompt.options.len(),
-                ) {
+                match missing_cwd_prompt_step_with(kb, &key, selected, prompt.options.len()) {
                     MissingCwdPromptStep::Move(next) => selected = next,
                     MissingCwdPromptStep::Choose(choice) => break choice,
                     MissingCwdPromptStep::Ignore => {}

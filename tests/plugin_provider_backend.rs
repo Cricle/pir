@@ -95,7 +95,10 @@ fn model(provider: &str, id: &str) -> Model {
             },
             tiers: Vec::new(),
         },
-        context_window: 4096,
+        // 8192 is the smallest window the summarizer accepts (4096 context
+        // safety + 1024 framing + 256 summary output + 256 chunk = 5632); the
+        // branch-summary fixtures below must use a legal window.
+        context_window: 8192,
         max_tokens: 256,
         sampling_params: None,
         headers: None,
@@ -2528,7 +2531,7 @@ async fn branch_summary_uses_the_session_provider_catalog() {
             true,
             None,
             false,
-            // Zero reserve keeps the fixture's 4096-token window above the
+            // Zero reserve keeps the fixture's 8192-token window above the
             // serialized branch size, so the chunked runner emits exactly one
             // summarizer call per session (the provider attribution under test).
             0,
@@ -2574,7 +2577,7 @@ async fn branch_summary_uses_the_session_provider_catalog() {
             true,
             None,
             false,
-            // Zero reserve keeps the fixture's 4096-token window above the
+            // Zero reserve keeps the fixture's 8192-token window above the
             // serialized branch size, so the chunked runner emits exactly one
             // summarizer call per session (the provider attribution under test).
             0,
@@ -2627,7 +2630,7 @@ async fn branch_summary_without_overlay_keeps_the_static_provider() {
     let navigation = agent
         .navigate_tree(
             &ids[0], true, None, false,
-            // Zero reserve keeps the fixture's 4096-token window above the
+            // Zero reserve keeps the fixture's 8192-token window above the
             // serialized branch size, so the chunked runner emits exactly one
             // summarizer call per session (the provider attribution under test).
             0,

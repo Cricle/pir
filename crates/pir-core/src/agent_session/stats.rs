@@ -508,6 +508,27 @@ struct PreviousRequest {
     reported_cache: bool,
 }
 
+/// Prompt size for cache accounting: `input + cache_read + cache_write`,
+/// saturating. Usage rows come from providers and session logs, so a hostile
+/// or corrupt row at the counter ceiling must clamp rather than overflow
+/// (debug panic) or wrap (release).
+fn prompt_tokens_saturating(usage: &pir_ai_types::Usage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
+}
+
+/// Test seam for [`prompt_tokens_saturating`]: the counter-ceiling clamp is
+/// only observable through this arithmetic, and the caller is the crate's
+/// integration test (`crates/pir-core/tests/agent_session_cache_waste.rs`),
+/// which never links the crate with `cfg(test)`. `#[doc(hidden)] pub` follows
+/// the in-repo seam convention (cf. `lock_is_reclaimable_for_test`).
+#[doc(hidden)]
+pub fn prompt_tokens_saturating_for_tests(usage: &pir_ai_types::Usage) -> u64 {
+    prompt_tokens_saturating(usage)
+}
+
 /// Cumulative cache waste across the session (upstream `computeCacheWaste`).
 /// `price_cache_read` supplies the model's cache-read rate in $/MTok
 /// (upstream's `ModelPriceSource`); `None` means the pricing is unknown.
@@ -531,7 +552,7 @@ pub fn compute_cache_waste(
                     continue;
                 }
                 let usage = &usage_entry.usage;
-                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                let prompt_tokens = prompt_tokens_saturating(usage);
                 if prompt_tokens > 0 {
                     prev = Some(PreviousRequest {
                         prompt_tokens,
@@ -544,12 +565,13 @@ pub fn compute_cache_waste(
                     continue;
                 };
                 let usage = &assistant.usage;
-                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                let prompt_tokens = prompt_tokens_saturating(usage);
                 if let Some(previous) = &prev {
                     // A zero-cache turn only counts when cache activity was
                     // reported before.
                     let counts = prompt_tokens > 0
-                        && (usage.cache_read + usage.cache_write > 0 || previous.reported_cache);
+                        && (usage.cache_read.saturating_add(usage.cache_write) > 0
+                            || previous.reported_cache);
                     if counts {
                         let missed_tokens = previous
                             .prompt_tokens
@@ -558,7 +580,7 @@ pub fn compute_cache_waste(
                         if missed_tokens > CACHE_NOISE_FLOOR_TOKENS {
                             // Extra cost = missed tokens at the paid rate
                             // instead of the cache-read rate.
-                            let paid_tokens = usage.input + usage.cache_write;
+                            let paid_tokens = usage.input.saturating_add(usage.cache_write);
                             let paid_per_token = if paid_tokens > 0 {
                                 (usage.cost.input + usage.cost.cache_write) / paid_tokens as f64
                             } else {
@@ -571,7 +593,8 @@ pub fn compute_cache_waste(
                                     .unwrap_or(0.0)
                                     / 1_000_000.0
                             };
-                            totals.missed_tokens += missed_tokens;
+                            totals.missed_tokens =
+                                totals.missed_tokens.saturating_add(missed_tokens);
                             totals.missed_cost +=
                                 missed_tokens as f64 * (paid_per_token - read_per_token).max(0.0);
                             totals.miss_count += 1;
@@ -580,7 +603,7 @@ pub fn compute_cache_waste(
                 }
                 if prompt_tokens > 0 {
                     let reported = prev.as_ref().is_some_and(|p| p.reported_cache)
-                        || usage.cache_read + usage.cache_write > 0;
+                        || usage.cache_read.saturating_add(usage.cache_write) > 0;
                     prev = Some(PreviousRequest {
                         prompt_tokens,
                         reported_cache: reported,

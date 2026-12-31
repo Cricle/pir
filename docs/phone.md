@@ -54,17 +54,26 @@ pir-phone-server user create alice --data-dir /var/lib/pir-phone
 pir-phone-server token create --user alice --kind user --name phone \
   --data-dir /var/lib/pir-phone
 
-# 3. Serve. Bind loopback and terminate TLS in front of it.
-pir-phone-server serve --data-dir /var/lib/pir-phone \
-  --listen 127.0.0.1:8787 --public-url https://phone.example.com
+# 3. Serve. The default bind is 0.0.0.0:9989, so phones on the same LAN can
+#    reach it directly; --listen overrides it.
+pir-phone-server serve --data-dir /var/lib/pir-phone --listen 0.0.0.0:9989
 ```
+
+On startup the server logs the bound address and, for a wildcard bind, the
+loopback and LAN URLs to dial — never `0.0.0.0` itself.
 
 `init` also creates an `admin` user with a `user` token, and prints it — that is
 your first way in if you would rather not create a second user. Running `init`
 twice is safe: it reports the existing admin id and mints nothing new.
 
+Public deployments should bind loopback instead and terminate TLS in front.
 TLS is not optional for a public deployment, and the server does not terminate
 it. Put Caddy or Nginx in front:
+
+```bash
+pir-phone-server serve --data-dir /var/lib/pir-phone \
+  --listen 127.0.0.1:8787 --public-url https://phone.example.com
+```
 
 ```caddy
 phone.example.com {
@@ -254,19 +263,37 @@ as a DOM `pi-phone-custom` event while keeping the last 100 in
 
 ## Weak networks, replay, and offline prompts
 
-The relay adds a top-level `seq` and `epoch` to every broadcast session frame
-(status, snapshot, agent events). The PWA stores the latest cursor per session
+The relay adds a top-level `seq` and `epoch` to every relayed agent session
+frame (status, snapshot, agent events). The cached status is the one
+unsequenced exception: it is epoch-scoped (`cached_status_epoch`) and is not
+part of the replay cursor. The PWA stores the latest cursor per session
 in `localStorage` and sends it with `session-select` (`afterSeq` + `epoch`)
 after a reconnect. When the agent generation still matches and the gap is
 inside the per-session ring (256 frames / 2 MiB), the relay replays the missed
 frames before the normal resync snapshot; otherwise it answers
 `server/error` code `resume-gap` and the PWA clears the cursor and refreshes.
+The same code is used when the attach batch does not fit the client's
+outbound queue; that queue-budget gap keeps the subscription when the
+`selected` and `resume-gap` control frames still fit (an even fuller queue
+evicts the slow client).
 Response frames stay origin-only and are not replayed. Duplicate or stale
 `seq` values are dropped by the PWA, and an authoritative snapshot replaces
 the transcript, so a replay cannot double-render a message. The relay's replay
 ring is in memory only; a relay restart falls back to a fresh snapshot.
-`/api/metrics` exposes `replayedFrames` and `replayGaps` (plus the push
-counters) for operators.
+Frames are assigned `seq` under the registry write lock, serialized outside
+it, and become replayable only after the commit re-check, so an in-flight
+frame is invisible to a resuming client. Sequencing is single-flight per
+session and agent epoch: a begun frame holds the slot until it commits, so a
+dropped frame cannot leave a permanent hole in the sequence. The relay's
+cached status is epoch-scoped as well: a new agent generation discards it, so
+a fresh select never receives a status line from a previous epoch. A single
+frame larger than the 2 MiB ring is delivered live but cannot be replayed; a
+resume that needs it gets `resume-gap` and a fresh snapshot. `/api/metrics`
+exposes `replayedFrames`, `replayGaps`, and `frameReorderDropped` (a committed
+forward gap: the frame was not the direct successor of `published_seq`, so
+that session's ring was cleared and clients resync; duplicate/old commits are
+ignored and a frame refused at begin because another is in flight is not
+counted), plus the push counters.
 
 The reconnect auto-select uses the same persisted cursor as manual selection, so a socket reconnect also resumes from `afterSeq`/`epoch`. Prompts submitted while the socket is down become **Pending offline** chips
 instead of being lost or auto-sent. They are stored per session in
@@ -313,7 +340,7 @@ Server flags:
 | Flag | Default | Purpose |
 |---|---|---|
 | `--data-dir` | `./pir-phone-data` | Database, secret, sidecars |
-| `--listen` | `127.0.0.1:8787` | HTTP/WS bind address |
+| `--listen` | `0.0.0.0:9989` | HTTP/WS bind address |
 | `--public-url` | none | Canonical URL shown in the PWA and `/api/health` |
 | `--allowed-origin` | same-origin | Extra browser origins (repeatable) |
 
@@ -328,6 +355,7 @@ Environment:
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | `100000` | Cap on commands awaiting an agent reply |
 | `PIR_PHONE_VAPID_PRIVATE_KEY` | `<data-dir>/vapid.json` | Web Push VAPID private key (base64url P-256 scalar); the relay generates it on first start |
 | `PIR_PHONE_VAPID_SUBJECT` | `mailto:admin@localhost` | VAPID `sub` claim sent to the push service |
+| `PI_PHONE_SERVER_URL` | none | `/phone-start` server URL default |
 | `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` | none | `/phone-start` device token default (the former wins) |
 | `PI_PHONE_DEVICE_NAME` | hostname | Device name default |
 | `PI_PHONE_DEVICE_ID` | generated | Device id default |
@@ -416,7 +444,7 @@ bash scripts/phone_server_check.sh
 
 # A mock agent — exercises the PWA without an AgentSession.
 cargo run -p pir-phone-server --example mock_agent -- \
-  --server ws://127.0.0.1:8787 --token <device-token>
+  --server ws://127.0.0.1:9989 --token <device-token>
 
 # Real AgentSession + phone plugin + relay + PWA, on a scripted local model.
 cargo run --example phone_relay_demo --features phone

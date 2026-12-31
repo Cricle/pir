@@ -72,6 +72,7 @@ pub(crate) async fn open_foreman_panel(state: &Arc<ModeState>) -> CommandOutcome
                     &record,
                     approved,
                     feedback.as_deref(),
+                    false,
                 );
             }
         });

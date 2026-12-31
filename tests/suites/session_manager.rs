@@ -9,22 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use pir::agent_session::{AgentSession, AgentSessionConfig};
+use pir::ai::provider::ProviderRegistry;
 use pir::ai::types::{
     AssistantMessage, ContentBlock, Message, Model, ModelCost, ModelCostRates, StopReason,
-    TextContent, ToolCall, ToolResultMessage, ToolResultRole, Usage, UserMessage, UserRole,
+    TextContent, ThinkingLevel, ToolCall, ToolResultMessage, ToolResultRole, Usage, UserMessage,
+    UserRole,
 };
 use pir::session_manager::{
-    AppendFailure, CompactionEntry, ContextEditEntry, FileEntry, LabelEntry, MessageEntry,
-    SessionHeader, SessionInfoEntry, SessionManager, SessionSummary, StoredMessage, UsageEntry,
-    CURRENT_SESSION_VERSION,
+    AppendFailure, BranchSummaryEntry, CompactionEntry, ContextEditEntry, ContextEditReplacement,
+    FileEntry, LabelEntry, MessageEntry, SessionHeader, SessionInfoEntry, SessionManager,
+    SessionSummary, StoredMessage, StoredSystemMessage, UsageEntry, CURRENT_SESSION_VERSION,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("pir-session-manager-{name}-{stamp}"));
+    let dir = crate::common::unique_temp_path(&format!("session-manager-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -3569,6 +3568,599 @@ fn context_json_matches_a_plain_projection_too() {
         ),
         expected
     );
+}
+
+// ---------------------------------------------------------------------------
+// Foreign-file context edits on summary targets (regression: full_messages_json)
+// ---------------------------------------------------------------------------
+
+/// A text-only model for projection-only sessions: these fixtures never run a
+/// provider, so the catalog entry only has to exist.
+fn projection_only_model() -> Model {
+    Model {
+        id: "fixture-model".into(),
+        name: "Fixture model".into(),
+        api: "fixture-api".into(),
+        provider: "fixture".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        thinking_level_map: None,
+        input: vec!["text".into()],
+        cost: ModelCost {
+            rates: ModelCostRates {
+                input: 0.0,
+                output: 0.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            tiers: Vec::new(),
+        },
+        context_window: 4096,
+        max_tokens: 256,
+        sampling_params: None,
+        headers: None,
+        thinking_token_budget_field: None,
+        input_limits: None,
+        prompt_cache: None,
+        sampling_params_by_thinking_level: None,
+        model_type: None,
+        compat: None,
+    }
+}
+
+/// Open a hand-written session file through the public `AgentSession` read
+/// path (`SessionManager::open` + `full_messages_json`).
+fn full_view_agent(dir: &Path, path: &Path) -> AgentSession {
+    AgentSession::new_with_agent_dir(
+        AgentSessionConfig {
+            provider_registry: Arc::new(ProviderRegistry::default()),
+            model: projection_only_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: Default::default(),
+            session: Some(SessionManager::open(path).expect("open the foreign session file")),
+            compaction: None,
+            max_turns: 4,
+            performance: Default::default(),
+            system_prompt: None,
+            cwd: Some(dir.to_path_buf()),
+            event_stream: None,
+            extensions: None,
+            tool_selection: None,
+            phone_child: Some(false),
+        },
+        dir,
+    )
+}
+
+/// The foreign/imported file shape at the heart of the regression: a kept user
+/// message, a compaction (with a stored system replay), a branch summary, and
+/// one `context_edit` per summary target.
+///
+/// `append_context_edit` refuses compaction/branch-summary targets, so this
+/// can only arrive through a hand-written or foreign session file — exactly
+/// what `SessionManager::open` parses here. `replacement` is shared by both
+/// edits: `None` is the `replacement: null` (omit) shape; `Some` the string
+/// replacement shape.
+fn foreign_summary_edit_entries(dir: &Path, replacement: Option<&str>) -> Vec<FileEntry> {
+    let replacement = replacement.map(|text| ContextEditReplacement {
+        content: serde_json::json!(text),
+    });
+    vec![
+        FileEntry::Session(SessionHeader::new(
+            "11111111-1111-4111-8111-111111111111",
+            dir.to_string_lossy().as_ref(),
+            "2026-01-01T00:00:00.000Z".to_owned(),
+        )),
+        message_entry("m1", None, user_message("kept question")),
+        FileEntry::Compaction(CompactionEntry {
+            id: "c1".to_owned(),
+            parent_id: Some("m1".to_owned()),
+            timestamp: "2026-01-01T00:00:01.000Z".to_owned(),
+            summary: "compacted away".to_owned(),
+            // `m1` stays retained, so the fixture keeps a real message beside
+            // the summary records.
+            first_kept_entry_id: "m1".to_owned(),
+            first_kept_entry_index: None,
+            tokens_before: 100,
+            details: None,
+            usage: None,
+            from_hook: Some(false),
+            system_message: Some(StoredSystemMessage {
+                role: pir::session_manager::types::SystemRole::System,
+                content: "checkpoint system prompt".to_owned(),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+            }),
+        }),
+        FileEntry::BranchSummary(BranchSummaryEntry {
+            id: "b1".to_owned(),
+            parent_id: Some("c1".to_owned()),
+            timestamp: "2026-01-01T00:00:02.000Z".to_owned(),
+            from_id: "m1".to_owned(),
+            summary: "branch summarized away".to_owned(),
+            details: None,
+            usage: None,
+            from_hook: Some(false),
+        }),
+        FileEntry::ContextEdit(ContextEditEntry {
+            id: "e1".to_owned(),
+            parent_id: Some("b1".to_owned()),
+            timestamp: "2026-01-01T00:00:03.000Z".to_owned(),
+            target_id: "c1".to_owned(),
+            replacement: replacement.clone(),
+        }),
+        FileEntry::ContextEdit(ContextEditEntry {
+            id: "e2".to_owned(),
+            parent_id: Some("e1".to_owned()),
+            timestamp: "2026-01-01T00:00:04.000Z".to_owned(),
+            target_id: "b1".to_owned(),
+            replacement,
+        }),
+    ]
+}
+
+/// REGRESSION: `full_messages_json` (`session.messages`, upstream
+/// `sessionEntryToContextMessages`) must apply a `replacement: null` context
+/// edit to EVERY entry kind, not only the message/custom shapes its per-role
+/// writer knows.
+///
+/// A hand-written file can target a compaction or branch_summary entry with
+/// such an edit (`append_context_edit` refuses both targets), and the full
+/// view used to keep the `compactionSummary`/`branchSummary` records the LLM
+/// projection and `message_count` had already dropped — the full view and
+/// `get_messages` disagreed about what the session still contains.
+#[tokio::test]
+async fn full_messages_json_applies_null_context_edits_to_summary_targets() {
+    let dir = temp_dir("full-view-foreign-summary-null");
+
+    let path = dir.join("null-edit.jsonl");
+    write_session_file(&path, &foreign_summary_edit_entries(&dir, None));
+    let agent = full_view_agent(&dir, &path);
+
+    let full = agent.full_messages_json().await;
+    let transcript = agent.transcript_json().await;
+    let count = agent.message_count().await;
+
+    // The null edits remove the compaction (its stored system replay AND its
+    // summary record) and the branch summary; only the kept user message
+    // survives.
+    assert_eq!(
+        count, 1,
+        "message_count drops both summary targets: {full:#?}"
+    );
+    assert_eq!(
+        full.len(),
+        count,
+        "the full view emits exactly the projected message count: {full:#?}"
+    );
+    assert_eq!(
+        full, transcript,
+        "with both summary entries omitted, the full view is the one kept record"
+    );
+    assert!(
+        full.iter()
+            .all(|record| record["role"] != "compactionSummary"),
+        "a null-edited compaction contributes no compactionSummary record: {full:#?}"
+    );
+    assert!(
+        full.iter().all(|record| record["role"] != "branchSummary"),
+        "a null-edited branch summary contributes no branchSummary record: {full:#?}"
+    );
+    let dumped = serde_json::to_string(&full).unwrap();
+    for dropped in [
+        "compacted away",
+        "branch summarized away",
+        "checkpoint system prompt",
+    ] {
+        assert!(
+            !dumped.contains(dropped),
+            "the null-edited summary text {dropped:?} leaked into the full view: {full:#?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The same foreign shape with a string replacement on both summary targets:
+/// the loader accepts it, the full view keeps both records (and its count
+/// matches the other projections) instead of panicking, and the content
+/// semantics stay those of `apply_context_edit` — content edits land only on
+/// the editable `user`/`assistant`/`toolResult`/`custom` roles, so a
+/// `compactionSummary`/`branchSummary` record keeps its stored `summary`
+/// even though the LLM-flattened `transcript_json` rewrites its framed text.
+#[tokio::test]
+async fn full_messages_json_keeps_string_edited_summary_targets() {
+    let dir = temp_dir("full-view-foreign-summary-string");
+
+    let path = dir.join("string-edit.jsonl");
+    write_session_file(
+        &path,
+        &foreign_summary_edit_entries(&dir, Some("replacement text")),
+    );
+    let agent = full_view_agent(&dir, &path);
+
+    let full = agent.full_messages_json().await;
+    let transcript = agent.transcript_json().await;
+    let count = agent.message_count().await;
+
+    // Compaction: system replay + compactionSummary. Kept user message: 1.
+    // Branch summary: 1.
+    assert_eq!(
+        count, 4,
+        "non-null edits keep every retained record: {full:#?}"
+    );
+    assert_eq!(
+        full.len(),
+        count,
+        "the full view still matches the projected count: {full:#?}"
+    );
+    assert_eq!(
+        transcript.len(),
+        count,
+        "the LLM projection agrees on the count: {transcript:#?}"
+    );
+
+    let compaction = full
+        .iter()
+        .find(|record| record["role"] == "compactionSummary")
+        .unwrap_or_else(|| panic!("the string edit must keep the record, not panic: {full:#?}"));
+    assert_eq!(
+        compaction["summary"], "compacted away",
+        "apply_context_edit leaves the compactionSummary summary untouched: {full:#?}"
+    );
+    assert!(
+        full.iter().any(|record| record["role"] == "system"),
+        "the compaction's stored system replay is still emitted: {full:#?}"
+    );
+    let branch = full
+        .iter()
+        .find(|record| record["role"] == "branchSummary")
+        .unwrap_or_else(|| panic!("the string edit must keep the record, not panic: {full:#?}"));
+    assert_eq!(
+        branch["summary"], "branch summarized away",
+        "apply_context_edit leaves the branchSummary summary untouched: {full:#?}"
+    );
+
+    // The LLM projection DOES apply the replacement content to the framed
+    // summary user messages; the full view keeps the upstream record shape.
+    let transcript_dump = serde_json::to_string(&transcript).unwrap();
+    assert!(
+        transcript_dump.contains("replacement text"),
+        "the projection rewrites summary content: {transcript:#?}"
+    );
+    assert!(
+        !serde_json::to_string(&full)
+            .unwrap()
+            .contains("replacement text"),
+        "the full view never writes replacement content into a summary record: {full:#?}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The projection fixture shared by the tail and page boundary tests: one of
+/// each shape whose count or content a window edge must respect:
+///
+/// - a stored system prompt, replayed by the compaction entry, so that entry
+///   contributes TWO messages (system + framed summary) — the only shape where
+///   a boundary can land between messages of the same entry;
+/// - an excluded (`!!`) bash record (in the transcript, out of the context);
+/// - a branch summary (framed user message);
+/// - a context edit with `replacement: null` (entry omitted entirely);
+/// - a context edit with a string replacement (rewritten content).
+fn context_boundary_fixture() -> SessionManager {
+    fn system_message(text: &str, timestamp: u64) -> Message {
+        Message::System(UserMessage {
+            role: UserRole::System,
+            content: vec![ContentBlock::Text(TextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            })],
+            tools_added: None,
+            tools_removed: None,
+            sections: None,
+            timestamp,
+        })
+    }
+
+    let mut session = SessionManager::in_memory("C:/repo", None).unwrap();
+    // The base prompt is pruned by the compaction below, which REPLAYS it as
+    // its checkpoint: that is what makes the compaction contribute 2 messages.
+    session
+        .append_message(system_message("base prompt", 1))
+        .unwrap();
+    let first_user = session
+        .append_message(user_message("first question"))
+        .unwrap();
+    session
+        .append_message(assistant_message("first answer", StopReason::Stop))
+        .unwrap();
+    // Abandon the first answer and record the branch summary on the path.
+    session
+        .branch_with_summary(
+            Some(&first_user),
+            "abandoned branch summary",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    session
+        .append_message(user_message("second question"))
+        .unwrap();
+    let edited = session
+        .append_message(assistant_message("second answer", StopReason::Stop))
+        .unwrap();
+    session
+        .append_context_edit(&edited, Some(serde_json::json!("rewritten answer")))
+        .unwrap();
+    // `replacement: null` omits the entry from the model context entirely.
+    let omitted = session
+        .append_message(user_message("omitted question"))
+        .unwrap();
+    session.append_context_edit(&omitted, None).unwrap();
+    // A `!!` record stays in the transcript but out of the context.
+    session
+        .append_bash_execution(pir::session_manager::BashExecutionRecord {
+            command: "echo !!",
+            output: "excluded output",
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: false,
+            full_output_path: None,
+            full_output_error: None,
+            exclude_from_context: true,
+            timestamp: 1,
+        })
+        .unwrap();
+    session
+        .append_custom_message_entry(
+            "test.custom",
+            serde_json::json!([{ "type": "text", "text": "custom payload" }]),
+            false,
+            None,
+        )
+        .unwrap();
+    session
+        .append_compaction("compacted summary", Some(&first_user), 10, None)
+        .unwrap();
+    session
+        .append_message(user_message("after compaction"))
+        .unwrap();
+    session
+}
+
+/// The windowed builder is the full builder's suffix for EVERY boundary,
+/// including limits that cut INSIDE a multi-message entry (see
+/// [`context_boundary_fixture`] for the shapes it covers).
+#[test]
+fn context_json_tail_matches_the_full_suffix_at_every_boundary() {
+    let session = context_boundary_fixture();
+
+    let full = pir::session_manager::projection::build_session_context_json(
+        session.resident_entries(),
+        session.leaf_id(),
+        true,
+    );
+    assert!(
+        full.len() > 3,
+        "fixture must span several entries: {}",
+        full.len()
+    );
+    // The compaction entry is FIRST in the projection and contributes both its
+    // system checkpoint and its framed summary: the boundary fixture exists.
+    assert_eq!(full[0]["role"], serde_json::json!("system"), "{}", full[0]);
+    assert!(
+        full[1].to_string().contains("compacted summary"),
+        "the compaction entry must contribute a second (summary) message: {}",
+        full[1]
+    );
+    // The excluded bash record and the `replacement: null` entry are nowhere.
+    let all_text = serde_json::Value::Array(full.clone()).to_string();
+    assert!(
+        !all_text.contains("excluded output"),
+        "excluded bash leaked"
+    );
+    assert!(!all_text.contains("omitted question"), "null edit leaked");
+    // The framed summaries and the rewritten content ARE in the projection.
+    assert!(all_text.contains("abandoned branch summary"));
+    assert!(all_text.contains("rewritten answer"));
+
+    for limit in 1..=full.len() + 1 {
+        let (total, tail) = pir::session_manager::projection::build_session_context_json_tail(
+            session.resident_entries(),
+            session.leaf_id(),
+            true,
+            limit,
+        );
+        assert_eq!(total, full.len(), "limit {limit}");
+        let start = full.len().saturating_sub(limit);
+        assert_eq!(
+            tail,
+            full[start..].to_vec(),
+            "the tail must be the full builder's suffix (limit {limit})"
+        );
+    }
+    // The BOUNDARY branch (a window start INSIDE an entry's message run) is
+    // exercised by `limit = full.len() - 1`: the tail begins at the compaction
+    // entry's SECOND message, which only the scratch-and-drop path produces.
+    let (total, boundary_tail) = pir::session_manager::projection::build_session_context_json_tail(
+        session.resident_entries(),
+        session.leaf_id(),
+        true,
+        full.len() - 1,
+    );
+    assert_eq!(total, full.len());
+    assert_eq!(boundary_tail, full[1..].to_vec());
+    assert!(
+        boundary_tail[0].to_string().contains("compacted summary"),
+        "the boundary window must start at the summary, not the system message"
+    );
+    assert_ne!(boundary_tail[0], full[0]);
+
+    // `limit == 0` is the empty tail — the plain meaning of "no messages".
+    let (total, empty_tail) = pir::session_manager::projection::build_session_context_json_tail(
+        session.resident_entries(),
+        session.leaf_id(),
+        true,
+        0,
+    );
+    assert_eq!(total, full.len());
+    assert!(
+        empty_tail.is_empty(),
+        "limit 0 must not sneak a message through: {empty_tail:?}"
+    );
+    // `AgentSession::message_count` uses the manager's dedicated count over
+    // the same walk; it must agree with both the serialized projection and
+    // the metadata vector it replaced.
+    let metadata_total: usize = session
+        .projection_entry_meta()
+        .iter()
+        .map(|entry| entry.message_count)
+        .sum();
+    assert_eq!(metadata_total, full.len());
+    assert_eq!(
+        session.projected_message_count_for_leaf(session.leaf_id()),
+        metadata_total,
+        "the projection count must match the per-entry metadata sum"
+    );
+}
+
+/// [`build_session_context_json_page`] is the full builder's `[start, end)`
+/// slice at EVERY boundary, for both anchors.
+///
+/// Pins the paging contract phone `load-earlier-messages` relies on: the
+/// returned `total`/`start`/`end` are the ABSOLUTE index space of
+/// `build_session_context_json`, a page never exceeds `limit` messages (and
+/// never drops below one on a non-empty index space, `limit == 0` included),
+/// and cutting inside a multi-message entry (the compaction checkpoint)
+/// yields the same bytes as slicing the full projection.
+#[test]
+fn context_json_page_matches_the_full_slice_at_every_boundary() {
+    use pir::session_manager::projection::{
+        build_session_context_json_page, ContextJsonPage, PageEnd,
+    };
+
+    let session = context_boundary_fixture();
+    let full = pir::session_manager::projection::build_session_context_json(
+        session.resident_entries(),
+        session.leaf_id(),
+        true,
+    );
+    let total = full.len();
+    assert!(total > 3, "fixture must span several entries: {total}");
+    // INDEPENDENT ORACLE for the page/full JSON walk: the typed projection
+    // materializes `Message`s through the same retention rules but its own
+    // serialization tail (`build_session_projection`), so a drift in the
+    // shared push helper that made page and full wrong in the same way would
+    // still show up here.
+    let projection = session.build_session_projection().expect("projection");
+    let projection_json: Vec<serde_json::Value> = projection
+        .messages
+        .iter()
+        .map(|message| serde_json::to_value(message).expect("projection message json"))
+        .collect();
+    assert_eq!(
+        full, projection_json,
+        "the full context JSON must equal the typed projection's messages"
+    );
+    let limits = [0usize, 1, 2, 3, 7, 60, 200, total + 1];
+    let page = |end: PageEnd, limit: usize| -> ContextJsonPage {
+        build_session_context_json_page(
+            session.resident_entries(),
+            session.leaf_id(),
+            true,
+            end,
+            limit,
+        )
+    };
+
+    for limit in limits {
+        for before in 0..=total + 1 {
+            let page = page(PageEnd::Before(before), limit);
+            let label = format!("before {before} limit {limit}");
+            assert_eq!(page.total, total, "{label}");
+            assert_eq!(page.end, before.min(total), "{label}");
+            assert_eq!(page.start, page.end.saturating_sub(limit.max(1)), "{label}");
+            assert_eq!(
+                page.messages,
+                full[page.start..page.end].to_vec(),
+                "the page must be the full builder's slice ({label})"
+            );
+            assert_eq!(
+                page.messages.as_slice(),
+                &projection_json[page.start..page.end],
+                "the page must be the typed projection's slice ({label})"
+            );
+            assert_eq!(page.messages.len(), page.end - page.start, "{label}");
+        }
+    }
+
+    // `FromTail(skip)` ends `skip` messages before the newest one: the same
+    // interval `Before(total - skip)` asks for (clamped at zero).
+    for skip in [0usize, 1, 2, 3, 7, 60, total, total + 5] {
+        for limit in limits {
+            let from_tail = page(PageEnd::FromTail(skip), limit);
+            let anchored = page(PageEnd::Before(total.saturating_sub(skip)), limit);
+            assert_eq!(
+                from_tail, anchored,
+                "FromTail({skip}) must equal Before(total - skip) (limit {limit})"
+            );
+            assert_eq!(from_tail.end, total.saturating_sub(skip), "skip {skip}");
+        }
+    }
+
+    // The fixture really exercises the boundary branch: a one-message window
+    // ending after the compaction's FIRST message starts at index 1 (the
+    // framed summary), which only the scratch-and-drain path produces.
+    let inside = page(PageEnd::Before(2), 1);
+    assert_eq!((inside.start, inside.end), (1, 2));
+    assert_eq!(inside.messages, full[1..2].to_vec());
+    assert!(
+        inside.messages[0].to_string().contains("compacted summary"),
+        "a boundary page must start at the summary, not the checkpoint: {:?}",
+        inside.messages
+    );
+    assert_ne!(inside.messages[0], full[0]);
+    // The whole compaction run (checkpoint + summary) is one page when the
+    // limit covers it, and the page does not leak the excluded/null entries.
+    let compaction_run = page(PageEnd::Before(2), 2);
+    assert_eq!((compaction_run.start, compaction_run.end), (0, 2));
+    assert_eq!(compaction_run.messages, full[0..2].to_vec());
+    let all_text = serde_json::Value::Array(compaction_run.messages.clone()).to_string();
+    assert!(
+        !all_text.contains("excluded output"),
+        "excluded bash leaked"
+    );
+    assert!(!all_text.contains("omitted question"), "null edit leaked");
+
+    // An empty session: every anchor resolves to the empty page at index 0.
+    let empty = SessionManager::in_memory("C:/repo", None).unwrap();
+    for end in [
+        PageEnd::Before(0),
+        PageEnd::Before(5),
+        PageEnd::FromTail(0),
+        PageEnd::FromTail(60),
+    ] {
+        for limit in [0usize, 1, 60] {
+            let page = build_session_context_json_page(
+                empty.resident_entries(),
+                empty.leaf_id(),
+                true,
+                end,
+                limit,
+            );
+            assert_eq!(
+                (page.total, page.start, page.end),
+                (0, 0, 0),
+                "{end:?} limit {limit}"
+            );
+            assert!(page.messages.is_empty(), "{end:?} limit {limit}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

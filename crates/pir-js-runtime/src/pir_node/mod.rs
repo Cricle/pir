@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod error;
 pub mod fd;
 pub mod modules;
+pub mod process;
 pub mod runtime;
 
 pub use error::{NodeError, NodeResult};
@@ -21,12 +22,42 @@ pub use runtime::{
 
 use serde_json::Value as JsonValue;
 
+/// Run one host op behind a panic boundary.
+///
+/// Every host op is reached from JS through rquickjs's `extern "C"` trampoline
+/// (or through the host's C-ABI funnel). A Rust panic unwinding through that
+/// boundary aborts the whole host process, so a panicking op becomes the same
+/// `{ok:false, code:"EIO", …}` envelope every other host failure uses instead.
+/// Op state that panics while holding a lock poisons it; every op-table lock
+/// already recovers from poisoning, so the runtime stays usable.
+pub fn catch_host_op(module: &str, op: &str, body: impl FnOnce() -> NodeResult) -> NodeResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(result) => result,
+        Err(panic) => Err(NodeError::new(
+            "EIO",
+            format!("{module}.{op} panicked: {}", panic_text(&*panic)),
+        )),
+    }
+}
+
+/// The text of a caught panic payload (`&str`, `String`, or an opaque type).
+#[doc(hidden)]
+pub fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        return (*text).to_owned();
+    }
+    if let Some(text) = panic.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "non-string panic payload".to_owned()
+}
+
 impl NodeRuntime {
     /// Universal entry — mirrors `node_fns.rs::node_call`'s module dispatch.
     /// The JS funnel `__pirNodeCall(module, op, payload)` calls exactly this.
     pub fn invoke(&self, module: &str, op: &str, payload: &JsonValue) -> NodeResult {
         let started = std::time::Instant::now();
-        let result = match module {
+        let result = catch_host_op(module, op, || match module {
             "os" => modules::sys::os_op(op, payload, self),
             "process" => modules::sys::process_op(op, payload, self),
             "path" => modules::path_op(op, payload, self),
@@ -61,7 +92,7 @@ impl NodeRuntime {
                 "ENOSYS",
                 format!("unknown node host module `{other}`"),
             )),
-        };
+        });
         self.context
             .record_host_op(label(module, op), started.elapsed());
         result

@@ -17,6 +17,7 @@ pub mod journal;
 pub mod mode;
 pub mod panel;
 pub mod plan_file;
+pub mod readonly_bash;
 pub mod report;
 pub mod settings;
 pub mod size;
@@ -36,12 +37,16 @@ pub use journal::{
     call_id_hash, collect_shell_call_hashes, decide_approval_for_session, journal_path, read_state,
     write_atomic_json, ExecutionContract, ForemanJournal, JournalEvent, JournalState, Verification,
 };
-pub use mode::{ModeId, Phase, NORMAL_LABEL};
+pub use mode::{ModeId, Phase, DEFAULT_JUDGE_AGENT, NORMAL_LABEL};
 pub use panel::{
     panel_lines, plan_outcome, status_band, ForemanSnapshot, LaneLine, PlanOutcome, PlanTaskLine,
     PlanView, ReportLine, UsageLine, WorkerLine,
 };
-pub use plan_file::{plan_path, PlanFile, PlanTask, PlanTaskStatus, PLAN_SUFFIX, PLAN_VERSION};
+pub use plan_file::{
+    plan_path, PlanDetails, PlanFile, PlanFileEntry, PlanTask, PlanTaskStatus, PLAN_SUFFIX,
+    PLAN_VERSION,
+};
+pub use readonly_bash::readonly_bash_violation;
 pub use report::{CheckLine, DeliveryReport, ReviewerLine, Verdict, WorktreeLine};
 pub use settings::{ApprovalMode, ModeSettings, RouterMode};
 pub use size::{size_task, PromptShape, TaskInputs, TaskSize};

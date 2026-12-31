@@ -39,29 +39,21 @@ pub fn backslash_before_cursor(state: &EditorState) -> bool {
             .is_some_and(|line| line.chars().nth(state.cursor_col - 1) == Some('\\'))
 }
 
-/// `shift+backspace` (exactly shift + backspace) — the extra hardcoded alias
-/// upstream keeps next to the `tui.editor.deleteCharBackward` id
-/// (`matchesKey(data, "shift+backspace")`, editor.ts:841).
-fn is_shift_chord(key: &KeyEvent, code: KeyCode) -> bool {
-    key.code == code
-        && key.modifiers.contains(KeyModifiers::SHIFT)
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-}
-
-/// Delete-character-backward dispatch: the `tui.editor.deleteCharBackward`
-/// id (settings overridable) OR the hardcoded `shift+backspace` alias
-/// (upstream editor.ts:841). Public for the keybinding wiring tests.
+/// Delete-character-backward dispatch: the `tui.editor.deleteCharBackward` id.
+///
+/// `shift+backspace` is a registered DEFAULT of the id
+/// ([`pir_keymap::KEYMAP_DEFINITIONS`]), so the alias lives in the keymap —
+/// not in a hardcoded second check — and a rebind moves both spellings.
+/// Public for the keybinding wiring tests.
 pub fn delete_char_backward_key(kb: &crate::keybindings::Keybindings, key: &KeyEvent) -> bool {
-    kb.matches_id("tui.editor.deleteCharBackward", key) || is_shift_chord(key, KeyCode::Backspace)
+    kb.matches_id("tui.editor.deleteCharBackward", key)
 }
 
 /// Delete-character-forward dispatch: the `tui.editor.deleteCharForward` id
-/// OR the hardcoded `shift+delete` alias (upstream editor.ts:845). Public for
-/// the keybinding wiring tests.
+/// (`shift+delete` is one of its registered defaults). Public for the
+/// keybinding wiring tests.
 pub fn delete_char_forward_key(kb: &crate::keybindings::Keybindings, key: &KeyEvent) -> bool {
-    kb.matches_id("tui.editor.deleteCharForward", key) || is_shift_chord(key, KeyCode::Delete)
+    kb.matches_id("tui.editor.deleteCharForward", key)
 }
 
 /// The `app.message.dequeue` status line (upstream `handleDequeue`,
@@ -173,6 +165,84 @@ fn external_editor_signal_name(signal: i32) -> String {
     name.to_string()
 }
 
+/// One step of the terminal-surface push/pop around a child process that owns
+/// the tty. The ORDER is the contract: every mode is disabled before the
+/// alternate screen is left, and the alternate screen/mouse capture come back
+/// before bracketed paste. On Windows crossterm implements mouse capture as a
+/// console-mode call that emits no bytes, so the tests pin this plan (and the
+/// byte stream for the ANSI-only steps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorSurfaceStep {
+    DisableBracketedPaste,
+    DisableMouseCapture,
+    LeaveAlternateScreen,
+    EnterAlternateScreen,
+    EnableMouseCapture,
+    EnableBracketedPaste,
+}
+
+/// The TUI surface a child process needs while it owns the tty: bracketed
+/// paste and mouse capture OFF before the alternate screen is left. With
+/// capture still on, every mouse move/scroll inside `nano`/`vim` injects
+/// `ESC[<…M` reports into the document and the editor also sees paste markers
+/// it never asked for. `suspend_to_background` (`event_loop.rs`) has the same
+/// shape for Ctrl+Z.
+fn editor_suspend_steps() -> [EditorSurfaceStep; 3] {
+    [
+        EditorSurfaceStep::DisableBracketedPaste,
+        EditorSurfaceStep::DisableMouseCapture,
+        EditorSurfaceStep::LeaveAlternateScreen,
+    ]
+}
+
+/// Undo [`editor_suspend_steps`]. Mouse capture is re-enabled only in
+/// fullscreen mode — the only mode in which the TUI turns it on
+/// (`app_impl.rs`) — while bracketed paste is enabled in both modes
+/// (`app_impl.rs` enables it unconditionally).
+fn editor_resume_steps(fullscreen: bool) -> Vec<EditorSurfaceStep> {
+    let mut steps = Vec::with_capacity(3);
+    if fullscreen {
+        steps.push(EditorSurfaceStep::EnterAlternateScreen);
+        steps.push(EditorSurfaceStep::EnableMouseCapture);
+    }
+    steps.push(EditorSurfaceStep::EnableBracketedPaste);
+    steps
+}
+
+fn write_editor_suspend(out: &mut dyn Write) -> std::io::Result<()> {
+    for step in editor_suspend_steps() {
+        write_editor_surface_step(out, step)?;
+    }
+    Ok(())
+}
+
+fn write_editor_resume(out: &mut dyn Write, fullscreen: bool) -> std::io::Result<()> {
+    for step in editor_resume_steps(fullscreen) {
+        write_editor_surface_step(out, step)?;
+    }
+    Ok(())
+}
+
+fn write_editor_surface_step(out: &mut dyn Write, step: EditorSurfaceStep) -> std::io::Result<()> {
+    match step {
+        EditorSurfaceStep::DisableBracketedPaste => out.execute(DisableBracketedPaste)?,
+        EditorSurfaceStep::DisableMouseCapture => out.execute(DisableMouseCapture)?,
+        EditorSurfaceStep::LeaveAlternateScreen => out.execute(LeaveAlternateScreen)?,
+        EditorSurfaceStep::EnterAlternateScreen => out.execute(EnterAlternateScreen)?,
+        EditorSurfaceStep::EnableMouseCapture => out.execute(EnableMouseCapture)?,
+        EditorSurfaceStep::EnableBracketedPaste => out.execute(EnableBracketedPaste)?,
+    };
+    Ok(())
+}
+
+/// The user-facing message when the editor process could not be STARTED. The
+/// OS error is the point (missing binary, permission denied, or the WSL
+/// `\\wsl.localhost` MAX_PATH case the launch comment names): without it the
+/// user cannot tell "not installed" from "not permitted".
+fn external_editor_launch_message(command: &str, error: &std::io::Error) -> String {
+    format!("Failed to launch external editor {command}: {error}")
+}
+
 /// Round-trip `content` through the user's external editor (upstream
 /// `editInExternalEditor`, external-editor.ts): save to a temp file, suspend
 /// the TUI (leave raw mode + the alternate screen), spawn the editor, then
@@ -197,7 +267,13 @@ fn open_external_editor(app: &App, content: &str) -> Result<Option<String>, Stri
         .flush_bounded(Duration::from_millis(100));
     let _ = disable_raw_mode();
     let mut out = std::io::stdout();
-    let _ = out.execute(LeaveAlternateScreen);
+    let _ = write_editor_suspend(&mut out);
+    // Crossterm's `DisableMouseCapture` restores the console input mode it
+    // saved at startup, and a ConPTY child's initial mode already carries
+    // `ENABLE_MOUSE_INPUT` (measured 0x01f7), so the bit must be cleared AFTER
+    // that call or the editor still receives mouse reports (same order as
+    // `cleanup_terminal_surface`).
+    let _ = crate::stdin_buffer::disable_windows_mouse_input();
 
     // The upstream launch notice (external-editor.ts:20), printed while the
     // TUI is suspended so it lands in the normal screen buffer.
@@ -223,13 +299,12 @@ fn open_external_editor(app: &App, content: &str) -> Result<Option<String>, Stri
             .arg(&file_path)
             .status()
     };
-    // Restore the TUI surface regardless of the editor's fate. Fullscreen
-    // mode re-enters the alternate screen; regular mode stays on the main
-    // screen (the TUI's own startup rule).
+    // Restore the TUI surface regardless of the editor's fate (same push/pop
+    // the suspend above performed). Fullscreen mode re-enters the alternate
+    // screen; regular mode stays on the main screen (the TUI's own startup
+    // rule).
     let _ = enable_raw_mode();
-    if fullscreen {
-        let _ = out.execute(EnterAlternateScreen);
-    }
+    let _ = write_editor_resume(&mut out, fullscreen);
     let result = match spawn_result {
         Ok(status) if status.success() => std::fs::read_to_string(&file_path)
             .map(|read| {
@@ -241,8 +316,9 @@ fn open_external_editor(app: &App, content: &str) -> Result<Option<String>, Stri
         Ok(status) => Err(external_editor_exit_message(&status)),
         // The editor could not be launched (missing binary, PATH, or a WSL
         // cwd too deep for a Windows editor; upstream #11627). The cwd is
-        // intentionally kept so project-relative paths still work.
-        Err(_) => Err(format!("Failed to launch external editor: {command}")),
+        // intentionally kept so project-relative paths still work. The OS
+        // error is appended so the three causes stay distinguishable.
+        Err(error) => Err(external_editor_launch_message(&command, &error)),
     };
     let _ = std::fs::remove_dir_all(&directory);
     result
@@ -510,11 +586,118 @@ pub(crate) fn drain_internal_replies(
     settled_any
 }
 
+/// The binding ids the editor key path dispatches.
+///
+/// `handle_key` performs ONE scope-aware lookup and matches the winning id
+/// against this table, so one chord can mean different things per focused
+/// surface (the autocomplete popup reuses `tui.select.*`, the `app.*` ids own
+/// the app-level actions) without any `matches` if-chain. The table is the
+/// dispatch contract: the keybinding wiring tests pin it against the registry.
+/// Registered ids whose handler lives elsewhere are listed in
+/// [`EDITOR_PATH_DELEGATED_IDS`] instead.
+pub const EDITOR_BINDING_IDS: &[&str] = &[
+    // Editor input + autocomplete popup.
+    "tui.input.submit",
+    "tui.input.newLine",
+    "tui.input.tab",
+    "tui.autocomplete.close",
+    // Focused-list navigation (the popup is a `SelectList` upstream).
+    "tui.select.up",
+    "tui.select.down",
+    "tui.select.pageUp",
+    "tui.select.pageDown",
+    "tui.select.confirm",
+    "tui.select.cancel",
+    // Editor motion.
+    "tui.editor.cursorUp",
+    "tui.editor.cursorDown",
+    "tui.editor.historyPrevious",
+    "tui.editor.historyNext",
+    "tui.editor.cursorLeft",
+    "tui.editor.cursorRight",
+    "tui.editor.cursorWordLeft",
+    "tui.editor.cursorWordRight",
+    "tui.editor.cursorLineStart",
+    "tui.editor.cursorLineEnd",
+    "tui.editor.jumpForward",
+    "tui.editor.jumpBackward",
+    "tui.editor.pageUp",
+    "tui.editor.pageDown",
+    // Editor deletion / kill-ring / undo.
+    "tui.editor.deleteCharBackward",
+    "tui.editor.deleteCharForward",
+    "tui.editor.deleteWordBackward",
+    "tui.editor.deleteWordForward",
+    "tui.editor.deleteToLineStart",
+    "tui.editor.deleteToLineEnd",
+    "tui.editor.yank",
+    "tui.editor.yankPop",
+    "tui.editor.undo",
+    // App-level actions the default editor owns (upstream APP_KEYBINDINGS).
+    "app.interrupt",
+    "app.clear",
+    "app.exit",
+    "app.thinking.cycle",
+    "app.thinking.toggle",
+    "app.thinking.select",
+    "app.model.cycleForward",
+    "app.model.cycleBackward",
+    "app.model.select",
+    "app.tools.expand",
+    "app.tools.output",
+    "app.message.followUp",
+    "app.message.dequeue",
+    "app.message.copy",
+    "app.clipboard.pasteImage",
+    "app.editor.external",
+    "app.view.agentCycle",
+    // `app.session.*` (upstream registers these on the default editor).
+    "app.session.new",
+    "app.session.tree",
+    "app.session.fork",
+    "app.session.resume",
+    "app.session.nextTab",
+    "app.session.prevTab",
+];
+
+/// Registered ids the editor path resolves but does not dispatch: `app.suspend`
+/// is acted on by the event loop (SIGTSTP) before `handle_key` runs, while a
+/// settings override must still move it — so the id stays resolvable here and
+/// the handler simply has no arm for it.
+pub const EDITOR_PATH_DELEGATED_IDS: &[&str] = &["app.suspend"];
+
+/// Resolve one editor-path key press: the active surface's scope chain
+/// ([`crate::keybindings::KeyContext`]) decides which binding wins, and the
+/// result is mapped onto [`EDITOR_BINDING_IDS`].
+///
+/// This is the real routing helper [`handle_key`] dispatches on, so a wiring
+/// test cannot pass while the live path uses a different rule.
+pub fn editor_dispatch(
+    kb: &crate::keybindings::Keybindings,
+    context: crate::keybindings::KeyContext,
+    key: &KeyEvent,
+) -> Option<&'static str> {
+    let resolved = context.lookup(kb, key)?;
+    EDITOR_BINDING_IDS
+        .iter()
+        .copied()
+        .find(|id| *id == resolved)
+}
+
+/// [`editor_dispatch`] in the plain editor's scope chain (no popup, no
+/// alt-screen surface).
+pub fn editor_key_binding(
+    kb: &crate::keybindings::Keybindings,
+    key: &KeyEvent,
+) -> Option<&'static str> {
+    editor_dispatch(kb, crate::keybindings::KeyContext::editor(), key)
+}
+
 /// Handle one key press. Returns `true` when the loop should exit.
 ///
 /// Priority mirrors upstream `components/editor.ts` handleInput:
-/// extension dialogs → selector overlays → autocomplete popup navigation →
-/// keybinding actions → plain character insertion.
+/// extension dialogs → selector overlays → extension shortcuts → ONE
+/// scope-aware binding lookup → (plain character insertion).
 pub(crate) fn handle_key(
     key: &KeyEvent,
     app: &mut App,
@@ -541,11 +724,9 @@ pub(crate) fn handle_key(
     {
         // `app.editor.external` (upstream extension-editor.ts:129 routes the
         // ctrl+g chord to the external editor before the dialog key map):
-        // round-trip the DIALOG buffer through $EDITOR.
-        if key.code == KeyCode::Char('g')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && app.keybindings.matches_app_id("app.editor.external", key)
-        {
+        // round-trip the DIALOG buffer through $EDITOR. Resolved through the
+        // id, so a rebind moves it.
+        if app.keybindings.matches_app_id("app.editor.external", key) {
             let is_buffer_dialog = app
                 .dialog
                 .lock()
@@ -610,32 +791,37 @@ pub(crate) fn handle_key(
         return false;
     }
 
-    // 1.55 `app.session.*` navigation (upstream registers these on the
-    // default editor, interactive-mode.ts:3075-3078). All four have an EMPTY
-    // upstream default; they only fire when the user binds the id in
-    // `keybindings.json` or settings. Checked before the editor actions so a
-    // user binding is never shadowed by typing.
-    if let Some(action) = session_action_key(&app.keybindings, key) {
-        match action {
-            SessionActionKey::New => start_new_session(app, entries, worker),
-            SessionActionKey::Tree => worker.tree_list(),
-            SessionActionKey::Fork => worker.user_message_list(),
-            SessionActionKey::Resume => handle_resume_command(app, entries, worker),
-        }
-        return false;
-    }
+    // 2. ONE scope-aware lookup decides the binding. The active surface (the
+    //    autocomplete popup over the editor; `app.session.*`, the select ids
+    //    and the `app.*` app-level actions all resolve through their scopes)
+    //    supplies the scope chain, and `editor_dispatch` maps the winning id
+    //    onto this file's dispatch table. Every arm keeps its own context
+    //    rules (Submit/Newline backslash handling, the Exit ctrl+d rule, the
+    //    Paste fallback, …) — there is no `matches` cascade any more.
+    let popup_open = {
+        let popup = app
+            .autocomplete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        popup
+            .as_ref()
+            .is_some_and(|p| !p.suggestions.items.is_empty())
+    };
+    let context = crate::keybindings::KeyContext::editor().with_autocomplete(popup_open);
+    let binding = {
+        let kb = &app.keybindings;
+        editor_dispatch(kb, context, key)
+    };
 
-    let kb = &app.keybindings;
-
-    // 1.6 Character-jump mode (upstream `jumpMode`, editor.ts:699-718, the
-    // FIRST branch of the editor's handleInput): while awaiting the jump
-    // character, the trigger chord again cancels; a printable character
-    // jumps; any other (control) key cancels and falls through to normal
-    // handling.
+    // 2.5 Character-jump mode (upstream `jumpMode`, editor.ts:699-718): while
+    // awaiting the jump character, the trigger chord again cancels; a
+    // printable character jumps; any other (control) key cancels and falls
+    // through to normal handling.
     if let Some(forward) = app.editor.jump_mode() {
-        if kb.matches_id("tui.editor.jumpForward", key)
-            || kb.matches_id("tui.editor.jumpBackward", key)
-        {
+        if matches!(
+            binding,
+            Some("tui.editor.jumpForward" | "tui.editor.jumpBackward")
+        ) {
             app.editor.cancel_jump_mode();
             return false;
         }
@@ -652,24 +838,20 @@ pub(crate) fn handle_key(
         app.editor.cancel_jump_mode();
     }
 
-    // 2. Autocomplete popup navigation (upstream editor autocomplete mode).
-    let popup_open = {
-        let popup = app
-            .autocomplete
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        popup
-            .as_ref()
-            .is_some_and(|p| !p.suggestions.items.is_empty())
-    };
-    if popup_open {
-        if kb.matches(TuiAction::AutocompleteClose, key) {
+    match binding {
+        // -- Autocomplete popup -------------------------------------------------
+        // These ids resolve only while the popup is open (the Autocomplete
+        // chain puts the Overlay scope above Editor); with the popup closed
+        // the same chords fall through to their editor meanings.
+        Some("tui.autocomplete.close" | "tui.select.cancel") => {
+            // Upstream closes the popup on the cancel chord (Esc by default;
+            // `tui.select.cancel` also carries ctrl+c).
             *app.autocomplete
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            return false;
+            false
         }
-        if kb.matches(TuiAction::AutocompleteUp, key) {
+        Some("tui.select.up") => {
             if let Some(popup) = app
                 .autocomplete
                 .lock()
@@ -678,9 +860,9 @@ pub(crate) fn handle_key(
             {
                 popup.move_up();
             }
-            return false;
+            false
         }
-        if kb.matches(TuiAction::AutocompleteDown, key) {
+        Some("tui.select.down") => {
             if let Some(popup) = app
                 .autocomplete
                 .lock()
@@ -689,11 +871,11 @@ pub(crate) fn handle_key(
             {
                 popup.move_down();
             }
-            return false;
+            false
         }
         // PageUp/PageDown move the menu by one visible page (upstream
         // `getSelectPageIndex`), before any app action bound to the same key.
-        if kb.matches_id("tui.select.pageUp", key) {
+        Some("tui.select.pageUp") => {
             if let Some(popup) = app
                 .autocomplete
                 .lock()
@@ -702,9 +884,9 @@ pub(crate) fn handle_key(
             {
                 popup.move_page_up();
             }
-            return false;
+            false
         }
-        if kb.matches_id("tui.select.pageDown", key) {
+        Some("tui.select.pageDown") => {
             if let Some(popup) = app
                 .autocomplete
                 .lock()
@@ -713,438 +895,535 @@ pub(crate) fn handle_key(
             {
                 popup.move_page_down();
             }
-            return false;
+            false
         }
-        if kb.matches(TuiAction::AutocompleteAccept, key) {
-            accept_autocomplete(app);
-            return false;
-        }
-        if kb.matches(TuiAction::Submit, key) {
-            // Upstream: Enter accepts the completion; a slash-command prefix
-            // then falls through to submit. Command ARGUMENT completions (for
-            // example `/sessions new`) have a non-slash prefix and used to
-            // swallow the first Enter even when accepting changed nothing, so
-            // the command only ran on the second press (A32-F01). If the
-            // completion was a no-op and the editor still holds a slash
-            // command, submit it now.
-            let before = app.editor.get_text();
-            let accepted = accept_autocomplete(app);
-            let changed = app.editor.get_text() != before;
-            let is_slash = accepted
-                .as_ref()
-                .is_some_and(|prefix| prefix.starts_with('/') && !accepted_str_is_path(prefix));
-            if !is_slash && !(popup_open && !changed && before.starts_with('/')) {
-                return false;
+        Some("tui.input.tab") => {
+            if popup_open {
+                accept_autocomplete(app);
+            } else {
+                // Tab with no popup: forced completion (upstream
+                // `handleTabCompletion`, `editor.ts:2266-2277`) — a slash
+                // command being typed on the first line completes the command
+                // list, everything else forces file completion.
+                handle_tab_completion(app);
             }
-        } else if kb.matches(TuiAction::Abort, key) {
-            // Esc closes the popup (AutocompleteClose default) — handled
-            // above; any other abort-capable Esc reaches here only when
-            // rebound.
-            if run_action(app, Action::Interrupt, worker, entries) {
-                return true;
-            }
-            return false;
+            false
         }
-    }
-
-    // 2.5 Session tabs: ctrl+tab / ctrl+shift+tab cycle the open tabs. The
-    // keybinding registry has no tab-cycling slot, so the chord is matched
-    // directly (ctrl+shift+tab arrives as BackTab on every platform).
-    let tab_forward = key.code == KeyCode::Tab
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SHIFT);
-    let tab_backward = (key.code == KeyCode::BackTab
-        && key.modifiers.contains(KeyModifiers::CONTROL))
-        || (key.code == KeyCode::Tab
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.modifiers.contains(KeyModifiers::SHIFT));
-    if tab_forward || tab_backward {
-        cycle_session_tab(app, entries, worker, tab_forward);
-        return false;
-    }
-
-    // 3. Keybinding actions. The double-Esc picker flags defer their
-    // whole-app work until after the keybindings borrow is dropped.
-    let mut open_fork_picker = false;
-    let mut open_tree_picker = false;
-    let action = if kb.matches(TuiAction::Submit, key) {
-        // Upstream Submit branch (`editor.ts:1353-1362`): a `\` before the
-        // cursor on a plain Enter is UNCONDITIONAL — the backslash is
-        // consumed and a newline inserted instead of submitting (the
-        // shift+enter-conflation gate applies only to the newLine branch).
-        let state = app.editor.state_snapshot();
-        if backslash_before_cursor(&state) && plain_enter_key(key) {
-            app.editor.backspace();
-            app.editor.newline();
-            update_autocomplete(app);
-            None
-        } else {
-            Some(Action::Submit)
-        }
-    } else if kb.matches(TuiAction::Newline, key) {
-        // Upstream newLine branch (`editor.ts:899-906`): when shift+enter is
-        // bound to submit and the pressed key is enter-shaped, a `\` before
-        // the cursor SUBMITS instead of inserting a newline.
-        let state = app.editor.state_snapshot();
-        if should_submit_on_backslash_enter(kb, key, &state) {
-            app.editor.backspace();
-            Some(Action::Submit)
-        } else {
-            app.editor.newline();
-            update_autocomplete(app);
-            None
-        }
-    } else if kb.matches_app_id("app.message.dequeue", key) {
-        // `app.message.dequeue` (upstream `handleDequeue`): alt+up pops ALL
-        // queued messages back into the editor (joined by blank lines, above
-        // the current draft). Checked BEFORE history navigation so the shared
-        // default chord stays history; with an EMPTY queue the press shows
-        // "No queued messages to restore" instead of navigating history
-        // (interactive-mode.ts:4507-4514).
-        if queued_message_count(app) > 0 {
-            worker.dequeue();
-        } else {
-            entries.push(ChatEntry::Notice {
-                kind: crate::app::NoticeKind::Status,
-                text: dequeue_status_text(0),
-            });
-        }
-        None
-    } else if kb.matches_app_id("app.editor.external", key) {
-        // `app.editor.external` (upstream `handleOpenExternalEditor`):
-        // round-trip the editor buffer through $EDITOR/$VISUAL/the
-        // `externalEditor` setting. Upstream edits the EXPANDED text
-        // (`getExpandedText?.() ?? getText()`, interactive-mode.ts:4598) so
-        // the editor never sees the paste markers.
-        let content = app.editor.expanded_text();
-        match open_external_editor(app, &content) {
-            Ok(Some(content)) => app.editor.set_text(&content),
-            Ok(None) => {}
-            Err(error) => entries.push(ChatEntry::Notice {
-                kind: crate::app::NoticeKind::Error,
-                text: error,
-            }),
-        }
-        app.core.invalidate_frame();
-        None
-    } else if kb.matches(TuiAction::Abort, key) {
-        // Esc semantics (upstream onAbort): streaming → interrupt; a running
-        // `!` bash → abortBash; empty editor → double-Esc dispatches the
-        // configured `doubleEscapeAction` (default "tree",
-        // `settings-defaults.ts:44`; `interactive-mode.ts:3076-3095`).
-        let working = app
-            .working_message
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if working {
-            Some(Action::Interrupt)
-        } else if app.bash_running.load(Ordering::SeqCst) {
-            worker.abort_bash();
-            app.bash_running.store(false, Ordering::SeqCst);
-            entries.push(ChatEntry::Notice {
-                kind: crate::app::NoticeKind::Status,
-                text: "Aborting bash command…".to_string(),
-            });
-            None
-        } else if app.editor.is_bash_mode() {
-            // BASHMODE: Esc leaves `!` shell mode and returns the draft to
-            // normal AI input (the leading mode `!` is stripped). While a
-            // command runs the `bash_running` branch above keeps existing
-            // shell semantics: the first Esc aborts it, the next exits mode.
-            app.editor.exit_bash_mode();
-            *app.autocomplete
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            None
-        } else if app.editor.get_text().trim().is_empty() {
-            let double_escape_action = app
-                .configured
-                .as_ref()
-                .and_then(|configured| configured.settings.double_escape_action)
-                .unwrap_or(DoubleEscapeAction::Tree);
-            // Upstream: `none` disables the gesture entirely; otherwise the
-            // second press within 500ms fires and resets the timestamp.
-            if double_escape_action != DoubleEscapeAction::None {
-                let now = Instant::now();
-                if double_press_exit(timing.last_escape, now) {
-                    timing.last_escape = None;
-                    match double_escape_action {
-                        DoubleEscapeAction::Tree => open_tree_picker = true,
-                        DoubleEscapeAction::Fork => open_fork_picker = true,
-                        DoubleEscapeAction::None => {}
-                    }
-                } else {
-                    timing.last_escape = Some(now);
+        // -- Submit -------------------------------------------------------------
+        Some("tui.input.submit" | "tui.select.confirm") => {
+            if popup_open {
+                // Upstream: Enter accepts the completion; a slash-command
+                // prefix then falls through to submit. Command ARGUMENT
+                // completions (for example `/sessions new`) have a non-slash
+                // prefix and used to swallow the first Enter even when
+                // accepting changed nothing, so the command only ran on the
+                // second press (A32-F01). If the completion was a no-op and
+                // the editor still holds a slash command, submit it now.
+                let before = app.editor.get_text();
+                let accepted = accept_autocomplete(app);
+                let changed = app.editor.get_text() != before;
+                let is_slash = accepted
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.starts_with('/') && !accepted_str_is_path(prefix));
+                if !is_slash && !(popup_open && !changed && before.starts_with('/')) {
+                    return false;
                 }
             }
-            None
-        } else {
-            None
-        }
-    } else if kb.matches(TuiAction::FollowUp, key) {
-        Some(Action::FollowUp)
-    } else if kb.matches(TuiAction::CopyMessage, key) {
-        Some(Action::CopyMessage)
-    } else if kb.matches(TuiAction::Clear, key) {
-        Some(Action::Clear)
-    } else if kb.matches(TuiAction::Exit, key) {
-        // F3: the ctrl+d rule is the pure, regression-tested [`ctrl_d_action`]
-        // (upstream `custom-editor.ts:117-125` verbatim): exit on an empty
-        // editor, otherwise the editor's own delete-char-forward runs.
-        match ctrl_d_action(app.editor.get_text().is_empty()) {
-            CtrlDAction::Exit => Some(Action::Exit),
-            CtrlDAction::DeleteCharForward => {
-                app.editor.delete_char_forward();
-                None
+            // Upstream Submit branch (`editor.ts:1353-1362`): a `\` before the
+            // cursor on a plain Enter is UNCONDITIONAL — the backslash is
+            // consumed and a newline inserted instead of submitting (the
+            // shift+enter-conflation gate applies only to the newLine branch).
+            let state = app.editor.state_snapshot();
+            if backslash_before_cursor(&state) && plain_enter_key(key) {
+                app.editor.backspace();
+                app.editor.newline();
+                update_autocomplete(app);
+                return false;
             }
+            run_action(app, Action::Submit, worker, entries)
         }
-    } else if kb.matches(TuiAction::HistoryPrevious, key) {
-        app.editor.history_navigate(-1);
-        update_autocomplete(app);
-        None
-    } else if kb.matches(TuiAction::HistoryNext, key) {
-        app.editor.history_navigate(1);
-        update_autocomplete(app);
-        None
-    } else if kb.matches(TuiAction::AutocompleteAccept, key) {
-        // Tab with no popup: forced completion (upstream
-        // `handleTabCompletion`, `editor.ts:2266-2277`) — a slash command
-        // being typed on the first line completes the command list,
-        // everything else forces file completion.
-        handle_tab_completion(app);
-        None
-    } else if kb.matches(TuiAction::ThinkingCycle, key) {
-        Some(Action::ThinkingCycle)
-    } else if kb.matches(TuiAction::ModelSelector, key) {
-        Some(Action::ModelSelector)
-    } else if kb.matches(TuiAction::ThinkingSelector, key) {
-        Some(Action::ThinkingSelector)
-    } else if kb.matches_app_id("app.model.cycleForward", key) {
-        // Upstream `app.model.cycleForward` (default ctrl+p): switch to the
-        // next model instead of opening the selector. Checked AFTER the
-        // thinking-selector arm so pir's `ctrl+shift+p` extension keeps
-        // winning over the non-Windows `app.model.cycleBackward` default.
-        Some(Action::ModelCycle { forward: true })
-    } else if kb.matches_app_id("app.model.cycleBackward", key) {
-        Some(Action::ModelCycle { forward: false })
-    } else if kb.matches(TuiAction::ToolExpand, key) {
-        Some(Action::ToolExpand)
-    } else if kb.matches(TuiAction::ToolOutput, key) {
-        Some(Action::ToolOutput)
-    } else if kb.matches(TuiAction::AgentViewCycle, key) {
-        Some(Action::AgentViewCycle)
-    } else if kb.matches_app_id("app.clipboard.pasteImage", key)
-        || kb.matches(TuiAction::Paste, key)
-    {
-        // File list → image → text runs on a side thread; the reply re-enters
-        // the loop as `WorkerEvent::ClipboardPaste`, which inserts the result
-        // and refreshes the autocomplete popup there.
-        paste_from_clipboard(app, entries);
-        None
-    } else if kb.matches_id("tui.editor.yank", key) {
-        // Kill ring / undo (upstream `editor.ts:751-755, 851-858`), resolved
-        // through the registered `tui.editor.*` ids (`kb.matches_id`) so
-        // settings overrides apply: Ctrl+Y yanks the newest kill, Alt+Y
-        // rotates the ring and re-yanks (only right after a yank).
-        app.editor.yank();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.yankPop", key) {
-        app.editor.yank_pop();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.undo", key) {
-        app.editor.undo();
-        None
-    } else if kb.matches_id("tui.editor.cursorUp", key) {
-        // P0 id-routing (upstream `tui.editor.cursorUp`): user overrides
-        // apply like the already-routed yank/undo ids. History-aware Up
-        // (upstream `editor.ts:926-937`): on the FIRST VISUAL line of the
-        // wrap layout, browse history when the editor is empty, we are
-        // already browsing, or the cursor is at column 0; still on the
-        // first visual line → jump to the line start; otherwise move the
-        // cursor up one visual line.
-        let state = app.editor.state_snapshot();
-        let on_first = app.editor.is_on_first_visual_line();
-        if on_first
-            && (app.editor.get_text().is_empty()
-                || app.editor.is_browsing_history()
-                || state.cursor_col == 0)
-        {
-            app.editor.history_navigate(-1);
-        } else if on_first {
-            app.editor.move_cursor_home();
-        } else {
-            app.editor.move_cursor_up();
+        Some("tui.input.newLine") => {
+            // Upstream newLine branch (`editor.ts:899-906`): when shift+enter
+            // is bound to submit and the pressed key is enter-shaped, a `\`
+            // before the cursor SUBMITS instead of inserting a newline.
+            let state = app.editor.state_snapshot();
+            let submit = {
+                let kb = &app.keybindings;
+                should_submit_on_backslash_enter(kb, key, &state)
+            };
+            if submit {
+                app.editor.backspace();
+                return run_action(app, Action::Submit, worker, entries);
+            }
+            app.editor.newline();
+            update_autocomplete(app);
+            false
         }
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.cursorDown", key) {
-        // History-aware Down (upstream `editor.ts:940-949`): browsing on the
-        // LAST VISUAL line → newer entry (past the newest → draft restore);
-        // on the last visual line otherwise → jump to the line end;
-        // otherwise move the cursor down one visual line.
-        let on_last = app.editor.is_on_last_visual_line();
-        if app.editor.is_browsing_history() && on_last {
-            app.editor.history_navigate(1);
-        } else if on_last {
-            app.editor.move_cursor_end();
-        } else {
-            app.editor.move_cursor_down();
+        // -- App-level editor actions ------------------------------------------
+        Some("app.message.dequeue") => {
+            // `app.message.dequeue` (upstream `handleDequeue`): alt+q pops ALL
+            // queued messages back into the editor (joined by blank lines,
+            // above the current draft). With an EMPTY queue the press shows
+            // "No queued messages to restore" instead of navigating history
+            // (interactive-mode.ts:4507-4514).
+            if queued_message_count(app) > 0 {
+                worker.dequeue();
+            } else {
+                entries.push(ChatEntry::Notice {
+                    kind: crate::app::NoticeKind::Status,
+                    text: dequeue_status_text(0),
+                });
+            }
+            false
         }
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.cursorWordLeft", key) {
-        // `tui.editor.cursorWordLeft` defaults: alt+left, ctrl+left, alt+b.
-        app.editor.move_word_left();
-        None
-    } else if kb.matches_id("tui.editor.cursorWordRight", key) {
-        // `tui.editor.cursorWordRight` defaults: alt+right, ctrl+right, alt+f.
-        app.editor.move_word_right();
-        None
-    } else if kb.matches_id("tui.editor.cursorLeft", key) {
-        app.editor.move_cursor_left();
-        None
-    } else if kb.matches_id("tui.editor.cursorRight", key) {
-        app.editor.move_cursor_right();
-        None
-    } else if kb.matches_id("tui.editor.cursorLineStart", key) {
-        // `home` + `ctrl+a` defaults (upstream cursorLineStart).
-        app.editor.move_cursor_home();
-        None
-    } else if kb.matches_id("tui.editor.cursorLineEnd", key) {
-        // `end` + `ctrl+e` defaults (upstream cursorLineEnd).
-        app.editor.move_cursor_end();
-        None
-    } else if delete_char_backward_key(kb, key) {
-        app.editor.backspace();
-        update_autocomplete(app);
-        None
-    } else if delete_char_forward_key(kb, key) {
-        // `delete` + `ctrl+d` defaults; the ctrl+d chord reaches here only
-        // with editor text (the Exit arm consumed the empty-editor case).
-        app.editor.delete_char_forward();
-        None
-    } else if kb.matches_id("tui.editor.deleteWordBackward", key) {
-        // `ctrl+w` + `alt+backspace` defaults.
-        app.editor.delete_word_backward();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.deleteWordForward", key) {
-        // `alt+d` + `alt+delete` defaults.
-        app.editor.delete_word_forward();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.deleteToLineStart", key) {
-        // `ctrl+u` default.
-        app.editor.delete_to_line_start();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.deleteToLineEnd", key) {
-        // `ctrl+k` default.
-        app.editor.delete_to_line_end();
-        update_autocomplete(app);
-        None
-    } else if kb.matches_id("tui.editor.pageUp", key) {
-        // Page scroll moves the cursor by a page of lines (upstream
-        // `pageScroll(-1)`, `editor.ts:961-963, 1957-1971`).
-        app.editor.page_up(app.core.terminal().rows());
-        None
-    } else if kb.matches_id("tui.editor.pageDown", key) {
-        app.editor.page_down(app.core.terminal().rows());
-        None
-    } else if kb.matches_app_id("app.thinking.toggle", key) {
-        // `app.thinking.toggle` (default ctrl+t, upstream
-        // `toggleThinkingBlockVisibility`) on the default editor. In
-        // fullscreen the alt-screen route owns the chord first
-        // (`altscreen_search.rs`), which keeps the same behavior.
-        app.hide_thinking = !app.hide_thinking;
-        app.chat
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_hide_thinking(app.hide_thinking);
-        app.chat_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_hide_thinking(app.hide_thinking);
-        app.chat_revision.fetch_add(1, Ordering::Relaxed);
-        None
-    } else if kb.matches_id("tui.editor.jumpForward", key) {
-        // Character jump mode (upstream `editor.ts:971-978`): the next
-        // printable key jumps forward; the pair is handled by the mode
-        // interception at the top of this function.
-        app.editor.set_jump_mode(true);
-        None
-    } else if kb.matches_id("tui.editor.jumpBackward", key) {
-        app.editor.set_jump_mode(false);
-        None
-    } else if let KeyCode::Char(c) = key.code {
-        if is_text_input_key(key) {
-            // Character typing with fish-style undo coalescing (upstream
-            // `insertCharacter`, `editor.ts:1201-1214`). The gate rejects
-            // CONTROL and ALT combos: alt+b/alt+f and the other char combos
-            // fall through as no-ops.
-            app.editor.insert_char(c);
+        Some("app.editor.external") => {
+            // `app.editor.external` (upstream `handleOpenExternalEditor`):
+            // round-trip the editor buffer through $EDITOR/$VISUAL/the
+            // `externalEditor` setting. Upstream edits the EXPANDED text
+            // (`getExpandedText?.() ?? getText()`, interactive-mode.ts:4598) so
+            // the editor never sees the paste markers.
+            let content = app.editor.expanded_text();
+            match open_external_editor(app, &content) {
+                Ok(Some(content)) => app.editor.set_text(&content),
+                Ok(None) => {}
+                Err(error) => entries.push(ChatEntry::Notice {
+                    kind: crate::app::NoticeKind::Error,
+                    text: error,
+                }),
+            }
+            app.core.invalidate_frame();
+            false
+        }
+        Some("app.interrupt") => {
+            // Esc semantics (upstream onAbort): streaming → interrupt; a
+            // running `!` bash → abortBash; empty editor → double-Esc
+            // dispatches the configured `doubleEscapeAction` (default "tree",
+            // `settings-defaults.ts:44`; `interactive-mode.ts:3076-3095`).
+            let working = app
+                .working_message
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if working {
+                return run_action(app, Action::Interrupt, worker, entries);
+            }
+            if app.bash_running.load(Ordering::SeqCst) {
+                worker.abort_bash();
+                app.bash_running.store(false, Ordering::SeqCst);
+                entries.push(ChatEntry::Notice {
+                    kind: crate::app::NoticeKind::Status,
+                    text: "Aborting bash command…".to_string(),
+                });
+                return false;
+            }
             if app.editor.is_bash_mode() {
-                // `!` just switched the composer to bash mode: the slash
-                // command menu must not appear over the shell prompt.
+                // BASHMODE: Esc leaves `!` shell mode and returns the draft to
+                // normal AI input (the leading mode `!` is stripped). While a
+                // command runs the `bash_running` branch above keeps existing
+                // shell semantics: the first Esc aborts it, the next exits
+                // mode.
+                app.editor.exit_bash_mode();
                 *app.autocomplete
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            } else {
-                update_autocomplete(app);
+                return false;
+            }
+            if app.editor.get_text().trim().is_empty() {
+                let double_escape_action = app
+                    .configured
+                    .as_ref()
+                    .and_then(|configured| configured.settings.double_escape_action)
+                    .unwrap_or(DoubleEscapeAction::Tree);
+                // Upstream: `none` disables the gesture entirely; otherwise
+                // the second press within 500ms fires and resets the
+                // timestamp. "tree" (the default) opens the session-tree
+                // overlay; "fork" opens the user-message picker — the SAME
+                // path as `/fork` (`showUserMessageSelector`), not the resume
+                // session-file picker.
+                if double_escape_action != DoubleEscapeAction::None {
+                    let now = Instant::now();
+                    if double_press_exit(timing.last_escape, now) {
+                        timing.last_escape = None;
+                        match double_escape_action {
+                            DoubleEscapeAction::Tree => worker.tree_list(),
+                            DoubleEscapeAction::Fork => worker.user_message_list(),
+                            DoubleEscapeAction::None => {}
+                        }
+                    } else {
+                        timing.last_escape = Some(now);
+                    }
+                }
+            }
+            false
+        }
+        Some("app.message.followUp") => run_action(app, Action::FollowUp, worker, entries),
+        Some("app.message.copy") => run_action(app, Action::CopyMessage, worker, entries),
+        Some("app.clear") => {
+            // `Action::Clear` hands the behavior back to this arming state
+            // (`run_action`'s arm is the documented no-op), and the ONE Clear
+            // path below owns it — the chord can never fire twice.
+            let _ = run_action(app, Action::Clear, worker, entries);
+            // Ctrl+C (upstream `handleCtrlC`): while a run is streaming it
+            // aborts (same effect as Esc); when idle the first press clears
+            // the editor and arms, and a second press within 500ms exits
+            // regardless of content.
+            if worker.is_streaming() {
+                // Same queue restoration as Esc: a queued steering/follow-up
+                // text the user typed must not vanish with the run it was
+                // aimed at. A Ctrl+C is the key users reach for first, so
+                // leaving it as a bare abort lost queued text that Esc
+                // preserved.
+                abort_restoring_queue(app, worker);
+                // Same visible state as the Esc abort path: the live status
+                // row must not survive the aborted run and linger into the
+                // next turn.
+                *app.working_message
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                return false;
+            }
+            let now = Instant::now();
+            if double_press_exit(timing.last_ctrl_c, now) {
+                return true;
+            }
+            timing.last_ctrl_c = Some(now);
+            app.editor.clear();
+            false
+        }
+        Some("app.exit") => {
+            // F3: the ctrl+d rule is the pure, regression-tested
+            // [`ctrl_d_action`] (upstream `custom-editor.ts:117-125`
+            // verbatim): exit on an empty editor, otherwise the editor's own
+            // delete-char-forward runs.
+            match ctrl_d_action(app.editor.get_text().is_empty()) {
+                CtrlDAction::Exit => run_action(app, Action::Exit, worker, entries),
+                CtrlDAction::DeleteCharForward => {
+                    app.editor.delete_char_forward();
+                    false
+                }
             }
         }
-        None
-    } else {
-        None
-    };
-
-    // Ctrl+C (upstream `handleCtrlC`): while a run is streaming it aborts
-    // (same effect as Esc); when idle the first press clears the editor and
-    // arms, and a second press within 500ms exits regardless of content.
-    if kb.matches(TuiAction::Clear, key) {
-        if worker.is_streaming() {
-            // Same queue restoration as Esc: a queued steering/follow-up text
-            // the user typed must not vanish with the run it was aimed at. A
-            // Ctrl+C is the key users reach for first, so leaving it as a
-            // bare abort lost queued text that Esc preserved.
-            abort_restoring_queue(app, worker);
-            // Same visible state as the Esc abort path: the live status row
-            // must not survive the aborted run and linger into the next turn.
-            *app.working_message
+        // -- History / cursor motion -------------------------------------------
+        Some("tui.editor.historyPrevious") => {
+            app.editor.history_navigate(-1);
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.historyNext") => {
+            app.editor.history_navigate(1);
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.cursorUp") => {
+            // History-aware Up (upstream `editor.ts:926-937`): on the FIRST
+            // VISUAL line of the wrap layout, browse history when the editor
+            // is empty, we are already browsing, or the cursor is at column
+            // 0; still on the first visual line → jump to the line start;
+            // otherwise move the cursor up one visual line.
+            let state = app.editor.state_snapshot();
+            let on_first = app.editor.is_on_first_visual_line();
+            if on_first
+                && (app.editor.get_text().is_empty()
+                    || app.editor.is_browsing_history()
+                    || state.cursor_col == 0)
+            {
+                app.editor.history_navigate(-1);
+            } else if on_first {
+                app.editor.move_cursor_home();
+            } else {
+                app.editor.move_cursor_up();
+            }
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.cursorDown") => {
+            // History-aware Down (upstream `editor.ts:940-949`): browsing on
+            // the LAST VISUAL line → newer entry (past the newest → draft
+            // restore); on the last visual line otherwise → jump to the line
+            // end; otherwise move the cursor down one visual line.
+            let on_last = app.editor.is_on_last_visual_line();
+            if app.editor.is_browsing_history() && on_last {
+                app.editor.history_navigate(1);
+            } else if on_last {
+                app.editor.move_cursor_end();
+            } else {
+                app.editor.move_cursor_down();
+            }
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.cursorWordLeft") => {
+            app.editor.move_word_left();
+            false
+        }
+        Some("tui.editor.cursorWordRight") => {
+            app.editor.move_word_right();
+            false
+        }
+        Some("tui.editor.cursorLeft") => {
+            app.editor.move_cursor_left();
+            false
+        }
+        Some("tui.editor.cursorRight") => {
+            app.editor.move_cursor_right();
+            false
+        }
+        Some("tui.editor.cursorLineStart") => {
+            app.editor.move_cursor_home();
+            false
+        }
+        Some("tui.editor.cursorLineEnd") => {
+            app.editor.move_cursor_end();
+            false
+        }
+        Some("tui.editor.pageUp") => {
+            // Page scroll moves the cursor by a page of lines (upstream
+            // `pageScroll(-1)`, `editor.ts:961-963, 1957-1971`).
+            app.editor.page_up(app.core.terminal().rows());
+            false
+        }
+        Some("tui.editor.pageDown") => {
+            app.editor.page_down(app.core.terminal().rows());
+            false
+        }
+        Some("tui.editor.jumpForward") => {
+            // Character jump mode (upstream `editor.ts:971-978`): the next
+            // printable key jumps forward; the pair is handled by the mode
+            // interception above.
+            app.editor.set_jump_mode(true);
+            false
+        }
+        Some("tui.editor.jumpBackward") => {
+            app.editor.set_jump_mode(false);
+            false
+        }
+        // -- Deletion / kill ring ----------------------------------------------
+        Some("tui.editor.deleteCharBackward") => {
+            app.editor.backspace();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.deleteCharForward") => {
+            // `delete` + `shift+delete` defaults; the ctrl+d chord reaches the
+            // `app.exit` arm above (the ctrl+d rule), never this one.
+            app.editor.delete_char_forward();
+            false
+        }
+        Some("tui.editor.deleteWordBackward") => {
+            app.editor.delete_word_backward();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.deleteWordForward") => {
+            app.editor.delete_word_forward();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.deleteToLineStart") => {
+            app.editor.delete_to_line_start();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.deleteToLineEnd") => {
+            app.editor.delete_to_line_end();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.yank") => {
+            // Kill ring / undo (upstream `editor.ts:751-755, 851-858`):
+            // Ctrl+Y yanks the newest kill, Alt+Y rotates the ring and
+            // re-yanks (only right after a yank).
+            app.editor.yank();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.yankPop") => {
+            app.editor.yank_pop();
+            update_autocomplete(app);
+            false
+        }
+        Some("tui.editor.undo") => {
+            app.editor.undo();
+            false
+        }
+        // -- Thinking / model / tools / view -----------------------------------
+        Some("app.thinking.toggle") => {
+            // `app.thinking.toggle` (default ctrl+t, upstream
+            // `toggleThinkingBlockVisibility`) on the default editor. In
+            // fullscreen the alt-screen route owns the chord first
+            // (`altscreen_search.rs`), which keeps the same behavior.
+            app.hide_thinking = !app.hide_thinking;
+            app.chat
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            return false;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_hide_thinking(app.hide_thinking);
+            app.chat_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_hide_thinking(app.hide_thinking);
+            app.chat_revision.fetch_add(1, Ordering::Relaxed);
+            false
         }
-        let now = Instant::now();
-        if double_press_exit(timing.last_ctrl_c, now) {
-            return true;
+        Some("app.thinking.cycle") => run_action(app, Action::ThinkingCycle, worker, entries),
+        Some("app.thinking.select") => run_action(app, Action::ThinkingSelector, worker, entries),
+        Some("app.model.select") => run_action(app, Action::ModelSelector, worker, entries),
+        Some("app.model.cycleForward") => {
+            run_action(app, Action::ModelCycle { forward: true }, worker, entries)
         }
-        timing.last_ctrl_c = Some(now);
-        app.editor.clear();
+        Some("app.model.cycleBackward") => {
+            run_action(app, Action::ModelCycle { forward: false }, worker, entries)
+        }
+        Some("app.tools.expand") => run_action(app, Action::ToolExpand, worker, entries),
+        Some("app.tools.output") => run_action(app, Action::ToolOutput, worker, entries),
+        Some("app.view.agentCycle") => run_action(app, Action::AgentViewCycle, worker, entries),
+        Some("app.clipboard.pasteImage") => {
+            // File list → image → text runs on a side thread; the reply
+            // re-enters the loop as `WorkerEvent::ClipboardPaste`, which
+            // inserts the result and refreshes the autocomplete popup there.
+            paste_from_clipboard(app, entries);
+            false
+        }
+        // -- Session actions (upstream registers these on the editor) ----------
+        Some("app.session.new") => {
+            start_new_session(app, entries, worker);
+            false
+        }
+        Some("app.session.tree") => {
+            worker.tree_list();
+            false
+        }
+        Some("app.session.fork") => {
+            worker.user_message_list();
+            false
+        }
+        Some("app.session.resume") => {
+            handle_resume_command(app, entries, worker);
+            false
+        }
+        Some("app.session.nextTab") => {
+            cycle_session_tab(app, entries, worker, true);
+            false
+        }
+        Some("app.session.prevTab") => {
+            cycle_session_tab(app, entries, worker, false);
+            false
+        }
+        // -- Plain text input ---------------------------------------------------
+        _ => {
+            if let KeyCode::Char(c) = key.code {
+                if is_text_input_key(key) {
+                    // Character typing with fish-style undo coalescing
+                    // (upstream `insertCharacter`, `editor.ts:1201-1214`).
+                    // The gate rejects CONTROL and ALT combos: alt+b/alt+f and
+                    // the other char combos fall through as no-ops.
+                    app.editor.insert_char(c);
+                    if app.editor.is_bash_mode() {
+                        // `!` just switched the composer to bash mode: the
+                        // slash command menu must not appear over the shell
+                        // prompt.
+                        *app.autocomplete
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    } else {
+                        update_autocomplete(app);
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod editor_suspend_tests {
+    use super::*;
+
+    /// Mouse capture and bracketed paste must be OFF before the alternate
+    /// screen is left, or the editor sees `ESC[<…M` reports and paste markers.
+    #[test]
+    fn the_editor_suspend_plan_disables_mouse_and_paste_before_leaving() {
+        let steps = editor_suspend_steps();
+        let leave = steps
+            .iter()
+            .position(|step| *step == EditorSurfaceStep::LeaveAlternateScreen)
+            .expect("the plan must leave the alternate screen");
+        for step in [
+            EditorSurfaceStep::DisableBracketedPaste,
+            EditorSurfaceStep::DisableMouseCapture,
+        ] {
+            let index = steps
+                .iter()
+                .position(|candidate| *candidate == step)
+                .unwrap_or_else(|| panic!("{step:?} missing from the suspend plan"));
+            assert!(index < leave, "{step:?} must run before leaving the screen");
+        }
     }
 
-    // Double-Esc with an empty editor (upstream `doubleEscapeAction`,
-    // `interactive-mode.ts:3080-3095`): "tree" (the default,
-    // `settings-defaults.ts:44`) opens the session-tree overlay; "fork"
-    // opens the user-message picker — the SAME path as `/fork`
-    // (`showUserMessageSelector`), not the resume session-file picker.
-    // Deferred here so the whole-app borrow starts after the keybindings
-    // borrow ends.
-    if open_fork_picker {
-        worker.user_message_list();
-    }
-    if open_tree_picker {
-        // Same path as `/tree` (slash handler): the worker lists the tree
-        // and its reply opens the tree selector overlay
-        // (`WorkerEvent::TreeEntries`).
-        worker.tree_list();
+    /// The byte stream matches the plan for the ANSI-only steps (crossterm
+    /// emits no bytes for `DisableMouseCapture` on Windows: it is a
+    /// console-mode call there, which is why the plan is pinned above). The
+    /// two ANSI steps are written in plan order against a plain `Write`.
+    #[test]
+    fn the_editor_suspend_bytes_disable_paste_then_leave_the_screen() {
+        let mut out: Vec<u8> = Vec::new();
+        for step in [
+            EditorSurfaceStep::DisableBracketedPaste,
+            EditorSurfaceStep::LeaveAlternateScreen,
+        ] {
+            write_editor_surface_step(&mut out, step).expect("write to a Vec never fails");
+        }
+        let text = String::from_utf8(out).expect("ASCII escapes");
+        let paste_off = text
+            .find("\x1b[?2004l")
+            .expect("DisableBracketedPaste must be emitted");
+        let leave = text
+            .find("\x1b[?1049l")
+            .expect("LeaveAlternateScreen must be emitted");
+        assert!(paste_off < leave, "bracketed paste off before leaving");
     }
 
-    match action {
-        Some(action) => run_action(app, action, worker, entries),
-        None => false,
+    /// Restore mirrors the startup order: alternate screen and mouse capture
+    /// only in fullscreen, bracketed paste in both modes and before the
+    /// re-enabled surface.
+    #[test]
+    fn the_editor_resume_plan_matches_the_startup_modes() {
+        assert_eq!(
+            editor_resume_steps(true),
+            vec![
+                EditorSurfaceStep::EnterAlternateScreen,
+                EditorSurfaceStep::EnableMouseCapture,
+                EditorSurfaceStep::EnableBracketedPaste,
+            ]
+        );
+        assert_eq!(
+            editor_resume_steps(false),
+            vec![EditorSurfaceStep::EnableBracketedPaste]
+        );
+
+        let mut fullscreen: Vec<u8> = Vec::new();
+        write_editor_resume(&mut fullscreen, true).expect("write to a Vec never fails");
+        let text = String::from_utf8(fullscreen).expect("ASCII escapes");
+        assert!(
+            text.contains("\x1b[?1049h"),
+            "fullscreen re-enters the alt screen"
+        );
+        assert!(
+            text.contains("\x1b[?2004h"),
+            "bracketed paste is re-enabled"
+        );
+    }
+
+    /// A launcher failure must carry the OS error: "not installed" and "not
+    /// permitted" used to produce the same message.
+    #[test]
+    fn a_launch_failure_keeps_the_os_error() {
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "no such editor");
+        let message = external_editor_launch_message("missing-editor", &error);
+        assert!(message.contains("missing-editor"), "{message}");
+        assert!(message.contains("no such editor"), "{message}");
+        assert!(
+            message.contains(&error.to_string()),
+            "the OS error text must survive: {message}"
+        );
     }
 }

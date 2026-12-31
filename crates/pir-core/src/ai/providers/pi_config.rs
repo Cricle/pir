@@ -2110,32 +2110,6 @@ fn load_pi_environment_at(
     )
 }
 
-/// Register the built-in catalog except the providers immediately composed
-/// from `models.json` (or the Claude Code anthropic bootstrap) by the caller.
-/// The composed provider overwrites the registration, so building the
-/// intermediate one is a full model-list clone plus adapter construction that
-/// is discarded at once — 480 models for an `openrouter` entry. The registry
-/// is keyed by provider id (`BTreeMap`), so skipping the intermediate entry
-/// cannot change lookup or enumeration order.
-fn register_builtin_catalog_excluding(
-    registry: &mut ProviderRegistry,
-    excluded: impl Fn(&str) -> bool,
-) -> AiResult<()> {
-    let providers = super::catalog::load_all_shared()?;
-    for entry in providers.iter() {
-        if excluded(&entry.id) {
-            continue;
-        }
-        let provider = if entry.id == "radius" {
-            super::radius::RadiusProvider::from_catalog(entry)?
-        } else {
-            super::construction::CatalogProviderEntry::from_catalog(entry)?
-        };
-        registry.set_provider(provider);
-    }
-    Ok(())
-}
-
 /// The one implementation both environment forms funnel through.
 ///
 /// `models_json_path` names the file to read: `Some(path)` for an explicit
@@ -2233,7 +2207,10 @@ fn load_pi_environment_from_paths_at(
         None => settings::agent_dir(),
     };
     let mut registry = auth_backed_registry_at(&agent_dir);
-    register_builtin_catalog_excluding(&mut registry, |provider_id| {
+    // Lazy registration (one cheap handle per catalog id, no parse): the
+    // providers composed right below replace their catalog entry, and a
+    // startup that resolves one model never materializes the other 42.
+    super::register_builtin_catalog_excluding(&mut registry, |provider_id| {
         (claude_env.is_some() && provider_id == "anthropic")
             || models_json
                 .as_ref()
@@ -2287,6 +2264,15 @@ fn load_pi_environment_from_paths_at(
 
     // Available model list: everything the registry now holds (composed
     // models.json providers + untouched built-ins + env-bootstrapped anthropic).
+    //
+    // The built-in entries were registered lazily; this environment exposes
+    // the full list, so this is the point that needs every embedded provider.
+    // Load the catalog in ONE batch instead of letting 43 single-file parses
+    // run back to back (that batch parses the resources on a worker pool and
+    // caches them process-wide, so the lazy handles below simply borrow it).
+    // A parse failure is reported here exactly like registration used to
+    // report it, and nothing is cached.
+    let _ = super::catalog::load_all_shared()?;
     let models: Vec<Model> = registry.get_models();
 
     Ok(PiEnvironment {

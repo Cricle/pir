@@ -97,17 +97,8 @@ impl BuiltinCatalog {
         Self { entries }
     }
 
-    pub fn names(&self) -> Vec<&'static str> {
-        self.entries.iter().map(|entry| entry.name).collect()
-    }
-
     pub fn get(&self, name: &str) -> Option<&BuiltinExtensionDef> {
         self.entries.iter().find(|entry| entry.name == name)
-    }
-
-    /// Whether this catalog declares `name` (the loader's unknown-name check).
-    pub fn contains(&self, name: &str) -> bool {
-        self.get(name).is_some()
     }
 
     /// Instantiate `name` through its entry's factory. `None` means this
@@ -336,12 +327,21 @@ pub use pir_builtins::{KnownBuiltin, KNOWN_BUILTINS};
 /// The order is [`KNOWN_BUILTINS`]'s, not the factory array's: a factory row
 /// whose feature is off is skipped, and the relative order of the compiled-in
 /// names therefore matches the catalog table exactly.
+///
+/// The compiled-in set is fixed for the life of the process, so it is computed
+/// once (a per-call rebuild was an O(n²) scan of the factory table per name)
+/// and each call hands out a cheap copy of the list.
 pub fn builtin_names() -> Vec<&'static str> {
-    KNOWN_BUILTINS
-        .iter()
-        .map(|row| row.name)
-        .filter(|name| builtin_extension_def(name).is_some())
-        .collect()
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            KNOWN_BUILTINS
+                .iter()
+                .map(|row| row.name)
+                .filter(|name| builtin_extension_def(name).is_some())
+                .collect()
+        })
+        .clone()
 }
 
 /// Look up a builtin factory by `builtin:<name>` name.

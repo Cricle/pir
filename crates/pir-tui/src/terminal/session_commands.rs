@@ -918,6 +918,15 @@ pub(crate) async fn handle_session_command(
                     // `renderInitialMessages`) so the abandoned branch is not
                     // left on screen.
                     let _ = replay_transcript_entries(session, events).await;
+                    // The switch also reset the UI's load-more state
+                    // (`OlderPages::mark_session_reset`). A navigation that
+                    // stayed inside the resident window leaves the session
+                    // PAGED, so re-announce the paged window/cursor exactly
+                    // like every other attach/replay; a widened navigation
+                    // announces `None`, matching the now-full view. Without
+                    // this the still-paged session lost its scroll-up
+                    // load-more and its "opened paged" notice.
+                    announce_paged_session(session, events).await;
                     Ok(match navigation.summary_entry_id {
                         Some(id) => {
                             format!("Navigated to selected point (branch summary {id})")
@@ -1265,6 +1274,20 @@ pub(crate) async fn handle_session_command(
             // retries it).
             match session.reload().await {
                 Ok(_) => {
+                    // The native plugin command set can move with a reload
+                    // (a plugin added/removed, a duplicate registration
+                    // dropped). Re-send the menu snapshot instead of leaving
+                    // the startup one stale.
+                    let native_commands = session
+                        .native_plugin_command_specs_full()
+                        .into_iter()
+                        .map(|spec| crate::autocomplete::SlashCommand {
+                            name: spec.name,
+                            description: spec.description,
+                            argument_hint: spec.argument_hint,
+                        })
+                        .collect();
+                    let _ = events.send(WorkerEvent::NativeCommands(native_commands));
                     let _ = events.send(WorkerEvent::Status(format!(
                         "Reloaded session resources: {} skills, {} prompt templates",
                         resources.skills.len(),
@@ -1355,6 +1378,10 @@ pub(crate) async fn handle_session_command(
                     // branch the navigation moved to.
                     let _ = events.send(WorkerEvent::SessionSwitchSettled { switch_epoch });
                     let _ = replay_transcript_entries(session, events).await;
+                    // Same post-replay paged announce as `NavigateTree`: the
+                    // switch reset the UI's load-more state, and a navigation
+                    // that stayed resident leaves the session paged.
+                    announce_paged_session(session, events).await;
                     Ok(match navigation.summary_entry_id {
                         Some(id) => {
                             format!("Navigated to selected point (branch summary {id})")

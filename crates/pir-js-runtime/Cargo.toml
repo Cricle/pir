@@ -98,13 +98,15 @@ rusqlite = { version = "0.31", features = ["bundled", "hooks"], optional = true 
 notify = "8.2"
 # WHATWG URL parsing behind the `url` virtual module and `fs`'s `URL` paths.
 url = "2.5"
-# node:http's `fetch` and the client surface (`http` module). Native TLS is
-# the same choice `pir-core` made: this host has no vendored OpenSSL.
+# node:http's `fetch` and the client surface (`http` module). No TLS backend
+# is named here: the `tls-native` / `tls-rustls` features below add exactly one
+# (default `tls-native`), matching the `pir-core` choice that forwards to this
+# crate. `reqwest/rustls` — not `rustls-no-provider` — links the aws-lc-rs
+# provider, so an embedder never has to install a CryptoProvider itself.
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "stream",
     "form",
-    "native-tls",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -126,7 +128,12 @@ windows-sys = { version = "0.52", features = [
 # Every surface this crate ships today: the module loader/transpiler stack
 # (SWC), the embedded shims, the QuickJS host and the C-ABI bridge. The split
 # exists so a future pure-`pir-node` embedder can take the builtin ops alone.
-default = ["js-engine"]
+default = ["js-engine", "tls-native"]
+# TLS backend for the Node http/fetch host. `pir-core` forwards its own
+# `tls-native` / `tls-rustls` choice to this crate, so both features must
+# exist here too.
+tls-native = ["reqwest/native-tls"]
+tls-rustls = ["reqwest/rustls"]
 # The QuickJS engine only. This is the surface `codemode` needs: it runs its
 # own minimal sandbox and never touches the Node shims, SWC transpiler,
 # node:sqlite or node:zlib. `js-engine` includes it.

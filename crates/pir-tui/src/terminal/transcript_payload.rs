@@ -83,9 +83,23 @@ pub fn window_payload_bytes(entries: &[ChatEntry], start: usize, end: usize) -> 
         .sum()
 }
 
+/// Inline capacity of [`EntryDelta::changed_ranges`] (P2-2). Deliberately
+/// small: one drained batch names a handful of entries (a background tool
+/// settling plus the live tail); a pathological fan-out falls back to the
+/// bounding box, i.e. the old behavior.
+pub(crate) const ENTRY_DELTA_RANGE_CAP: usize = 4;
+
 impl EntryDelta {
     pub fn is_empty(&self) -> bool {
         self.changed.is_none() && self.appended_from.is_none()
+    }
+
+    /// Exact mutated ranges (sorted, disjoint, non-adjacent). Empty when the
+    /// delta was built as a literal with only [`Self::changed`] set; callers
+    /// then refresh that bounding box instead.
+    #[doc(hidden)]
+    pub fn changed_ranges(&self) -> &[(usize, usize)] {
+        &self.changed_ranges[..usize::from(self.changed_range_count)]
     }
 
     pub fn note_changed(&mut self, index: usize) {
@@ -100,6 +114,55 @@ impl EntryDelta {
             Some((old_start, old_end)) => (old_start.min(start), old_end.max(end)),
             None => (start, end),
         });
+        self.insert_changed_range(start, end);
+    }
+
+    /// Insert `[start, end)` into the sorted range set, coalescing every
+    /// overlapping or ADJACENT range so a run of per-entry notes stays one
+    /// range. A set that would exceed [`ENTRY_DELTA_RANGE_CAP`] distinct
+    /// ranges collapses to its bounding box (a superset: still correct, just
+    /// coarser).
+    fn insert_changed_range(&mut self, start: usize, end: usize) {
+        let mut merged = (start, end);
+        // One slot of slack so the overflow case can be detected before it
+        // would write past the inline array.
+        let mut out = [(0usize, 0usize); ENTRY_DELTA_RANGE_CAP + 1];
+        let mut len = 0;
+        let mut placed = false;
+        for &(range_start, range_end) in self.changed_ranges() {
+            if range_end < merged.0 {
+                out[len] = (range_start, range_end);
+                len += 1;
+            } else if range_start > merged.1 {
+                if !placed {
+                    out[len] = merged;
+                    len += 1;
+                    placed = true;
+                }
+                out[len] = (range_start, range_end);
+                len += 1;
+            } else {
+                merged = (merged.0.min(range_start), merged.1.max(range_end));
+            }
+        }
+        if !placed {
+            out[len] = merged;
+            len += 1;
+        }
+        if len > ENTRY_DELTA_RANGE_CAP {
+            let bounds = self.changed.unwrap_or(merged);
+            self.changed_ranges[0] = bounds;
+            for slot in &mut self.changed_ranges[1..] {
+                *slot = (0, 0);
+            }
+            self.changed_range_count = 1;
+            return;
+        }
+        self.changed_ranges[..len].copy_from_slice(&out[..len]);
+        for slot in &mut self.changed_ranges[len..] {
+            *slot = (0, 0);
+        }
+        self.changed_range_count = len as u8;
     }
 
     pub fn note_appended(&mut self, from: usize) {

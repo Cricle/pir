@@ -576,18 +576,22 @@ pub fn peek_session_name_for_test(
     peek_session_name_with_max(reader, max)
 }
 
-/// One open for the header-only listing: bounded header scan, cwd filter,
-/// then the session_info-only tail scan.
+/// Header-only listing over an ALREADY-OPEN transcript: bounded header scan,
+/// cwd filter, then the session_info-only tail scan.
+///
+/// The caller ([`SessionManager::list_session_headers`]) opens the file once
+/// and hands the same handle to [`session_last_activity_on`] afterwards; the
+/// old shape opened the path here and again for the activity tail, doubling
+/// the per-file opens of a listing (measured 29.6 ms p50 per 100 sessions vs
+/// 10.9 ms for the single-open `list_sessions`). The bytes read, the parser
+/// and the cwd filter are unchanged.
 pub(crate) fn read_session_header_listing(
-    path: &Path,
+    file: &std::fs::File,
     resolved_cwd: Option<&str>,
     file_len: u64,
 ) -> Option<(SessionHeader, Option<String>)> {
     SESSION_HEADER_LIST_FILE_READS.fetch_add(1, Ordering::Relaxed);
-    let mut reader = std::io::BufReader::with_capacity(
-        listing_read_buffer_size(file_len),
-        std::fs::File::open(path).ok()?,
-    );
+    let mut reader = std::io::BufReader::with_capacity(listing_read_buffer_size(file_len), file);
     let header = read_session_header_from_reader(&mut reader)
         .ok()
         .flatten()?;
@@ -598,6 +602,52 @@ pub(crate) fn read_session_header_listing(
     }
     let name = peek_session_name(&mut reader);
     Some((header, name))
+}
+
+/// [`session_last_activity`] over an ALREADY-OPEN transcript: same tail window
+/// (`file_len - ACTIVITY_TAIL_BYTES`), same mid-line resync, same
+/// `unwrap_or(fallback)` to the file mtime — only the open moves to the
+/// caller, which already has the handle.
+///
+/// The handle's own length is preferred over the listing's earlier `file_len`
+/// when it moved (a concurrent append between the directory scan and this
+/// read): the stale length would anchor the window before the real tail and
+/// report an older activity than the file holds. For an unchanged file the two
+/// lengths are equal and the result is byte-identical to the two-open shape.
+pub(crate) fn session_last_activity_on(
+    file: &std::fs::File,
+    file_len: u64,
+    fallback: SystemTime,
+) -> SystemTime {
+    let file_len = file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(file_len);
+    let start = file_len.saturating_sub(ACTIVITY_TAIL_BYTES);
+    let mut file = file;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return fallback;
+    }
+    let mut buffer = Vec::with_capacity((file_len - start) as usize);
+    if file
+        .take(ACTIVITY_TAIL_BYTES)
+        .read_to_end(&mut buffer)
+        .is_err()
+    {
+        return fallback;
+    }
+    // A mid-line first fragment cannot be parsed; start at the next newline.
+    let slice = if start > 0 {
+        match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(index) => &buffer[index + 1..],
+            None => buffer.as_slice(),
+        }
+    } else {
+        buffer.as_slice()
+    };
+    line_timestamp(slice)
+        .map(|millis| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(millis))
+        .unwrap_or(fallback)
 }
 
 /// Whether a header cwd matches the reference cwd (upstream

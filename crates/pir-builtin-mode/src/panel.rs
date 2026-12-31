@@ -1109,6 +1109,10 @@ pub enum PlanOutcome<'a> {
     Denied(&'a str),
     /// Submitted before this build recorded decisions, or no decision yet.
     Undecided(&'a str),
+    /// The approval expired without a decision.
+    Expired(&'a str),
+    /// The plan was withdrawn by leaving plan mode.
+    Cancelled(&'a str),
     /// The approved plan's verification contract was satisfied and retired.
     Completed(&'a str),
     /// The sidecar has no decision id at all.
@@ -1123,6 +1127,8 @@ impl PlanOutcome<'_> {
             Self::Approved(id) => format!("approved {id}"),
             Self::Denied(id) => format!("denied {id}"),
             Self::Undecided(id) => format!("not decided ({id})"),
+            Self::Expired(id) => format!("expired {id}"),
+            Self::Cancelled(id) => format!("cancelled {id}"),
             Self::Completed(id) => format!("completed (verified) {id}"),
             Self::NotSubmitted => "not submitted for approval".to_owned(),
         }
@@ -1148,6 +1154,8 @@ pub fn plan_outcome<'a>(
     match decision {
         Some("approved") => PlanOutcome::Approved(id),
         Some("denied") => PlanOutcome::Denied(id),
+        Some("expired") => PlanOutcome::Expired(id),
+        Some("cancelled") => PlanOutcome::Cancelled(id),
         Some("completed") => PlanOutcome::Completed(id),
         _ => PlanOutcome::Undecided(id),
     }

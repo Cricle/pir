@@ -34,7 +34,8 @@ impl AgentTool for SubmitEvidenceTool {
     fn description(&self) -> &str {
         "Submit the verification verdict for the current work: `pass` only when independent \
          evidence proves the deliverable works, `fail` when it does not. Call this after the \
-         judge (reviewer) call has returned."
+         judge (reviewer) call has returned with a PASS. A `pass` must include at least one \
+         `checks` row, and every row must cite the tool-call ids whose results prove its claim."
     }
 
     fn parameters(&self) -> Option<Value> {
@@ -55,8 +56,11 @@ impl AgentTool for SubmitEvidenceTool {
                 },
                 "checks": {
                     "type": "array",
-                    "description": "Optional evidence rows; each names one claim and the tool \
-                                    calls that support it.",
+                    "minItems": 1,
+                    "description": "Evidence rows, one per claim. Required for a `pass`: each row \
+                                    names one claim and the tool calls that support it, and a pass \
+                                    with no rows is rejected (a claim without a tool call is not \
+                                    evidence). Optional for a `fail`.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -67,11 +71,14 @@ impl AgentTool for SubmitEvidenceTool {
                             },
                             "toolCallIds": {
                                 "type": "array",
+                                "minItems": 1,
                                 "items": { "type": "string" },
-                                "description": "Tool-call ids whose results support the claim."
+                                "description": "The finished tool-call ids whose results support the \
+                                                claim. At least one is required: a row with no \
+                                                citation is rejected."
                             }
                         },
-                        "required": ["claim"]
+                        "required": ["claim", "toolCallIds"]
                     }
                 }
             },

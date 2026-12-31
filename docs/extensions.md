@@ -503,10 +503,50 @@ then never fires. Custom events use `pi.events.on` instead.
 | `registerMode` | add a session mode, enterable with `/mode <label>`. The definition is data: `prompt` is a **string**, not a function (see [`builtins.md`](builtins.md#define-your-own-evidence-mode)) |
 | `registerMessageRenderer` / `registerEntryRenderer` / `registerMarkdownTransformer` | customize transcript rendering |
 | `registerProvider` / `registerVirtualModel` | add or route models (see [`providers.md`](providers.md#virtual-models)) |
-| `registerShortcut` | bind a keybinding |
+| `registerShortcut` | bind a TUI shortcut; the key grammar is the shared keymap grammar (see below) |
 | `registerFlag` | add a CLI flag; listed by `pir --help-extensions`, never executed by plain `--help` |
 | `registerMCPServer` | add an MCP server |
 | `events.on` / `events.emit` | JS-runtime-only event bus |
+
+### Shortcuts
+
+`pi.registerShortcut(key, { handler, description })` contributes one global
+shortcut (`handler` is required; `description` is optional). `key` accepts the
+same grammar as `keybindings.json` — modifiers
+`ctrl`/`control`, `alt`/`meta`/`opt`, `shift`, `super`/`cmd`/`command`/`win`
+in any order, then a named key (`enter`, `esc`, `tab`, `backtab`, `space`,
+`backspace`, `delete`, `insert`, `home`, `end`, `pageUp`/`pgup`,
+`pageDown`/`pgdn`, the arrows), `f1`–`f12`, a single character, or the literal
+`+`. Modifier and key names are case-insensitive; `clear` and repeated
+modifiers are rejected with a warning and the registration is skipped. The
+chord is canonicalized once (modifier order `ctrl+alt+shift+super+key`,
+aliases folded) and the registration gets the stable id
+`plugin:<owner>:<canonical-key>` (`owner` is the plugin path, or the
+extension's own source path for a JS registration).
+
+Registration rules:
+
+- A chord that is a built-in default is **reserved**: the plugin registration
+  is skipped with a warning so a plugin cannot take `ctrl+o` or `enter` from
+  the TUI.
+- The same chord registered by two plugins warns; the later registration wins
+  (upstream `getShortcuts`), and the displaced id stops resolving.
+- The id, not the chord string, is what dispatches: the key router resolves
+  the live keymap to an id, then calls the owning native or JS backend with
+  that id. A user rebind therefore moves the handler without touching the
+  registration.
+
+User overrides compose with built-ins through the normal layers: for the same
+id the user layer wins over the built-in default, which wins over a plugin
+contribution, and a same-scope chord collision is won by the higher layer
+(the loser is reported as shadowed). A `settings.json` `keybindings` entry
+keyed by the plugin id rebinds it
+(`"plugin:<owner>:ctrl+shift+k": "f7"`), and an explicit `[]` disables it.
+Because the id embeds the canonical registered key, a plugin that changes its
+`key` gets a new id. `/reload` re-executes extensions, so registrations are
+re-collected (generation-tagged), re-layered over the user bindings and
+swapped into the live map atomically; `/keys` lists plugin ids with their
+`plugin` source, and `/keys check` reports shadowed bindings.
 
 `pi.events` is separate from the native Rust event service: JS emissions do not
 reach native subscribers and vice versa.

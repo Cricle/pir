@@ -83,9 +83,10 @@
 //!   collapse: an `AssistantMessage` is always the assistant role with an
 //!   array of blocks.
 //! - **Recovered id**: `tool_repair_<grammar>_<base36>_<i>` like
-//!   `makeRecoveredToolCallId` (`:1098-1100`), with the per-process
-//!   `AtomicU64` counter in place of `Date.now()` — no clock read keeps the
-//!   pass pure, and the counter is strictly more collision-proof.
+//!   `makeRecoveredToolCallId` (`:1098-1100`), with a hash of the message
+//!   being repaired in place of `Date.now()`. No clock read and no process
+//!   counter: the same input repairs to the same ids (deterministic), while
+//!   distinct messages still get distinct stamps.
 //! - **Key order**: `ToolCall.arguments` is a `BTreeMap`, so the appended
 //!   call's arguments lose the model's key order (sorted instead), the same
 //!   transcript-byte note repair.rs records for repaired calls.
@@ -102,7 +103,6 @@
 //!   `\b`-anchored regexes, not plain substring replacement.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex::Regex;
@@ -1947,18 +1947,33 @@ fn remove_ranges(text: &str, ranges: &[GrammarRange]) -> String {
 // Recovered ids (`:1098-1100`)
 // ---------------------------------------------------------------------------
 
-/// Per-process id seed. TS uses `Date.now().toString(36)`; a monotonic counter
-/// keeps the pass clock-free (pure) and collision-free across calls (the TS
-/// millisecond stamp can repeat within one message).
-static RECOVERED_CALL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+/// The per-message id seed: a content hash of the message being repaired.
+///
+/// TS seeded the id with `Date.now().toString(36)`, which made the pass a
+/// function of the wall clock: the same input repaired twice produced
+/// different ids, so a transcript byte-diff (or any test asserting an id)
+/// depended on how many repairs the process had already run. A hash of the
+/// lossless message JSON keeps the pass clock-free AND deterministic — same
+/// input, same ids — while distinct messages still get distinct stamps.
+fn recovered_id_seed(message: &AssistantMessage) -> u64 {
+    // FNV-1a over the serialized message.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in message.to_json_value().to_string().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 /// `tool_repair_<grammar>_<base36>_<i>` (`makeRecoveredToolCallId`, `:1098-1100`).
-fn make_recovered_tool_call_id(grammar: &str, index: usize) -> String {
-    let sequence = RECOVERED_CALL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+///
+/// `seed` is [`recovered_id_seed`] for the message; `index` keeps the calls
+/// inside one message distinct even when two share a family.
+fn make_recovered_tool_call_id(grammar: &str, index: usize, seed: u64) -> String {
     format!(
         "tool_repair_{}_{}_{}",
         sanitize_grammar_name(grammar),
-        base36(sequence),
+        base36(seed & 0x7fff_ffff),
         index
     )
 }
@@ -2006,6 +2021,12 @@ static LEAK_MODEL_MATCHERS: LazyLock<Mutex<HashMap<String, Option<Arc<Regex>>>>>
 /// a session that repeatedly reloads settings) must not grow the process-wide
 /// cache without bound. Clearing on overflow only costs the next message one
 /// recompile per pattern.
+///
+/// Deliberate process-global, documented: this is a MEMO, not state. Its key
+/// is the pattern string and its value a pure function of it, so concurrent
+/// sessions cannot observe each other through it, and a config change simply
+/// keys different strings. It never invalidates because regex compilation is
+/// immutable; the only bound is the overflow clear above.
 const MAX_LEAK_MODEL_MATCHERS: usize = 64;
 
 /// Compile (once per pattern) and return the leak-model matcher for one
@@ -2113,6 +2134,9 @@ pub fn repair_message_grammar_leaks(
         return GrammarRepairResult::default();
     }
 
+    // Seed BEFORE any mutation: the pipeline strips the leaked text, so a
+    // late hash would see (nearly) identical content for every message.
+    let id_seed = recovered_id_seed(message);
     let enabled: BTreeSet<&'static str> = config.grammars.iter().copied().collect();
     let existing_tool_calls = message
         .content
@@ -2215,7 +2239,7 @@ pub fn repair_message_grammar_leaks(
     if should_recover {
         for (index, call) in recovered_calls.iter().enumerate() {
             message.content.push(ContentBlock::ToolCall(ToolCall {
-                id: make_recovered_tool_call_id(call.grammar, index),
+                id: make_recovered_tool_call_id(call.grammar, index, id_seed),
                 name: call.name.clone(),
                 arguments: call.arguments.clone().into_iter().collect(),
                 thought_signature: None,

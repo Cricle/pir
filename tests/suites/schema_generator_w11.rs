@@ -15,8 +15,10 @@
 //!   four enum knobs, `compat` is a `$ref` in all three places,
 //!   `models[].required` is `["id"]` while `modelOverrides` entries stay
 //!   unconstrained,
-//! - `keybindings`: 91 action ids as `properties`, `additionalProperties` and
-//!   `$defs.KeybindingValue` preserved, key-id regex escaped,
+//! - `keybindings`: 96 action ids as `properties` (generated from
+//!   `pir_keymap::KEYMAP_DEFINITIONS`), `additionalProperties` and
+//!   `$defs.KeybindingValue` preserved, and the key-id pattern unified with
+//!   `pir_keymap::parse_chord`,
 //! - `settings`: the seven documented defaults plus
 //!   `extensionLimits.beforeAgentStartTimeoutMs`,
 //! - `theme`: the two color descriptions that differ from the obvious
@@ -326,7 +328,10 @@ fn w11_models_schema_matches_the_upstream_shape() {
 // ---------------------------------------------------------------------------
 
 /// Every bindable action id is documented, while unknown ids stay valid (the
-/// loader ignores them) through `additionalProperties`.
+/// loader ignores them) through `additionalProperties`. The id list is
+/// generated from `pir_keymap::KEYMAP_DEFINITIONS`, so the five ids the Phase-4
+/// registry added must be present and `tui.input.copy` (display-only) stays
+/// published.
 #[test]
 fn w11_keybindings_list_every_action_and_keep_the_permissive_fallthrough() {
     let keybindings = rendered("keybindings.schema.json");
@@ -337,15 +342,24 @@ fn w11_keybindings_list_every_action_and_keep_the_permissive_fallthrough() {
         .keys()
         .filter(|key| key.as_str() != "$schema")
         .collect();
-    assert_eq!(actions.len(), 91, "keybinding action id count");
+    assert_eq!(actions.len(), 96, "keybinding action id count");
     assert_eq!(
         keybindings["additionalProperties"]["$ref"],
         "#/$defs/KeybindingValue"
     );
     for action in [
         "tui.editor.cursorUp",
+        "tui.editor.historyPrevious",
         "app.interrupt",
         "app.tree.filter.all",
+        // Phase-4 registry additions.
+        "app.thinking.select",
+        "app.view.agentCycle",
+        "app.session.nextTab",
+        "app.session.prevTab",
+        "tui.autocomplete.close",
+        // Display-only: resolves and lists, but has no handler.
+        "tui.input.copy",
     ] {
         assert_eq!(
             properties[action]["$ref"], "#/$defs/KeybindingValue",
@@ -353,7 +367,7 @@ fn w11_keybindings_list_every_action_and_keep_the_permissive_fallthrough() {
         );
         assert!(
             properties[action]["description"].is_string(),
-            "{action} must carry its upstream description"
+            "{action} must carry its registry description"
         );
     }
     assert_eq!(
@@ -366,31 +380,135 @@ fn w11_keybindings_list_every_action_and_keep_the_permissive_fallthrough() {
     );
 }
 
-/// The key-id pattern escapes regex metacharacters: named keys such as `[`
-/// and `.` must match literally, and duplicate modifiers are rejected.
+/// One literal spelled case-insensitively the ECMA-262 way (no inline flags):
+/// `ctrl` becomes `[cC][tT][rR][lL]`.
+fn ci(word: &str) -> String {
+    word.chars()
+        .map(|character| {
+            format!(
+                "[{}{}]",
+                character.to_ascii_lowercase(),
+                character.to_ascii_uppercase()
+            )
+        })
+        .collect()
+}
+
+/// The key-id pattern mirrors `pir_keymap::parse_chord`: every modifier alias
+/// (`ctrl`/`control`, `alt`/`meta`/`opt`, `shift`, `super`/`cmd`/`command`/
+/// `win`), every named key alias, `f1`-`f12`, a single character and the
+/// literal `+` are accepted; `clear` and duplicate modifiers are not.
 #[test]
-fn w11_keybindings_key_id_pattern_is_regex_escaped() {
+fn w11_keybindings_key_id_pattern_mirrors_the_parser_grammar() {
     let keybindings = rendered("keybindings.schema.json");
     let pattern = keybindings["$defs"]["KeybindingValue"]["anyOf"][0]["pattern"]
         .as_str()
         .expect("key-id pattern");
-    for escaped in [
-        r"\[", r"\]", r"\.", r"\$", r"\(", r"\)", r"\*", r"\+", r"\|",
-    ] {
-        assert!(
-            pattern.contains(escaped),
-            "key-id pattern must escape {escaped} (pattern: {pattern})"
-        );
-    }
     assert!(
-        pattern.contains(r"\\"),
-        "the backslash key must be escaped as a literal backslash"
-    );
-    assert!(
-        pattern.starts_with("^(?!.*(?:"),
-        "duplicate-modifier lookahead must be present"
+        pattern.starts_with("^(?!"),
+        "duplicate-modifier lookaheads must open the pattern: {pattern}"
     );
     assert!(pattern.ends_with('$'), "pattern must be anchored");
+    assert_eq!(
+        pattern.matches("(?!").count(),
+        4,
+        "one duplicate lookahead per canonical modifier group: {pattern}"
+    );
+    assert!(
+        pattern.contains("{0,4}"),
+        "at most the four distinct modifiers may precede the key: {pattern}"
+    );
+
+    // Modifier aliases, matched case-insensitively.
+    for modifier in [
+        "ctrl", "control", "alt", "meta", "opt", "shift", "super", "cmd", "command", "win",
+    ] {
+        assert!(
+            pattern.contains(&ci(modifier)),
+            "modifier `{modifier}` missing from {pattern}"
+        );
+    }
+    // Named keys accept the parser's aliases.
+    for key in [
+        "enter",
+        "return",
+        "esc",
+        "escape",
+        "tab",
+        "backtab",
+        "backspace",
+        "delete",
+        "del",
+        "insert",
+        "ins",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pgup",
+        "pagedown",
+        "pgdn",
+        "space",
+    ] {
+        assert!(
+            pattern.contains(&ci(key)),
+            "named key `{key}` missing from {pattern}"
+        );
+    }
+    // Function keys, single characters and the literal plus.
+    assert!(pattern.contains("[fF](?:[1-9]|1[0-2])"), "{pattern}");
+    assert!(pattern.contains("[^+]"), "single-character key: {pattern}");
+    assert!(pattern.contains(r"\+"), "literal plus key: {pattern}");
+    // `clear` is rejected by the parser and must not be published.
+    assert!(
+        !pattern.contains(&ci("clear")),
+        "`clear` must not be an accepted key: {pattern}"
+    );
+
+    // The parser side of the same contract (this is the function the settings
+    // loader and keybindings.json validation call).
+    use pir::config::keybindings::is_valid_chord;
+    for chord in [
+        "ctrl+shift+k",
+        "control+a",
+        "alt+x",
+        "meta+x",
+        "opt+x",
+        "cmd+x",
+        "command+x",
+        "win+x",
+        "super+shift+alt+ctrl+x",
+        "f1",
+        "f12",
+        "enter",
+        "return",
+        "escape",
+        "backtab",
+        "pgdn",
+        "space",
+        "x",
+        "+",
+        "ctrl++",
+    ] {
+        assert!(is_valid_chord(chord), "{chord} must parse");
+    }
+    for chord in [
+        "clear",
+        "f0",
+        "f13",
+        "ctrl",
+        "ctrl+ctrl+x",
+        "ctrl+control+x",
+        "alt+meta+x",
+        "cmd+command+x",
+        "ctrl+alt+shift+super+cmd+x",
+        "unknownkey",
+    ] {
+        assert!(!is_valid_chord(chord), "{chord} must be rejected");
+    }
 }
 
 // ---------------------------------------------------------------------------

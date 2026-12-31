@@ -24,8 +24,8 @@ use pir::plugins::builtin::todo::{
     is_transition_valid, replay_from_entries, sanitize_terminal_text,
     todo_overlay_component_for_tests, todos_command_outcome, widget_lines_for_tests, Task,
     TaskAction, TaskStatus, TodoOp, TodoParams, TodoPlugin, TodoState, TodoStore, COMMAND_NAME,
-    ERR_REQUIRES_INTERACTIVE, MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS,
-    MAX_SUBJECT_CHARS, MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_NAME,
+    MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS,
+    MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_NAME,
 };
 use pir::plugins::services::{FactoryRenderContext, OverlayComponent, OverlayDone};
 use pir::plugins::{AgentPlugin, EventInterest, PluginHost, ToolBackend};
@@ -724,13 +724,14 @@ async fn todos_command_groups_by_status_through_the_plugin_registry() {
     let plugin = plugin();
     let host = host_with(Arc::clone(&plugin));
 
-    // No UI (an inline-only host): the upstream rejection.
+    // No UI (an inline-only host): the text list still comes through, so RPC
+    // and phone hosts keep the TUI capability.
     let outcome = host
         .dispatch_command(COMMAND_NAME, "")
         .await
         .expect("dispatch");
-    assert!(!outcome.ok);
-    assert_eq!(outcome.error.as_deref(), Some(ERR_REQUIRES_INTERACTIVE));
+    assert!(outcome.ok);
+    assert_eq!(outcome.error.as_deref(), Some(MSG_NO_TODOS));
 
     run_tool(&host, json!({ "action": "create", "subject": "one" })).await;
     run_tool(&host, json!({ "action": "create", "subject": "two" })).await;
@@ -1972,13 +1973,13 @@ fn unknown_action_renders_an_in_band_error() {
 }
 
 #[test]
-fn todos_command_groups_by_status_and_gates_on_ui() {
+fn todos_command_groups_by_status_for_ui_and_text_hosts() {
     let store = TodoStore::new();
     store.set_active_session("s1");
-    // Non-interactive: the upstream rejection, no list.
+    // Non-interactive (RPC/phone): the same text list, no rejection.
     let outcome = todos_command_outcome(&store, false);
-    assert!(!outcome.ok);
-    assert_eq!(outcome.error.as_deref(), Some(ERR_REQUIRES_INTERACTIVE));
+    assert!(outcome.ok);
+    assert_eq!(outcome.error.as_deref(), Some(MSG_NO_TODOS));
 
     // Empty list on an interactive session.
     let outcome = todos_command_outcome(&store, true);

@@ -22,7 +22,9 @@ use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates, StopReason,
     TextContent, ToolCall, ToolResultMessage, ToolResultRole, Usage, UserMessage, UserRole,
 };
-use pir::compaction::chunking::{split_summarization_chunks, summarization_chunk_budget};
+use pir::compaction::chunking::{
+    split_summarization_chunks, summarization_chunk_budget, summarizer_window_error,
+};
 use pir::compaction::paged::PagedRequestPrompt;
 use pir::compaction::prompts::TURN_PREFIX_SUMMARIZATION_PROMPT;
 use pir::compaction::{
@@ -126,6 +128,22 @@ fn tool_result(id: &str, text: &str) -> Message {
         timestamp: 3,
     })
 }
+
+/// The smallest window a summarization RUN may use under the CURRENT chunk
+/// contract: the summarizer request must keep a viable output budget after the
+/// provider clamp's 4 096-token safety margin, the 1 024-token framing
+/// allowance and the 1 024-token summary floor (minimum viable window 6 400);
+/// 8 000 also keeps the provider's output room above that floor for the chunk
+/// plus the framing prompt. These fixtures used 64-4 000-token windows, which
+/// the contract now refuses with a clear error by design (the summarizer must
+/// never be clamped to `max_completion_tokens: 1`).
+const SUMMARIZER_WINDOW: u64 = 8_000;
+
+/// Window for the fixtures whose SKIPPED PREFIX carries a ~20 KiB previous
+/// summary: the folding request carries that summary IN ADDITION to the chunk,
+/// so the window must fit `3/4 x usable + summary (~5 000 tokens) + framing +
+/// the 4 096-token safety margin` with a viable output budget left.
+const PREFIX_SUMMARY_WINDOW: u64 = 65_536;
 
 fn test_model(context_window: u64) -> Model {
     Model {
@@ -886,6 +904,11 @@ fn an_oversize_single_message_stays_indivisible() {
     // below.
 }
 
+/// The budget contract after the round-2 clamp fix: `3/4 x (window - reserve)`
+/// is the WINDOW-RELATIVE cap, further capped so the provider's context clamp
+/// still leaves a viable summary output (`window - 4096 safety - 1024 framing
+/// - min(maxTokens, 1024) floor`). A window below 6 400 tokens is refused by
+/// `summarizer_window_error` instead of being clamped to one output token.
 #[test]
 fn chunk_budget_is_three_quarters_of_window_minus_reserve() {
     let model = test_model(128_000);
@@ -893,6 +916,7 @@ fn chunk_budget_is_three_quarters_of_window_minus_reserve() {
     let expected_tokens = (128_000u64 - 16_384) * 3 / 4;
     assert_eq!(budget.tokens, expected_tokens);
     assert_eq!(budget.chars, (expected_tokens as f64 * 4.0) as usize);
+    // A large window keeps the 3/4 shape (the clamp cap is far above it).
     // A zero window falls back to the upstream 128k default, and an absurd
     // window degrades to the positive floor instead of a split loop.
     let zero = summarization_chunk_budget(&test_model(0), 16_384);
@@ -911,6 +935,18 @@ fn chunk_budget_is_three_quarters_of_window_minus_reserve() {
         small_window.tokens <= 1_000 - 400,
         "the chunk budget never exceeds the usable window: {small_window:?}"
     );
+    // The measured clamp config (window 8 000, reserve 1 200, maxTokens
+    // 4 096): the plain 3/4 budget would be 5 100 tokens and the provider
+    // clamp would report `max_completion_tokens: 1`; the capped budget is
+    // 8 000 - 4 096 - 1 024 - 1 024 = 1 856.
+    let clamped = summarization_chunk_budget(&test_model(8_000), 1_200);
+    assert_eq!(clamped.tokens, 8_000 - 4_096 - 1_024 - 1_024);
+    // Below the viability floor (4096 + 1024 + 1024 + 256 = 6 400) a RUN is
+    // refused with a clear error; at exactly 6 400 it proceeds.
+    assert!(summarizer_window_error(&test_model(4_000)).is_some());
+    assert!(summarizer_window_error(&test_model(6_399)).is_some());
+    assert!(summarizer_window_error(&test_model(6_400)).is_none());
+    assert!(summarizer_window_error(&test_model(0)).is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -919,9 +955,9 @@ fn chunk_budget_is_three_quarters_of_window_minus_reserve() {
 
 #[tokio::test]
 async fn streaming_chunker_produces_the_same_chunks_as_the_resident_splitter() {
-    let span = long_span(8);
+    let span = long_span(20);
     // A small window so several chunks are required.
-    let small = test_model(2_000);
+    let small = test_model(SUMMARIZER_WINDOW);
     let resident_chunks = split_summarization_chunks(
         span.as_slice(),
         summarization_chunk_budget(&small, 128).chars,
@@ -966,7 +1002,7 @@ async fn streaming_chunker_produces_the_same_chunks_as_the_resident_splitter() {
 #[tokio::test]
 async fn chunked_summarization_bounds_every_request_by_the_window() {
     let span = long_span(40);
-    let model = test_model(4_000);
+    let model = test_model(SUMMARIZER_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -1185,7 +1221,7 @@ async fn paged_compaction_streams_the_prefix_with_bounded_requests() {
 
     let session = SessionManager::open_paged(&path, 32 * 1024, 64).expect("paged open");
     assert!(session.is_paged());
-    let model = test_model(4_000);
+    let model = test_model(SUMMARIZER_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -1244,7 +1280,7 @@ async fn paged_compaction_forwards_custom_instructions_to_every_summarizer_call(
     write_session(&path, 400, 900);
     let session = SessionManager::open_paged(&path, 32 * 1024, 64).expect("paged open");
     assert!(session.is_paged(), "the fixture must be paged");
-    let model = test_model(4_000);
+    let model = test_model(SUMMARIZER_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -1401,7 +1437,7 @@ async fn paged_compaction_resumes_from_a_real_shaped_prefix_compaction_line() {
         "the compaction entry must live in the SKIPPED prefix"
     );
 
-    let model = test_model(4_000);
+    let model = test_model(PREFIX_SUMMARY_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -1473,7 +1509,7 @@ async fn paged_compaction_summarizes_the_retained_tail_of_a_prefix_compaction() 
         "the retained tail must live in the skipped prefix"
     );
 
-    let model = test_model(4_000);
+    let model = test_model(PREFIX_SUMMARY_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -1527,10 +1563,14 @@ async fn paged_compaction_carries_previous_details_and_split_turn_file_ops() {
         "the previous compaction must stay in the resident window"
     );
 
-    let model = test_model(64);
+    let model = test_model(SUMMARIZER_WINDOW);
     let config = CompactionConfig {
         enabled: true,
-        reserve_tokens: 1,
+        // A reserve just under the window keeps the paged threshold (50
+        // tokens) below this fixture's resident-window estimate (75): a
+        // 64-token window used to force the gate, but the summarizer contract
+        // now refuses windows below 6 400.
+        reserve_tokens: 7_950,
         // Only the newest assistant fits the keep-recent budget, so the cut
         // lands on it and the preceding turn is the split-turn prefix.
         keep_recent_tokens: 1,
@@ -1605,7 +1645,7 @@ async fn paged_compaction_carries_prefix_only_compaction_details() {
         "the previous compaction must live in the skipped prefix"
     );
 
-    let model = test_model(4_000);
+    let model = test_model(PREFIX_SUMMARY_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,
@@ -2029,7 +2069,7 @@ async fn paged_compaction_writes_evidence_from_the_streamed_prefix() {
                 if inner.id == "p_a0" || inner.id == "p_t0" || inner.id == "p_t1")),
         "the evidence messages must live in the skipped prefix"
     );
-    let model = test_model(4_000);
+    let model = test_model(SUMMARIZER_WINDOW);
     let config = CompactionConfig {
         enabled: true,
         reserve_tokens: 512,

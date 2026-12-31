@@ -188,10 +188,17 @@ Each mode definition carries its own allowlist (`delegation.rs`); the
 definition decides, so the engine matches no label:
 
 ```text
-foreman:  subagent, read, grep, find, ls, tool_search, todo, bg_status, bg_abort
-plan:     submit_plan, subagent, read, grep, find, ls, tool_search, todo,
+foreman:  subagent, send_to_agent, read, grep, find, ls, tool_search, todo,
           bg_status, bg_abort
+plan:     submit_plan, subagent, send_to_agent, bash (read-only), read, grep,
+          find, ls, tool_search, todo, bg_status, bg_abort
 ```
+
+`send_to_agent` is in both lists because the supervising session must be able
+to steer the workers it started. Plan mode's `bash` is gated at the tool-call
+seam by `readonly_bash_violation`: only `git status|diff|log|show`, `ls`,
+`pwd`, `cat`, `head`, `tail`, and `wc` with workspace-relative paths, and no
+shell metacharacters.
 
 `submit_plan` is in plan's list only — that is why normal and foreman hide it,
 and why a build without `builtin:plan` has neither the mode nor the tool.
@@ -287,7 +294,14 @@ There is no long-lived multi-client daemon and no live TUI attach —
 `/mode plan` keeps the main session read-only and exposes `submit_plan`. On
 approval the run hands off to normal execution, and the plan text and decision
 are stored durably in the journal. Detached plan approvals switch both the
-journal and the sidecar to normal mode.
+journal and the sidecar to normal mode. `/plan` toggles the mode
+(`/plan enter|exit` states the direction; `status|panel|approve|deny|clear`
+remain), and `--plan` loads both builtins and starts the first session in plan
+mode. In the plan panel, `a` approves and implements locally, `d` denies, `r`
+requests changes, and `w` approves & delegates: the contract is installed and
+the session switches to foreman so the plan's tasks go to workers under the
+reviewer gate. `/approvals` exposes the same action as the
+"Approve plan #… & delegate to workers" entry.
 
 Plan mode is `builtin:plan` — a plugin that registers a `ModeDefinition` and the
 `submit_plan` tool; the mode host owns the approval. It replaces the third-party
@@ -305,24 +319,41 @@ A submitted plan is written next to the transcript as
 {
   "version": 1,
   "plan": "1. split the plugin\n2. give plan a panel",
+  "approach": "chosen: a mode plugin; rejected: a core branch",
+  "files": [
+    { "path": "src/plugins/builtin/plan.rs", "change": "split the panel out" }
+  ],
+  "diff": "--- a/src/plugins/builtin/plan.rs\n+++ b/src/plugins/builtin/plan.rs",
   "verification": ["cargo test", "cargo clippy"],
   "tasks": [
-    { "id": 1, "subject": "split the plugin", "status": "done" },
+    { "id": 1, "subject": "split the plugin", "acceptance": "cargo test -p pir-builtin-mode", "status": "done" },
     { "id": 2, "subject": "give plan a panel", "status": "pending" }
   ],
   "revisedAtMs": 1760000000000,
-  "approval": "plan-3"
+  "approval": "plan-3",
+  "decision": "approved",
+  "decidedAtMs": 1760000003000
 }
 ```
 
 - `version` is checked on read: a newer file is refused rather than guessed at.
-- `tasks` is what `submit_plan` requires (`subject` per step, ordered). It is
+- `approach`, `files` (`{path, change}`), and the optional `diff` are the
+  review-only half of a submission: the plan panel and `/approvals` render
+  them so the approver sees the chosen approach and the shape of the change.
+  None of it is applied as a patch; approval installs the execution contract.
+- `tasks` is what `submit_plan` requires (`subject` per step, ordered); each
+  step may carry its own `acceptance` check. The list is
   also carried into the execution contract, so an approved plan's checklist
   survives into normal execution and a resume. An executing run updates it with
   `plan_step` (`{steps: [{id, status}]}`, status `pending|in_progress|done`);
   the write is atomic, mirrored into the journal as `plan_progress`, and
   `x/y steps` in the band follows it.
 - `approval` is the id the decision queue knows the plan by.
+- `decision` (`approved|denied|expired|cancelled`) and `decidedAtMs` are the
+  sidecar's own record. The journal stays authoritative, but a script or a
+  detached `pir foreman approve` sees the outcome without replaying it. A
+  superseded plan is not decidable, and leaving plan mode marks a pending plan
+  `cancelled` instead of leaving it looking pending.
 - A plan from before `tasks` existed still loads: the field is
   `#[serde(default)]` and an absent list is an empty plan, not a corrupt one.
 
@@ -331,7 +362,9 @@ the plan the session actually holds. A read error (corrupt JSON, a newer
 version) is reported in the panel instead of masquerading as "no plan".
 `/plan status` prints it, `/plan approve [id]` and `/plan deny [id] [feedback]`
 decide it, and `/plan clear` withdraws it (withdrawing a still-pending approval
-first); a decided one lives on in its execution contract.
+first); a decided one lives on in its execution contract. If the model writes
+a plan-shaped answer as prose instead of calling `submit_plan`, plan mode emits
+one follow-up nudge per user prompt to submit it; the nudge budget cannot loop.
 
 The surface:
 

@@ -103,7 +103,23 @@ fn sanitize_json_value_at(value: &serde_json::Value, depth: usize) -> Option<ser
 /// `Arc<AssistantMessage>`, so clone it once when any rendered text block,
 /// thinking block or error message carries control bytes. Live messages and
 /// `-c`/resume replays both come through `new_from`, so one pass covers both.
+///
+/// The scan runs before the clone: the common clean message (including large
+/// `write`/`edit` tool-call arguments) is returned as `None` without copying
+/// it. A message with control bytes pays one extra scan so the rewrite can
+/// stay in place on the clone.
 pub(crate) fn sanitize_assistant_message(message: &AssistantMessage) -> Option<AssistantMessage> {
+    let needs_sanitizing = message.content.iter().any(|block| match block {
+        ContentBlock::Text(text) => super::sanitize_owned(&text.text).is_some(),
+        ContentBlock::Thinking(thinking) => super::sanitize_owned(&thinking.thinking).is_some(),
+        _ => false,
+    }) || message
+        .error_message
+        .as_deref()
+        .is_some_and(|error| super::sanitize_owned(error).is_some());
+    if !needs_sanitizing {
+        return None;
+    }
     let mut changed = false;
     let mut sanitized = message.clone();
     for block in &mut sanitized.content {
@@ -130,4 +146,132 @@ pub(crate) fn sanitize_assistant_message(message: &AssistantMessage) -> Option<A
         }
     }
     changed.then_some(sanitized)
+}
+
+#[cfg(test)]
+mod tests {
+    use pir_core::ai::types::{AssistantMessage, ContentBlock, TextContent, ThinkingContent};
+
+    use super::sanitize_assistant_message;
+
+    fn text(text: &str) -> ContentBlock {
+        ContentBlock::Text(TextContent {
+            text: text.to_owned(),
+            text_signature: None,
+        })
+    }
+
+    fn thinking(thinking: &str) -> ContentBlock {
+        ContentBlock::Thinking(ThinkingContent {
+            thinking: thinking.to_owned(),
+            thinking_signature: None,
+            redacted: false,
+        })
+    }
+
+    #[test]
+    fn clean_message_returns_none_without_cloning() {
+        let message = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent {
+                    text: "All good.\nSecond line\twith tab".to_owned(),
+                    text_signature: Some("sig".to_owned()),
+                }),
+                thinking("Weighing the options"),
+            ],
+            error_message: Some("nothing went wrong".to_owned()),
+            ..Default::default()
+        };
+        assert!(sanitize_assistant_message(&message).is_none());
+    }
+
+    #[test]
+    fn text_with_escape_sequences_is_sanitized() {
+        let message = AssistantMessage {
+            // OSC 0 (title) and a CSI erase-display: both must go, and the
+            // printable text around them must stay.
+            content: vec![text("before\x1b]0;pwned\x07mid\x1b[2Jafter")],
+            ..Default::default()
+        };
+        let sanitized = sanitize_assistant_message(&message).expect("dirty text must be rewritten");
+        match &sanitized.content[0] {
+            ContentBlock::Text(content) => assert_eq!(content.text, "beforemidafter"),
+            other => panic!("expected a text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thinking_with_control_bytes_is_sanitized() {
+        let message = AssistantMessage {
+            content: vec![ContentBlock::Thinking(ThinkingContent {
+                // BS between the halves of "reasoning", then a CSI erase-line.
+                thinking: "reason\x08ing\x1b[2K done".to_owned(),
+                thinking_signature: Some("sig".to_owned()),
+                redacted: false,
+            })],
+            ..Default::default()
+        };
+        let sanitized =
+            sanitize_assistant_message(&message).expect("dirty thinking must be rewritten");
+        match &sanitized.content[0] {
+            ContentBlock::Thinking(content) => {
+                assert_eq!(content.thinking, "reasoning done");
+                // Fields the sanitizer does not touch survive the clone.
+                assert_eq!(content.thinking_signature.as_deref(), Some("sig"));
+                assert!(!content.redacted);
+            }
+            other => panic!("expected a thinking block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_message_with_control_bytes_is_sanitized() {
+        let message = AssistantMessage {
+            // OSC 52 (clipboard write): a provider error captured verbatim
+            // must not be able to set the user's clipboard.
+            error_message: Some("boom\x1b]52;c;Y2xpcGJvYXJk\x07!".to_owned()),
+            ..Default::default()
+        };
+        let sanitized =
+            sanitize_assistant_message(&message).expect("dirty error must be rewritten");
+        assert!(sanitized.content.is_empty());
+        assert_eq!(sanitized.error_message.as_deref(), Some("boom!"));
+    }
+
+    #[test]
+    fn only_the_dirty_text_block_changes() {
+        let message = AssistantMessage {
+            content: vec![
+                text("first block, untouched"),
+                text("second block, untouched"),
+                text("dirty\x1b[2Jblock"),
+                text("fourth block, untouched"),
+            ],
+            ..Default::default()
+        };
+        let sanitized =
+            sanitize_assistant_message(&message).expect("one dirty block must trigger the rewrite");
+        let texts: Vec<&str> = sanitized
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(content) => content.text.as_str(),
+                other => panic!("expected only text blocks, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "first block, untouched",
+                "second block, untouched",
+                "dirtyblock",
+                "fourth block, untouched",
+            ]
+        );
+    }
+
+    #[test]
+    fn message_without_content_or_error_returns_none() {
+        assert!(sanitize_assistant_message(&AssistantMessage::default()).is_none());
+    }
 }

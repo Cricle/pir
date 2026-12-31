@@ -12,9 +12,12 @@
 //!   `getAllRegisteredTools`/`getFlags` iteration order).
 //! - Commands: duplicate names get `name:2`, `name:3`, ... invocation names
 //!   (upstream `resolveRegisteredCommands`).
-//! - Reserved builtin keybindings block extension shortcuts;
-//!   other conflicts warn and the last registration wins (upstream
-//!   `getShortcuts`).
+//! - Shortcuts are normalized into [`pir_keymap::Contribution`]s with stable
+//!   `plugin:<owner>:<canonical-key>` ids ([`ShortcutSnapshot`]); a binding
+//!   whose chord is a builtin default ([`reserved_shortcut_chords`], derived
+//!   from [`pir_keymap::KEYMAP_DEFINITIONS`]) is skipped with a diagnostic,
+//!   and a cross-plugin duplicate warns and the last registration wins
+//!   (upstream `getShortcuts`).
 //! - Tool/flag name clashes across plugins are reported as conflict
 //!   diagnostics; precedence stays with load order (all plugins stay
 //!   loaded).
@@ -26,9 +29,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+use pir_keymap::{Contribution, KeyChord, KeyPlatform, KeyScope};
+
 use super::plugin::{CommandBackend, PluginRegistrations, ShortcutBackend, ToolBackend};
 use super::source::PluginInfo;
 use crate::extensions::{CommandDef, ShortcutDef, ToolDef};
+
+/// Stable prefix of every plugin/extension shortcut id.
+///
+/// The full id is `plugin:<owner>:<canonical-key>`; `<owner>` is the plugin's
+/// path (for a JS registration the extension's own path), so two extensions
+/// that register the same chord never collide in the keymap.
+pub const PLUGIN_SHORTCUT_ID_PREFIX: &str = "plugin:";
 
 /// Severity of a load/conflict diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,28 +71,50 @@ pub struct RegisteredPlugin {
     pub source: usize,
 }
 
-/// Keybinding ids whose keybindings extension shortcuts may never override
-/// (upstream `RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS`).
-pub const RESERVED_KEYBINDING_IDS: &[&str] = &[
-    "app.interrupt",
-    "app.clear",
-    "app.exit",
-    "app.suspend",
-    "app.thinking.cycle",
-    "app.model.cycleForward",
-    "app.model.cycleBackward",
-    "app.model.select",
-    "app.tools.expand",
-    "app.thinking.toggle",
-    "app.editor.external",
-    "app.message.copy",
-    "app.message.followUp",
-    "tui.input.submit",
-    "tui.select.confirm",
-    "tui.select.cancel",
-    "tui.input.copy",
-    "tui.editor.deleteToLineEnd",
-];
+/// Keybinding ids a plugin/extension shortcut may never shadow: every id the
+/// unified keymap registry ([`pir_keymap::KEYMAP_DEFINITIONS`]) defines.
+///
+/// This replaces the hand-maintained TUI id list that used to live here
+/// (upstream `RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS`): the reserved set
+/// is now derived from the one binding registry, so a new builtin binding is
+/// reserved the moment it is registered and the two lists cannot drift.
+///
+/// Kept as a lazily-built static slice for source compatibility with the
+/// former `&'static [&'static str]` constant.
+pub static RESERVED_KEYBINDING_IDS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        pir_keymap::KEYMAP_DEFINITIONS
+            .iter()
+            .map(|definition| definition.id)
+            .collect()
+    });
+
+/// [`RESERVED_KEYBINDING_IDS`] as a slice.
+pub fn reserved_keybinding_ids() -> &'static [&'static str] {
+    &RESERVED_KEYBINDING_IDS
+}
+
+/// Resolved builtin default chord → owning builtin id, for the host platform.
+///
+/// A plugin shortcut that lands on one of these chords is skipped (with a
+/// diagnostic): builtin bindings keep their terminal behavior, which upstream
+/// expresses as `restrictOverride` on the reserved keybindings. Derived from
+/// [`pir_keymap::KEYMAP_DEFINITIONS`] rather than a second hardcoded table.
+pub fn reserved_shortcut_chords() -> &'static HashMap<KeyChord, &'static str> {
+    static RESERVED: OnceLock<HashMap<KeyChord, &'static str>> = OnceLock::new();
+    RESERVED.get_or_init(|| {
+        let platform = KeyPlatform::host();
+        let mut reserved: HashMap<KeyChord, &'static str> = HashMap::new();
+        for definition in pir_keymap::KEYMAP_DEFINITIONS {
+            for spec in definition.default_keys.resolve(platform) {
+                if let Ok(chord) = pir_keymap::parse_chord(spec) {
+                    reserved.entry(chord.normalized()).or_insert(definition.id);
+                }
+            }
+        }
+        reserved
+    })
+}
 
 /// A slash command with its resolved invocation name and backend.
 #[derive(Clone)]
@@ -104,6 +138,73 @@ pub struct ResolvedShortcut {
 /// its `restrictOverride` flag (upstream `buildBuiltinKeybindings`).
 pub type ReservedKeys = BTreeMap<String, (String, bool)>;
 
+/// How one accepted plugin shortcut dispatches.
+///
+/// Mirrors [`ShortcutBackend`] without the handler closure so the value can
+/// travel to a UI thread ([`ShortcutSnapshot`]) and be compared/cloned freely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutBackendKind {
+    /// A native Rust handler: the host runs it with the native call timeout.
+    Rust,
+    /// A JS handler: the host forwards the registered key to the runtime.
+    Js,
+}
+
+impl ShortcutBackendKind {
+    /// The backend kind of one registration (`None` is the JS adapter's
+    /// registration shape, exactly like [`ShortcutBackend`]).
+    pub fn of(backend: Option<&ShortcutBackend>) -> Self {
+        match backend {
+            Some(ShortcutBackend::Rust(_)) => Self::Rust,
+            Some(ShortcutBackend::Js) | None => Self::Js,
+        }
+    }
+}
+
+/// One accepted shortcut registration after keymap normalization.
+///
+/// The id is stable (`plugin:<owner>:<canonical-key>`) and is what a UI
+/// dispatches with; `registered_key` is the raw combo the runtime registered,
+/// which is what the JS side looks up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutBinding {
+    /// `plugin:<owner>:<canonical-key>`.
+    pub id: String,
+    /// Canonical chord text (`ctrl+shift+k`, `esc`, …).
+    pub key: String,
+    /// The combo string exactly as registered (JS lookups use this).
+    pub registered_key: String,
+    pub description: Option<String>,
+    /// The plugin path, or the extension's own path for a JS registration.
+    pub owner: String,
+    pub backend: ShortcutBackendKind,
+}
+
+/// Generation-tagged, fully normalized shortcut set a host publishes.
+///
+/// `contributions` are ready for
+/// [`KeymapSnapshot`](pir_keymap::KeymapSnapshot) resolution (the TUI layers
+/// them over its user/`keybindings.json` layers); `bindings` is the id →
+/// backend side map a UI dispatches with; `diagnostics` carries the parse,
+/// reserved-collision and duplicate warnings this pass produced.
+#[derive(Debug, Clone, Default)]
+pub struct ShortcutSnapshot {
+    /// The host's registry generation this snapshot was derived from. A
+    /// consumer drops any snapshot whose generation is not newer than the one
+    /// it already applied.
+    pub generation: u64,
+    pub contributions: Vec<Contribution>,
+    pub bindings: Vec<ShortcutBinding>,
+    pub diagnostics: Vec<PluginDiagnostic>,
+}
+
+impl ShortcutSnapshot {
+    /// The binding for one keymap id.
+    pub fn binding(&self, id: &str) -> Option<&ShortcutBinding> {
+        self.bindings.iter().find(|binding| binding.id == id)
+    }
+}
+
 /// The unified registry over the ordered plugin list.
 pub struct PluginRegistry {
     plugins: Vec<RegisteredPlugin>,
@@ -122,6 +223,10 @@ pub struct PluginRegistry {
     /// performed, without re-running the `BTreeMap`/`format!` pass per call
     /// (the TUI reads this on every command-list refresh).
     resolved_commands: OnceLock<Vec<ResolvedCommandEntry>>,
+    /// Keymap-normalized shortcut resolution ([`Self::shortcut_snapshot`] /
+    /// [`Self::shortcut_by_id`]): stable ids, backends and the parse/reserved/
+    /// duplicate diagnostics, computed once per registry snapshot.
+    shortcuts: OnceLock<ShortcutResolution>,
 }
 
 /// First-wins tool positions in dispatch order, plus the name → position map
@@ -153,6 +258,7 @@ impl PluginRegistry {
             diagnostics,
             tools: OnceLock::new(),
             resolved_commands: OnceLock::new(),
+            shortcuts: OnceLock::new(),
         }
     }
 
@@ -260,11 +366,11 @@ impl PluginRegistry {
     }
 
     /// Rust-backed shortcuts with last-registration-wins semantics, keyed
-    /// by the same normalized comparison [`Self::shortcut`] uses. The TUI
-    /// keeps this list to route a keypress to
-    /// [`crate::plugins::PluginHost::invoke_shortcut`]; JS-backed bindings
-    /// are excluded because the TUI's extension dispatcher already owns
-    /// those.
+    /// by the same normalized comparison [`Self::shortcut`] uses.
+    ///
+    /// Legacy enumeration: a UI should consume [`Self::shortcut_snapshot`]
+    /// instead, which normalizes every registration (native AND JS) into
+    /// keymap contributions with stable ids.
     pub fn rust_shortcuts(&self) -> Vec<(String, Option<String>)> {
         let mut resolved: std::collections::BTreeMap<String, Option<String>> =
             std::collections::BTreeMap::new();
@@ -278,10 +384,72 @@ impl PluginRegistry {
         resolved.into_iter().collect()
     }
 
-    /// Shortcut conflict resolution (upstream `getShortcuts`): reserved
-    /// builtin keybindings block extension shortcuts; other conflicts warn
-    /// and last-wins. Returns the resolved shortcuts plus per-conflict
-    /// warnings.
+    fn shortcut_resolution(&self) -> &ShortcutResolution {
+        self.shortcuts
+            .get_or_init(|| resolve_shortcut_entries(&self.plugins))
+    }
+
+    /// The normalized shortcut set: keymap contributions (native and JS) with
+    /// stable `plugin:<owner>:<canonical-key>` ids, the id → backend side map,
+    /// and this pass's diagnostics.
+    ///
+    /// `generation` is stamped by the caller (the host passes its registry
+    /// generation) so a UI can drop a stale snapshot.
+    pub fn shortcut_snapshot(&self, generation: u64) -> ShortcutSnapshot {
+        let resolution = self.shortcut_resolution();
+        ShortcutSnapshot {
+            generation,
+            contributions: resolution
+                .entries
+                .iter()
+                .map(|entry| entry.contribution.clone())
+                .collect(),
+            bindings: resolution
+                .entries
+                .iter()
+                .map(|entry| entry.binding.clone())
+                .collect(),
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+
+    /// The registration behind one normalized shortcut id.
+    ///
+    /// This is what [`crate::plugins::PluginHost::invoke_shortcut_id`]
+    /// dispatches with: the id names exactly one registration, so no
+    /// chord-spelling comparison (case, modifier order, aliases) is involved.
+    pub fn shortcut_by_id(&self, id: &str) -> Option<(&ShortcutDef, Option<&ShortcutBackend>)> {
+        let resolution = self.shortcut_resolution();
+        let entry = &resolution.entries[*resolution.by_id.get(id)?];
+        let (def, backend) = &self.plugins[entry.plugin].registrations.shortcuts[entry.shortcut];
+        Some((def, backend.as_ref()))
+    }
+
+    /// Every normalized shortcut binding (the snapshot's side map).
+    pub fn shortcut_bindings(&self) -> Vec<ShortcutBinding> {
+        self.shortcut_resolution()
+            .entries
+            .iter()
+            .map(|entry| entry.binding.clone())
+            .collect()
+    }
+
+    /// Parse / reserved-collision / duplicate diagnostics of the shortcut
+    /// resolution.
+    pub fn shortcut_diagnostics(&self) -> &[PluginDiagnostic] {
+        &self.shortcut_resolution().diagnostics
+    }
+
+    /// Legacy shortcut conflict resolution (upstream `getShortcuts` shape):
+    /// reserved builtin keybindings block extension shortcuts; other conflicts
+    /// warn and last-wins.
+    ///
+    /// Kept for source compatibility with the pre-keymap callers. It is NOT
+    /// wired into dispatch any more: the live path is
+    /// [`Self::shortcut_snapshot`] (stable ids, contributions, backends) plus
+    /// [`Self::shortcut_by_id`]. `reserved` may be built from
+    /// [`reserved_shortcut_chords`]; pass an empty map to disable the reserved
+    /// check.
     pub fn resolve_shortcuts(
         &self,
         reserved: &ReservedKeys,
@@ -360,6 +528,148 @@ impl PluginRegistry {
             .iter()
             .flat_map(|plugin| plugin.registrations.virtual_models.clone())
             .collect()
+    }
+}
+
+/// One normalized shortcut registration (see [`ShortcutSnapshot`]).
+struct ResolvedShortcutEntry {
+    /// Position in the registry's plugin list.
+    plugin: usize,
+    /// Position in that plugin's `shortcuts` list.
+    shortcut: usize,
+    binding: ShortcutBinding,
+    contribution: Contribution,
+}
+
+/// The whole shortcut resolution for one registry snapshot.
+struct ShortcutResolution {
+    entries: Vec<ResolvedShortcutEntry>,
+    by_id: HashMap<String, usize>,
+    diagnostics: Vec<PluginDiagnostic>,
+}
+
+/// Normalize every shortcut registration into keymap contributions.
+///
+/// Rules (in application order, per registration in plugin order):
+///
+/// - an unparseable chord is a diagnostic and contributes NOTHING (never a
+///   raw string stored for later matching);
+/// - a chord that is a builtin default ([`reserved_shortcut_chords`]) is a
+///   diagnostic and is skipped, so a builtin never loses its key to a plugin;
+/// - a chord another plugin already registered warns and the LATER
+///   registration wins (upstream `getShortcuts`), with the loser removed from
+///   the id map so an id always names a live registration.
+fn resolve_shortcut_entries(plugins: &[RegisteredPlugin]) -> ShortcutResolution {
+    let reserved = reserved_shortcut_chords();
+    let mut diagnostics: Vec<PluginDiagnostic> = Vec::new();
+    // Registration sequence -> entry (BTreeMap keeps registration order).
+    let mut accepted: BTreeMap<usize, ResolvedShortcutEntry> = BTreeMap::new();
+    // Canonical chord -> the sequence number that currently owns it.
+    let mut chord_owner: HashMap<KeyChord, usize> = HashMap::new();
+    let mut sequence = 0usize;
+    for (plugin_index, plugin) in plugins.iter().enumerate() {
+        for (shortcut_index, (def, backend)) in plugin.registrations.shortcuts.iter().enumerate() {
+            sequence += 1;
+            // The extension's own path namespaces a JS registration: every JS
+            // binding arrives through the ONE JS adapter plugin, so the
+            // adapter's path alone would collide across extensions.
+            let owner = if def.source_info.path.is_empty() {
+                plugin.info.path.clone()
+            } else {
+                def.source_info.path.clone()
+            };
+            let chord = match pir_keymap::parse_chord(&def.key) {
+                // Normalize BackTab to `tab+shift` before deriving the id,
+                // the reserved lookup and the duplicate key, so `backtab` and
+                // `shift+tab` are the same physical shortcut.
+                Ok(chord) => chord.normalized(),
+                Err(error) => {
+                    diagnostics.push(PluginDiagnostic {
+                        kind: DiagnosticKind::Warning,
+                        path: owner.clone(),
+                        message: format!(
+                            "Extension shortcut '{}' from {} has an invalid key chord ({error}). Skipping.",
+                            def.key, owner
+                        ),
+                    });
+                    continue;
+                }
+            };
+            let canonical = chord.canonical_text();
+            if let Some(builtin) = reserved.get(&chord) {
+                diagnostics.push(PluginDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    path: owner.clone(),
+                    message: format!(
+                        "Extension shortcut '{}' from {} conflicts with built-in shortcut for {}. Skipping.",
+                        def.key, owner, builtin
+                    ),
+                });
+                continue;
+            }
+            let id = format!("{PLUGIN_SHORTCUT_ID_PREFIX}{owner}:{canonical}");
+            // Parse through the shared contribution parser so the keymap layer
+            // and the registry agree on the chord grammar and error text.
+            let (contribution, contribution_diagnostics) = Contribution::parse(
+                id.clone(),
+                owner.clone(),
+                &[def.key.as_str()],
+                vec![KeyScope::Global],
+                def.description.clone().unwrap_or_default(),
+            );
+            for diagnostic in contribution_diagnostics {
+                diagnostics.push(PluginDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    path: owner.clone(),
+                    message: diagnostic.message,
+                });
+            }
+            if contribution.chords.is_empty() {
+                continue;
+            }
+            if let Some(previous) = chord_owner.get(&chord).copied() {
+                if let Some(replaced) = accepted.remove(&previous) {
+                    if replaced.binding.owner != owner {
+                        diagnostics.push(PluginDiagnostic {
+                            kind: DiagnosticKind::Warning,
+                            path: owner.clone(),
+                            message: format!(
+                                "Extension shortcut conflict: '{}' registered by both {} and {}. Using {}.",
+                                def.key, replaced.binding.owner, owner, owner
+                            ),
+                        });
+                    }
+                }
+            }
+            chord_owner.insert(chord, sequence);
+            accepted.insert(
+                sequence,
+                ResolvedShortcutEntry {
+                    plugin: plugin_index,
+                    shortcut: shortcut_index,
+                    binding: ShortcutBinding {
+                        id,
+                        key: canonical,
+                        registered_key: def.key.clone(),
+                        description: def.description.clone(),
+                        owner,
+                        backend: ShortcutBackendKind::of(backend.as_ref()),
+                    },
+                    contribution,
+                },
+            );
+        }
+    }
+    let entries: Vec<ResolvedShortcutEntry> = accepted.into_values().collect();
+    let by_id = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.binding.id.clone(), index))
+        .collect();
+    ShortcutResolution {
+        entries,
+        by_id,
+        diagnostics,
     }
 }
 

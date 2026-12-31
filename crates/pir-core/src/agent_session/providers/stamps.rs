@@ -20,6 +20,12 @@ pub(in crate::agent_session) const REFRESH_MODELS_WINDOW: std::time::Duration =
 /// identical. Sharing the stamp process-wide leaked one session's refresh into
 /// a concurrent session (and skipped the callback entirely).
 pub(in crate::agent_session) struct RefreshStamp {
+    /// Weak registry identity: the stamp is only meaningful while the
+    /// registry that produced it is alive. `refresh_stamps` is process-global
+    /// and keyed by the monotonic `refresh_scope_id`, so without this handle a
+    /// dead registry's stamp (including its full refreshed model-list JSON)
+    /// could never be recognized and pruned (rv-core-a P2).
+    pub(in crate::agent_session) registry: std::sync::Weak<ProviderRegistry>,
     pub(in crate::agent_session) fingerprint: u64,
     pub(in crate::agent_session) last_refresh: std::time::Instant,
     pub(in crate::agent_session) models: Option<JsonValue>,
@@ -31,6 +37,16 @@ pub(in crate::agent_session) fn refresh_stamps(
         std::sync::Mutex<std::collections::HashMap<String, RefreshStamp>>,
     > = std::sync::OnceLock::new();
     STAMPS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drop stamps whose registry has been dropped (the same `Weak` pruning the
+/// sibling maps in this file use). Called on every refresh-stamp insert and
+/// lookup, so a process that creates one registry per session cannot retain
+/// dead registries' model-list JSON.
+pub(in crate::agent_session) fn retain_live_refresh_stamps(
+    stamps: &mut std::collections::HashMap<String, RefreshStamp>,
+) {
+    stamps.retain(|_, stamp| stamp.registry.strong_count() > 0);
 }
 
 pub(in crate::agent_session) fn refresh_stamp_key(scope: usize, id: &str) -> String {
@@ -49,16 +65,19 @@ pub(in crate::agent_session) fn provider_config_fingerprint(config: &JsonValue) 
 }
 
 /// Whether `id`'s `refreshModels` hook should run now: first sight, a changed
-/// definition, or a window older than [`REFRESH_MODELS_WINDOW`].
+/// definition, or a window older than [`REFRESH_MODELS_WINDOW`]. Dead
+/// registries' stamps are pruned on the way (rv-core-a P2).
 pub(in crate::agent_session) fn refresh_models_due(
-    scope: usize,
+    registry: &std::sync::Arc<ProviderRegistry>,
     id: &str,
     fingerprint: u64,
 ) -> bool {
     let now = std::time::Instant::now();
-    let stamps = refresh_stamps()
+    let scope = registry.refresh_scope_id() as usize;
+    let mut stamps = refresh_stamps()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_live_refresh_stamps(&mut stamps);
     match stamps.get(&refresh_stamp_key(scope, id)) {
         Some(stamp) => {
             stamp.fingerprint != fingerprint
@@ -249,4 +268,61 @@ pub(in crate::agent_session) fn provider_sync_session_handle(
     session: &AgentSession,
 ) -> std::sync::Weak<std::sync::atomic::AtomicU8> {
     std::sync::Arc::downgrade(&session.session_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_registry() -> std::sync::Arc<ProviderRegistry> {
+        std::sync::Arc::new(ProviderRegistry::new(
+            std::sync::Arc::new(crate::ai::auth::InMemoryCredentialStore::new()),
+            std::sync::Arc::new(crate::ai::auth::EnvAuthContext::new()),
+        ))
+    }
+
+    fn stamps() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, RefreshStamp>> {
+        refresh_stamps()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// rv-core-a P2: a dropped registry's stamp (and its model-list JSON) is
+    /// pruned on the next insert/lookup instead of living for the process
+    /// lifetime; a live registry's stamp survives.
+    #[test]
+    fn dropped_registry_stamp_is_pruned_on_lookup_and_insert() {
+        let dead = test_registry();
+        mark_refresh_models(
+            &dead,
+            "prune-probe",
+            7,
+            Some(serde_json::json!([{"id": "probe-model"}])),
+        );
+        let dead_key = refresh_stamp_key(dead.refresh_scope_id() as usize, "prune-probe");
+        assert!(stamps().contains_key(&dead_key));
+        drop(dead);
+
+        // A live registry's lookup prunes the dead entry.
+        let live = test_registry();
+        assert!(
+            refresh_models_due(&live, "prune-probe", 7),
+            "the live registry has no stamp of its own"
+        );
+        assert!(
+            !stamps().contains_key(&dead_key),
+            "a dead registry's refresh stamp must be pruned on lookup"
+        );
+        assert!(
+            cached_refresh_models(&live, "prune-probe", 7).is_none(),
+            "the dead registry's cached model list must be gone"
+        );
+
+        // A live registry's stamp survives inserts/lookups.
+        mark_refresh_models(&live, "prune-probe", 7, None);
+        let live_key = refresh_stamp_key(live.refresh_scope_id() as usize, "prune-probe");
+        assert!(stamps().contains_key(&live_key));
+        assert!(!refresh_models_due(&live, "prune-probe", 7));
+        assert!(stamps().contains_key(&live_key), "live stamps stay");
+    }
 }

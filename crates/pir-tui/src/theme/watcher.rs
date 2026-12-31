@@ -200,6 +200,18 @@ pub fn set_theme_change_listener(listener: Arc<dyn Fn() + Send + Sync>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
 }
 
+/// Drop the registered change callback.
+///
+/// The listener is a process global that closes over the run's `App` dirty
+/// flag. Without this, a second `pir::tui::run()` in the same process keeps
+/// the FIRST run's callback alive (a stale, detached holder) and its theme
+/// watcher keeps firing into a dead UI. Called from the run teardown.
+pub fn clear_theme_change_listener() {
+    *theme_change_listener_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// Fire the registered change callback (a no-op without one).
 pub fn notify_theme_change() {
     let listener = theme_change_listener_cell()

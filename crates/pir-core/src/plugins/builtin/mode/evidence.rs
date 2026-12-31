@@ -42,11 +42,16 @@ pub(super) fn verification_evidence_passed(
                     .get("arguments")
                     .and_then(|args| args.get("command"))
                     .and_then(Value::as_str);
-                let is_declared = command
-                    .is_some_and(|command| declared.iter().any(|d| d.trim() == command.trim()));
-                if !is_declared {
-                    last_mutation = Some(index);
-                }
+                // A non-declared shell command is NOT a workspace mutation
+                // here. This gate cannot tell a read-only run (`ls`, `cat`,
+                // `python -m unittest -v`) from a mutating one, and treating
+                // every one as a mutation erased an already-passed check
+                // whenever the model ran anything else afterwards (measured:
+                // the exact `python -m unittest` exited 0, then the
+                // user-requested `python -m unittest -v` turned an honest,
+                // green run UNVERIFIED). Explicit write tools and non-judge
+                // worker delegations below remain mutations: those are the
+                // workspace changes the evidence must cover.
                 if let Some(id) = block.get("id").and_then(Value::as_str) {
                     shell_calls.insert(id.to_owned(), command.map(str::to_owned));
                 }
@@ -373,6 +378,19 @@ pub(super) fn subagent_result_names(message: &Value, call_id: &str) -> bool {
 /// background `custom_message` must be considered: with the shell alone the
 /// gate could never see a verdict and every foreman run settled `UNVERIFIED`.
 pub(super) fn reviewer_passed(payload: &Value, call_id: &str) -> bool {
+    judge_agent_passed(payload, call_id, "reviewer")
+}
+
+/// Whether the subagent result matching `call_id` carries a non-error PASS
+/// from `agent`.
+///
+/// The evidence-spec path reads the judge's own verdict through this: a
+/// submission is the integrator's report, not a replacement for the judge.
+/// Before this was required, a successful reviewer call whose first line said
+/// `FAIL` still let the model submit `pass` and settle Verified — the judge's
+/// text was never consulted (state_2's `judge_succeeded` checks the row's
+/// transport facts only).
+pub(super) fn judge_agent_passed(payload: &Value, call_id: &str, agent: &str) -> bool {
     let Some(result) = subagent_result(payload, call_id) else {
         return false;
     };
@@ -391,7 +409,7 @@ pub(super) fn reviewer_passed(payload: &Value, call_id: &str) -> bool {
             let Some(reviewer) = results
                 .iter()
                 .rev()
-                .find(|entry| entry.get("agent").and_then(Value::as_str) == Some("reviewer"))
+                .find(|entry| entry.get("agent").and_then(Value::as_str) == Some(agent))
             else {
                 return false;
             };
@@ -602,7 +620,14 @@ pub(super) fn parse_plan_tasks(input: Option<&Value>) -> Vec<pir_builtin_mode::P
             // `done` here let a model submit a plan that already claims its own
             // work finished, which the panel then showed as real progress.
             // Execution is what marks steps done, through `plan_step`.
-            Some(pir_builtin_mode::PlanTask::new(index as u64 + 1, subject))
+            let mut task = pir_builtin_mode::PlanTask::new(index as u64 + 1, subject);
+            task.acceptance = item
+                .get("acceptance")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|acceptance| !acceptance.is_empty())
+                .map(str::to_owned);
+            Some(task)
         })
         .collect()
 }
@@ -662,4 +687,70 @@ pub(super) fn vacuous_verification_command(verification: &Verification) -> Optio
         )
         .then(|| command.trim().to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_call(id: &str, command: &str) -> Value {
+        serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "toolCall", "id": id, "name": "bash", "arguments": {"command": command}}
+            ]
+        })
+    }
+
+    fn tool_result(id: &str, text: &str) -> Value {
+        serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": id,
+            "toolName": "bash",
+            "content": [{"type": "text", "text": text}],
+            "isError": false
+        })
+    }
+
+    /// F3 P1: a read-only command after a successful declared check must not
+    /// erase that check. Measured on a live run: the exact check exited 0,
+    /// then the user-requested `python -m unittest -v` turned the run
+    /// UNVERIFIED.
+    #[test]
+    fn a_later_non_declared_shell_does_not_invalidate_a_passed_check() {
+        let declared = vec!["python -m unittest".to_owned()];
+        let payload = serde_json::json!({
+            "context": {"llmMessages": [
+                shell_call("c1", "python -m unittest"),
+                tool_result("c1", "command exited with code 0\n.. OK"),
+                shell_call("c2", "python -m unittest -v"),
+                tool_result("c2", "command exited with code 0\n.. OK"),
+            ]}
+        });
+        assert_eq!(
+            verification_evidence_passed(&payload, &declared, &[], "reviewer"),
+            Some("c1".to_owned())
+        );
+    }
+
+    /// The strict half is unchanged: a workspace WRITE after the check
+    /// invalidates it (the model could verify and then edit the delivery).
+    #[test]
+    fn a_write_after_the_check_invalidates_it() {
+        let declared = vec!["python -m unittest".to_owned()];
+        let payload = serde_json::json!({
+            "context": {"llmMessages": [
+                shell_call("c1", "python -m unittest"),
+                tool_result("c1", "command exited with code 0\n.. OK"),
+                {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "w1", "name": "write",
+                     "arguments": {"path": "calc.py", "content": "x"}}
+                ]},
+            ]}
+        });
+        assert_eq!(
+            verification_evidence_passed(&payload, &declared, &[], "reviewer"),
+            None
+        );
+    }
 }

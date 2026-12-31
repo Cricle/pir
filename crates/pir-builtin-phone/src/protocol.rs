@@ -33,6 +33,11 @@ pub const AGENT_CAPABILITIES: [&str; 5] = [
 ];
 
 /// Build the agent `hello` frame.
+///
+/// The parent row comes first; `pool_sessions` (the live pool children, see
+/// [`pool_session_descriptors`]) follow it. A reconnect re-advertises those
+/// rows so the relay's hello reconciliation keeps the pool sessions instead of
+/// treating them as stale and telling their subscribers `session-gone`.
 #[allow(clippy::too_many_arguments)]
 pub fn hello_frame(
     device_id: &str,
@@ -42,7 +47,29 @@ pub fn hello_frame(
     has_pending_ui_request: bool,
     last_activity_at: i64,
     workspaces: &[WorkspaceDescriptor],
+    pool_sessions: &[Value],
 ) -> Value {
+    let mut sessions = Vec::with_capacity(pool_sessions.len() + 1);
+    sessions.push(json!({
+        "id": PARENT_SESSION_ID,
+        "label": device_name,
+        "kind": "parent",
+        "cwd": cwd,
+        "hasPendingUiRequest": has_pending_ui_request,
+        "lastActivityAt": last_activity_at,
+    }));
+    // The parent row above is the hello's only parent: a catalog copy of it is
+    // never advertised twice.
+    sessions.extend(
+        pool_sessions
+            .iter()
+            .filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id != PARENT_SESSION_ID)
+            })
+            .cloned(),
+    );
     json!({
         "type": "hello",
         "version": 1,
@@ -52,14 +79,7 @@ pub fn hello_frame(
         "capabilities": AGENT_CAPABILITIES,
         "customEvents": ["phone.custom.*"],
         "workspaces": workspaces,
-        "sessions": [{
-            "id": PARENT_SESSION_ID,
-            "label": device_name,
-            "kind": "parent",
-            "cwd": cwd,
-            "hasPendingUiRequest": has_pending_ui_request,
-            "lastActivityAt": last_activity_at,
-        }],
+        "sessions": sessions,
     })
 }
 
@@ -91,6 +111,26 @@ pub fn session_upsert_frame(row: &Value) -> Option<Value> {
         }
     }
     Some(frame)
+}
+
+/// The pool-session rows a reconnect `hello` advertises, taken from the last
+/// catalog the host published (`{ "sessions": [...] }`).
+///
+/// Each row is shaped by [`session_upsert_frame`], the same camelCase
+/// descriptor the relay and the phone parse, so a row with missing or extra
+/// fields can only affect itself. Rows without a string `id` are skipped, and
+/// the parent row is excluded because [`hello_frame`] builds it.
+pub fn pool_session_descriptors(catalog: Option<&Value>) -> Vec<Value> {
+    let Some(rows) = catalog
+        .and_then(|catalog| catalog.get("sessions"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(session_upsert_frame)
+        .filter_map(|frame| frame.get("session").cloned())
+        .collect()
 }
 
 /// A `session-remove` frame for one stale pool session.

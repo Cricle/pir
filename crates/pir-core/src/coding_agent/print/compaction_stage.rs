@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // the tests sit next to the code they pin
+
 use super::*;
 
 /// Whether a settling print run should wait for in-flight background calls and
@@ -16,16 +18,10 @@ pub fn should_replay_background(
         && settle_iterations < AGENT_BEFORE_SETTLE_CONTINUATION_CAP
 }
 
-/// The model compaction thresholds are checked against. The implementation
-/// lives in [`crate::compaction`] because every `AgentSession` host needs it
-/// (rpc / TUI / server as well as print); re-exported here so the historical
-/// `coding_agent::print::threshold_model_for` path keeps working.
-pub use crate::agent_session::threshold_model_for;
-
-/// The session hosts' compaction config from the settings `compaction` block.
-/// Re-exported from [`crate::compaction`] for the same reason: it is not
-/// print-specific, and an `rpc`-only build has no `print` module at all.
-pub use crate::agent_session::settings_compaction_config;
+// The compaction threshold/config adapters are ENGINE functions
+// (`crate::agent_session::{threshold_model_for, settings_compaction_config}`);
+// print imports them directly instead of re-exporting them here (rv-core-a
+// P3: the print module must not be a second public home for engine policy).
 
 /// The print host's out-of-loop session-event sink: every compaction
 /// lifecycle frame (`compaction_start` / `compaction_end`) is written through
@@ -84,21 +80,36 @@ impl PrintPluginSessionBridge {
 }
 
 /// Build the print host's SessionEvent sink: JSON mode writes stdout frames,
-/// and every plugin host receives the same events through the ordered bridge.
-/// Text mode with no plugin host stays `None` (upstream text print is silent).
+/// every plugin host receives the same events through the ordered bridge, and
+/// TEXT mode surfaces one human-readable line for the compaction block
+/// (perf4 addendum B: the same run was visible in JSON at 942 ms but printed
+/// nothing for the whole summarizer wait).
 pub(super) fn print_session_event_sink(
     mode: OutputMode,
     plugins: Option<&Arc<PluginHost>>,
 ) -> Option<PrintSessionEventSink> {
     let json_sink = (mode == OutputMode::Json).then(json_session_event_sink);
+    let text_notice: Option<PrintSessionEventSink> = (mode != OutputMode::Json).then(|| {
+        Arc::new(|event: &SessionEvent| {
+            if let Some(notice) = text_compaction_notice(event) {
+                // Diagnostics go to stderr: stdout carries the answer in
+                // text mode. The module's fallible `eprintln!` drops the line
+                // instead of panicking on a closed stderr.
+                eprintln!("{notice}");
+            }
+        }) as PrintSessionEventSink
+    });
     let plugin_bridge =
         plugins.map(|plugins| Arc::new(PrintPluginSessionBridge::new(Arc::clone(plugins))));
-    if json_sink.is_none() && plugin_bridge.is_none() {
+    if json_sink.is_none() && plugin_bridge.is_none() && text_notice.is_none() {
         return None;
     }
     Some(Arc::new(move |event: &SessionEvent| {
         if let Some(json_sink) = &json_sink {
             json_sink(event);
+        }
+        if let Some(text_notice) = &text_notice {
+            text_notice(event);
         }
         if let Some(plugin_bridge) = &plugin_bridge {
             plugin_bridge.send(event);
@@ -297,6 +308,166 @@ pub(super) fn print_compaction_threshold_met(
     compaction::should_compact_tokens(context_tokens, model.context_window, config)
 }
 
+/// The threshold gate for a run whose loop context carries the COMPLETE
+/// transcript while the session manager stays paged (`projected` is None).
+///
+/// perf4 r4 addendum A: the window projection's newest assistant usage
+/// describes a window-sized request, and `estimate_*` trusts that usage, so
+/// both the paged gate and the resident estimator reported ~7 250 tokens for a
+/// real ~220 000-token request (`valid-40k`) and compaction never fired. The
+/// content FLOOR over the materialized message list ignores the stale usage
+/// and measures what the request actually sends.
+pub(super) fn full_context_threshold_met(
+    context: &pir_ai_types::Context,
+    model: &pir_ai_types::Model,
+    config: &CompactionConfig,
+) -> bool {
+    let tokens = compaction::estimate_request_messages_tokens_floor(
+        &context.messages,
+        context.system_prompt.as_deref(),
+        context.tools.as_deref(),
+    );
+    compaction::should_compact_tokens(tokens, model.context_window, config)
+}
+
+/// The text-mode compaction notice (perf4 r4 addendum B): the JSON sink
+/// surfaces `compaction_start` before the summarizer block, while text mode
+/// printed nothing until the summary returned. One line on stderr names the
+/// wait.
+pub(super) const TEXT_COMPACTION_START_NOTICE: &str =
+    "[session] compacting conversation (context threshold reached)...";
+
+/// The text line to print for `event`, if any.
+pub(super) fn text_compaction_notice(event: &SessionEvent) -> Option<&'static str> {
+    matches!(event, SessionEvent::CompactionStart { .. }).then_some(TEXT_COMPACTION_START_NOTICE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> pir_ai_types::Model {
+        pir_ai_types::Model {
+            id: "mock-model".into(),
+            name: "Mock".into(),
+            api: "openai-completions".into(),
+            provider: "mock".into(),
+            base_url: "http://localhost".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec!["text".into()],
+            cost: pir_ai_types::ModelCost {
+                rates: pir_ai_types::ModelCostRates {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                },
+                tiers: Vec::new(),
+            },
+            context_window: 128_000,
+            max_tokens: 8_192,
+            sampling_params: None,
+            headers: None,
+            thinking_token_budget_field: None,
+            input_limits: None,
+            prompt_cache: None,
+            sampling_params_by_thinking_level: None,
+            model_type: None,
+            compat: None,
+        }
+    }
+
+    fn config() -> CompactionConfig {
+        CompactionConfig {
+            enabled: true,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
+        }
+    }
+
+    fn user_text(len: usize) -> pir_ai_types::Message {
+        pir_ai_types::Message::User(pir_ai_types::UserMessage {
+            role: pir_ai_types::UserRole::User,
+            content: vec![pir_ai_types::ContentBlock::Text(
+                pir_ai_types::TextContent {
+                    text: "x".repeat(len),
+                    text_signature: None,
+                },
+            )],
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 1,
+            sections: None,
+        })
+    }
+
+    /// The perf4 `valid-40k` shape: a ~220k-token full transcript whose LAST
+    /// assistant usage (5 495 tokens) came from a window-sized request. The
+    /// usage-grounded gate under-reports and never fires; the content-floor
+    /// gate over the full materialized list fires.
+    #[test]
+    fn full_context_gate_ignores_a_stale_window_sized_usage() {
+        let stale_usage = pir_ai_types::AssistantMessage {
+            stop_reason: pir_ai_types::StopReason::Stop,
+            // Newer than the user message so the usage is not vetted out by
+            // the prefix-timestamp rule.
+            timestamp: 2,
+            usage: pir_ai_types::Usage {
+                input: 369,
+                output: 6,
+                cache_read: 5_120,
+                total_tokens: 5_495,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let big = pir_ai_types::Context {
+            system_prompt: Some("prompt".into()),
+            messages: vec![
+                user_text(880_000), // ~220 000 pi tokens
+                pir_ai_types::Message::Assistant(stale_usage),
+            ],
+            tools: None,
+        };
+        assert!(
+            !compaction::should_compact(&big, &model(), &config()),
+            "the usage-grounded estimator must reproduce the under-report"
+        );
+        assert!(
+            full_context_threshold_met(&big, &model(), &config()),
+            "the full-context content floor must fire for a ~220k-token request"
+        );
+
+        let small = pir_ai_types::Context {
+            system_prompt: Some("prompt".into()),
+            messages: vec![user_text(40_000)], // ~10 000 tokens
+            tools: None,
+        };
+        assert!(!full_context_threshold_met(&small, &model(), &config()));
+    }
+
+    /// Only `compaction_start` prints the text-mode notice.
+    #[test]
+    fn text_notice_is_emitted_for_compaction_start_only() {
+        let start = SessionEvent::CompactionStart {
+            reason: "threshold",
+        };
+        assert_eq!(
+            text_compaction_notice(&start),
+            Some(TEXT_COMPACTION_START_NOTICE)
+        );
+        let end = SessionEvent::CompactionEnd {
+            reason: "threshold",
+            result: None,
+            aborted: false,
+            will_retry: false,
+            error_message: None,
+        };
+        assert_eq!(text_compaction_notice(&end), None);
+    }
+}
+
 /// Build the print host's loop compaction hook (agent_session
 /// `compaction_hook`, threshold reason): when the trigger fires, the cut point
 /// is computed over the projection snapshot plus the run's newer messages, the
@@ -380,9 +551,17 @@ pub(super) async fn print_compaction_entry_wire(
 /// `compactionEntry`) followed by the `compaction_end` session event — the
 /// same order `agent_session/compact.rs` uses. A storage append failure is
 /// returned to the caller, which keeps the pre-compaction context.
+///
+/// `stamp` covers the paged source: its summarizer ran over a captured tail
+/// window, so the append must not land on a session that was replaced or
+/// whose leaf left the captured branch since. A stamped call whose session was
+/// detached is also a failure (the paged fast path only exists for a
+/// file-backed session); an unstamped call with no storage is a legitimate
+/// in-memory run and reports no entry.
 pub(super) async fn apply_print_compaction_result(
     compacted: compaction::CompactionResult,
     from_extension: bool,
+    stamp: Option<&PagedStamp>,
     context: &Arc<Context>,
     session: &SharedSession,
     plugins: &Option<Arc<PluginHost>>,
@@ -391,18 +570,36 @@ pub(super) async fn apply_print_compaction_result(
     let appended_entry_id = {
         let mut guard = session.lock().await;
         match guard.as_mut() {
-            Some(manager) => Some(
-                manager
-                    .append_compaction_with_usage(
-                        compacted.summary.clone(),
-                        compacted.first_kept_entry_id.as_deref(),
-                        compacted.tokens_before,
-                        Some(print_compaction_details(&compacted)),
-                        Some(compacted.usage),
-                        from_extension,
-                    )
-                    .map_err(|error| error.to_string())?,
-            ),
+            Some(manager) => {
+                if let Some(stamp) = stamp {
+                    if !paged_compaction_target_valid(manager, stamp) {
+                        return Err(
+                            "session changed during paged compaction; the compaction entry \
+                             was not persisted"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Some(
+                    manager
+                        .append_compaction_with_usage(
+                            compacted.summary.clone(),
+                            compacted.first_kept_entry_id.as_deref(),
+                            compacted.tokens_before,
+                            Some(print_compaction_details(&compacted)),
+                            Some(compacted.usage),
+                            from_extension,
+                        )
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            None if stamp.is_some() => {
+                return Err(
+                    "session storage was detached during paged compaction; the compaction \
+                     entry was not persisted"
+                        .to_owned(),
+                );
+            }
             None => None,
         }
     };

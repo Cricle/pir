@@ -1,5 +1,31 @@
 use super::*;
 
+use crate::keybindings::SelectKey;
+
+/// The scope chain a focused selector overlay resolves against (the `Overlay`
+/// scope holding the generic `tui.select.*` ids, above the global actions).
+fn overlay_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    crate::keybindings::KeyContext::editor()
+        .with_overlay(true)
+        .scope_chain()
+}
+
+/// The `/sessions` picker: its own scope first (the `app.session.*` selector
+/// ids), then the generic list ids.
+fn session_picker_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    pir_keymap::KeyScope::SessionPicker.chain()
+}
+
+/// The `/settings` menu: its own scope first, then the generic list ids.
+fn settings_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    pir_keymap::KeyScope::Settings.chain()
+}
+
+/// The tool-output pager: its own scope first, then the generic list ids.
+fn tool_pager_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    pir_keymap::KeyScope::Pager.chain()
+}
+
 /// The status row text for the whole-session `/fork`+`/clone` pair and the
 /// picker fork — upstream verbatim (`interactive-mode.ts:1996/:5519`
 /// "Forked to new session", `:5549` "Cloned to new session"; PIR-TUI-019
@@ -153,6 +179,12 @@ pub(crate) fn handle_sessions_overlay_key(
         },
     }
     let key_action = sessions_key_action(&app.keybindings, key);
+    // The generic list ids own navigation/confirm/cancel in the picker
+    // (upstream `SelectList.handleInput`), so a `tui.select.*` override moves
+    // the session-picker keys as well.
+    let select = app
+        .keybindings
+        .select_action(session_picker_scope_chain(), key);
     let mut tab_effect = TabEffect::None;
     let (target, close) = {
         let mut overlay = app
@@ -165,8 +197,8 @@ pub(crate) fn handle_sessions_overlay_key(
         // Delete confirmation intercepts every key (upstream
         // `session-selector.ts:543-557`).
         if let Some(path) = selector.confirm_delete.clone() {
-            match key.code {
-                KeyCode::Enter => {
+            match select {
+                Some(SelectKey::Confirm) => {
                     match selector.apply_delete(&path) {
                         Ok(method) => {
                             selector.confirm_delete = None;
@@ -181,7 +213,7 @@ pub(crate) fn handle_sessions_overlay_key(
                         }
                     }
                 }
-                KeyCode::Esc => selector.confirm_delete = None,
+                Some(SelectKey::Cancel) => selector.confirm_delete = None,
                 _ => {}
             }
             (None, false)
@@ -189,7 +221,7 @@ pub(crate) fn handle_sessions_overlay_key(
             // Rename input intercepts every key (upstream `mode == "rename"`),
             // routed through the shared dialog/Editor keymap (PIR-BIN-168).
             if let Some(dialog_key) =
-                crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+                crate::dialogs::dialog_key_from_event(&app.keybindings, key, false)
             {
                 use crate::session_pick::RenameKeyOutcome;
                 let outcome = selector
@@ -259,38 +291,40 @@ pub(crate) fn handle_sessions_overlay_key(
             }
             (None, false)
         } else {
-            match key.code {
-                KeyCode::Up => {
+            match select {
+                Some(SelectKey::Up) => {
                     selector.move_up();
                     (None, false)
                 }
-                KeyCode::Down => {
+                Some(SelectKey::Down) => {
                     selector.move_down();
                     (None, false)
                 }
-                KeyCode::PageUp => {
+                Some(SelectKey::PageUp) => {
                     selector.page_up();
                     (None, false)
                 }
-                KeyCode::PageDown => {
+                Some(SelectKey::PageDown) => {
                     selector.page_down();
                     (None, false)
                 }
-                KeyCode::Enter => (selector.selected_target().cloned(), true),
-                KeyCode::Esc => (None, true),
-                KeyCode::Backspace => {
-                    let mut query = selector.query.clone();
-                    query.pop();
-                    selector.set_query(&query);
-                    (None, false)
-                }
-                KeyCode::Char(c) if is_text_input_key(key) => {
-                    let mut query = selector.query.clone();
-                    query.push(c);
-                    selector.set_query(&query);
-                    (None, false)
-                }
-                _ => (None, false),
+                Some(SelectKey::Confirm) => (selector.selected_target().cloned(), true),
+                Some(SelectKey::Cancel) => (None, true),
+                None => match key.code {
+                    KeyCode::Backspace => {
+                        let mut query = selector.query.clone();
+                        query.pop();
+                        selector.set_query(&query);
+                        (None, false)
+                    }
+                    KeyCode::Char(c) if is_text_input_key(key) => {
+                        let mut query = selector.query.clone();
+                        query.push(c);
+                        selector.set_query(&query);
+                        (None, false)
+                    }
+                    _ => (None, false),
+                },
             }
         }
     };
@@ -359,26 +393,58 @@ pub(crate) fn handle_sessions_overlay_key(
 
 /// The `alt+o` pager's keys: scroll, page, jump, close.
 ///
-/// Raw escape sequences are matched as text because the overlay slot hands a
-/// component (and this handler) raw terminal chunks, exactly like the plan
-/// panel's own key handling.
+/// The pager is a windowed list, so its keys are the registered ids: the
+/// generic selection family (`tui.select.up`/`down`/`pageUp`/`pageDown`/
+/// `cancel`) plus the viewport family (`tui.altScreen.top`/`bottom`). Raw
+/// escape sequences are still what the component consumes, because the
+/// overlay slot hands it raw terminal chunks — the ids only decide WHICH
+/// escape sequence a key press produces, so a settings override moves the
+/// pager keys like every other list.
+/// The pager's raw component input for one key press, resolved from the
+/// registered ids: the generic selection family (`tui.select.up`/`down`/
+/// `pageUp`/`pageDown`/`cancel`) and the viewport family
+/// (`tui.altScreen.top`/`bottom`). `None` = the key is not a pager key.
+///
+/// This is the real routing [`handle_tool_output_key`] uses (the wiring tests
+/// call it directly), so a `tui.select.*` / `tui.altScreen.*` override moves
+/// the pager keys.
+pub fn tool_pager_key_data(kb: &crate::keybindings::Keybindings, key: &KeyEvent) -> Option<String> {
+    if let Some(action) = kb.select_action(tool_pager_scope_chain(), key) {
+        return match action {
+            SelectKey::Up => Some("\u{1b}[A".to_owned()),
+            SelectKey::Down => Some("\u{1b}[B".to_owned()),
+            SelectKey::PageUp => Some("\u{1b}[5~".to_owned()),
+            SelectKey::PageDown => Some("\u{1b}[6~".to_owned()),
+            // Nothing to confirm in a read-only pager.
+            SelectKey::Confirm => None,
+            SelectKey::Cancel => Some("\u{1b}".to_owned()),
+        };
+    }
+    if kb.matches_id("tui.altScreen.top", key) {
+        return Some("\u{1b}[H".to_owned());
+    }
+    if kb.matches_id("tui.altScreen.bottom", key) {
+        return Some("\u{1b}[F".to_owned());
+    }
+    // Vim aliases kept next to the ids (they duplicate no registered binding,
+    // so no override can disagree with them).
+    Some(match key.code {
+        KeyCode::Char('j') if is_text_input_key(key) => "j".to_owned(),
+        KeyCode::Char('k') if is_text_input_key(key) => "k".to_owned(),
+        KeyCode::Char('g') if is_text_input_key(key) => "g".to_owned(),
+        KeyCode::Char('G') => "\u{1b}[F".to_owned(),
+        KeyCode::Char('q') if is_text_input_key(key) => "q".to_owned(),
+        // Plain Home/End stay available next to the registered
+        // `tui.altScreen.top`/`bottom` (ctrl+home / ctrl+end).
+        KeyCode::Home if is_text_input_key(key) => "\u{1b}[H".to_owned(),
+        KeyCode::End if is_text_input_key(key) => "\u{1b}[F".to_owned(),
+        _ => return None,
+    })
+}
+
 pub(crate) fn handle_tool_output_key(key: &KeyEvent, app: &mut App) {
-    // The pager takes the same spellings a terminal can produce; the
-    // `ToolOutputOverlay::handle_key` side owns the semantics.
-    let data = match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => "\u{1b}".to_owned(),
-        (KeyCode::Up, _) => "\u{1b}[A".to_owned(),
-        (KeyCode::Down, _) => "\u{1b}[B".to_owned(),
-        (KeyCode::PageUp, _) => "\u{1b}[5~".to_owned(),
-        (KeyCode::PageDown, _) => "\u{1b}[6~".to_owned(),
-        (KeyCode::Home, _) => "\u{1b}[H".to_owned(),
-        (KeyCode::End, _) => "\u{1b}[F".to_owned(),
-        (KeyCode::Char('g'), _) => "g".to_owned(),
-        (KeyCode::Char('G'), _) => "\u{1b}[F".to_owned(),
-        (KeyCode::Char('j'), _) => "j".to_owned(),
-        (KeyCode::Char('k'), _) => "k".to_owned(),
-        (KeyCode::Char('q'), _) => "q".to_owned(),
-        _ => return,
+    let Some(data) = tool_pager_key_data(&app.keybindings, key) else {
+        return;
     };
     let outcome = {
         let overlay = app
@@ -428,6 +494,9 @@ pub(crate) fn open_tool_output(app: &mut App, entries: &[ChatEntry]) {
 /// `/trust` selector keys (upstream `TrustSelectorComponent.handleInput`):
 /// navigate, Enter saves the decision into trust.json, Esc cancels.
 pub(crate) fn handle_trust_key(key: &KeyEvent, app: &mut App, entries: &mut Vec<ChatEntry>) {
+    // The generic list ids own the keys (defaults up/down/enter/escape), so a
+    // settings override moves the trust prompt like every other list.
+    let select = app.keybindings.select_action(overlay_scope_chain(), key);
     let outcome = {
         let overlay = app
             .overlay
@@ -436,11 +505,11 @@ pub(crate) fn handle_trust_key(key: &KeyEvent, app: &mut App, entries: &mut Vec<
         let Some(selector) = &overlay.trust else {
             return;
         };
-        match key.code {
-            KeyCode::Up => selector.handle_key(TrustKey::Up),
-            KeyCode::Down => selector.handle_key(TrustKey::Down),
-            KeyCode::Enter => selector.handle_key(TrustKey::Enter),
-            KeyCode::Esc => selector.handle_key(TrustKey::Esc),
+        match select {
+            Some(SelectKey::Up) => selector.handle_key(TrustKey::Up),
+            Some(SelectKey::Down) => selector.handle_key(TrustKey::Down),
+            Some(SelectKey::Confirm) => selector.handle_key(TrustKey::Enter),
+            Some(SelectKey::Cancel) => selector.handle_key(TrustKey::Esc),
             _ => TrustOutcome::None,
         }
     };
@@ -494,14 +563,19 @@ pub(crate) fn handle_import_confirm_key(
     entries: &mut Vec<ChatEntry>,
     worker: &WorkerHandle,
 ) {
-    let confirm_key = match key.code {
-        KeyCode::Left => Some(ConfirmKey::Left),
-        KeyCode::Right => Some(ConfirmKey::Right),
-        KeyCode::Enter => Some(ConfirmKey::Enter),
-        KeyCode::Esc => Some(ConfirmKey::Esc),
-        KeyCode::Char('y') | KeyCode::Char('Y') => Some(ConfirmKey::Yes),
-        KeyCode::Char('n') | KeyCode::Char('N') => Some(ConfirmKey::No),
-        _ => None,
+    // `tui.select.confirm` / `tui.select.cancel` own Enter/Esc (settings
+    // overridable); the y/n and arrow toggles stay this prompt's own keys.
+    let select = app.keybindings.select_action(overlay_scope_chain(), key);
+    let confirm_key = match select {
+        Some(SelectKey::Confirm) => Some(ConfirmKey::Enter),
+        Some(SelectKey::Cancel) => Some(ConfirmKey::Esc),
+        _ => match key.code {
+            KeyCode::Left => Some(ConfirmKey::Left),
+            KeyCode::Right => Some(ConfirmKey::Right),
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(ConfirmKey::Yes),
+            KeyCode::Char('n') | KeyCode::Char('N') => Some(ConfirmKey::No),
+            _ => None,
+        },
     };
     let Some(confirm_key) = confirm_key else {
         return;
@@ -579,6 +653,8 @@ pub(crate) fn handle_import_confirm_key(
 /// `/login` + `/logout` provider selector keys (upstream
 /// `OAuthSelectorComponent`).
 pub(crate) fn handle_auth_key(key: &KeyEvent, app: &mut App, entries: &mut Vec<ChatEntry>) {
+    // Generic list ids (up/down/confirm/cancel), settings overridable.
+    let select = app.keybindings.select_action(overlay_scope_chain(), key);
     let outcome = {
         let overlay = app
             .overlay
@@ -587,11 +663,11 @@ pub(crate) fn handle_auth_key(key: &KeyEvent, app: &mut App, entries: &mut Vec<C
         let Some(selector) = &overlay.auth else {
             return;
         };
-        match key.code {
-            KeyCode::Up => selector.handle_key(AuthKey::Up),
-            KeyCode::Down => selector.handle_key(AuthKey::Down),
-            KeyCode::Enter => selector.handle_key(AuthKey::Enter),
-            KeyCode::Esc => selector.handle_key(AuthKey::Esc),
+        match select {
+            Some(SelectKey::Up) => selector.handle_key(AuthKey::Up),
+            Some(SelectKey::Down) => selector.handle_key(AuthKey::Down),
+            Some(SelectKey::Confirm) => selector.handle_key(AuthKey::Enter),
+            Some(SelectKey::Cancel) => selector.handle_key(AuthKey::Esc),
             _ => AuthOutcome::None,
         }
     };
@@ -715,6 +791,8 @@ pub(crate) fn login_provider_options(app: &App) -> Vec<AuthProviderOption> {
 /// interactive-mode.ts:5921-5938): Enter opens the provider list filtered to
 /// the chosen auth type (Radius starts its flow directly); Esc closes.
 pub(crate) fn handle_auth_type_key(key: &KeyEvent, app: &mut App, entries: &mut Vec<ChatEntry>) {
+    // Generic list ids (up/down/confirm/cancel), settings overridable.
+    let select = app.keybindings.select_action(overlay_scope_chain(), key);
     let outcome = {
         let overlay = app
             .overlay
@@ -723,11 +801,11 @@ pub(crate) fn handle_auth_type_key(key: &KeyEvent, app: &mut App, entries: &mut 
         let Some(selector) = &overlay.auth_type else {
             return;
         };
-        match key.code {
-            KeyCode::Up => selector.handle_key(AuthKey::Up),
-            KeyCode::Down => selector.handle_key(AuthKey::Down),
-            KeyCode::Enter => selector.handle_key(AuthKey::Enter),
-            KeyCode::Esc => selector.handle_key(AuthKey::Esc),
+        match select {
+            Some(SelectKey::Up) => selector.handle_key(AuthKey::Up),
+            Some(SelectKey::Down) => selector.handle_key(AuthKey::Down),
+            Some(SelectKey::Confirm) => selector.handle_key(AuthKey::Enter),
+            Some(SelectKey::Cancel) => selector.handle_key(AuthKey::Esc),
             _ => AuthOutcome::None,
         }
     };
@@ -833,16 +911,10 @@ pub(crate) fn start_provider_login(
 /// The `/tree` label editor keys (upstream `LabelInput`): Enter saves
 /// (empty clears), Esc cancels; the tree refreshes locally.
 pub(crate) fn handle_tree_label_key(key: &KeyEvent, app: &mut App, worker: &WorkerHandle) {
-    use crate::dialogs::DialogKey;
-    let Some(dialog_key) = (match key.code {
-        KeyCode::Enter if is_text_input_key(key) => Some(DialogKey::Enter),
-        KeyCode::Esc => Some(DialogKey::Esc),
-        KeyCode::Left => Some(DialogKey::Left),
-        KeyCode::Right => Some(DialogKey::Right),
-        KeyCode::Backspace => Some(DialogKey::Backspace),
-        KeyCode::Char(c) if is_text_input_key(key) => Some(DialogKey::Char(c)),
-        _ => None,
-    }) else {
+    // A text input: `tui.select.confirm`/`cancel` own Enter/Esc, the rest of
+    // the line editor key map handles motion and typing.
+    let Some(dialog_key) = crate::dialogs::dialog_key_from_event(&app.keybindings, key, false)
+    else {
         return;
     };
     let (outcome, entry_id) = {
@@ -888,24 +960,24 @@ pub(crate) fn handle_tree_label_key(key: &KeyEvent, app: &mut App, worker: &Work
 /// `/settings` menu keys (upstream `SettingsList`): ↑/↓ move, ←/→ cycle the
 /// value, Enter opens the warnings submenu or cycles right, Esc closes the
 /// submenu first then the menu.
-pub(crate) fn handle_settings_menu_key(
-    key: &KeyEvent,
-    app: &mut App,
-    entries: &mut Vec<ChatEntry>,
-    worker: &WorkerHandle,
-) {
-    let menu_key = if app.keybindings.matches_id("tui.select.pageUp", key) {
-        Some(MenuKey::PageUp)
-    } else if app.keybindings.matches_id("tui.select.pageDown", key) {
-        Some(MenuKey::PageDown)
-    } else {
-        match key.code {
-            KeyCode::Up => Some(MenuKey::Up),
-            KeyCode::Down => Some(MenuKey::Down),
+/// The settings menu's resolved key for one press: the generic list ids
+/// (`tui.select.up`/`down`/`pageUp`/`pageDown`/`confirm`/`cancel`, settings
+/// overridable) first, then the menu's own keys (left/right cycle a row's
+/// value, type-to-search, ctrl+a for the advanced rows).
+///
+/// This is the real routing [`handle_settings_menu_key`] uses (the wiring
+/// tests call it directly).
+pub fn settings_menu_key(kb: &crate::keybindings::Keybindings, key: &KeyEvent) -> Option<MenuKey> {
+    match kb.select_action(settings_scope_chain(), key) {
+        Some(SelectKey::Up) => Some(MenuKey::Up),
+        Some(SelectKey::Down) => Some(MenuKey::Down),
+        Some(SelectKey::PageUp) => Some(MenuKey::PageUp),
+        Some(SelectKey::PageDown) => Some(MenuKey::PageDown),
+        Some(SelectKey::Confirm) => Some(MenuKey::Enter),
+        Some(SelectKey::Cancel) => Some(MenuKey::Esc),
+        None => match key.code {
             KeyCode::Left => Some(MenuKey::Left),
             KeyCode::Right => Some(MenuKey::Right),
-            KeyCode::Enter => Some(MenuKey::Enter),
-            KeyCode::Esc => Some(MenuKey::Esc),
             KeyCode::Backspace => Some(MenuKey::Backspace),
             // C3: Ctrl+A reveals the advanced rows. It is a control chord
             // precisely so it never collides with type-to-search (which owns
@@ -924,9 +996,17 @@ pub(crate) fn handle_settings_menu_key(
                 Some(MenuKey::Char(c))
             }
             _ => None,
-        }
-    };
-    let Some(menu_key) = menu_key else {
+        },
+    }
+}
+
+pub(crate) fn handle_settings_menu_key(
+    key: &KeyEvent,
+    app: &mut App,
+    entries: &mut Vec<ChatEntry>,
+    worker: &WorkerHandle,
+) {
+    let Some(menu_key) = settings_menu_key(&app.keybindings, key) else {
         return;
     };
     let outcome = {

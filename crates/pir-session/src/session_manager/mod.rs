@@ -314,13 +314,14 @@ pub use tree_rows::*;
 /// provably dead (and whose mtime is older than
 /// [`retention::SESSION_LOCK_STALE_AFTER`]) may be reclaimed after a crash.
 ///
-/// The lock's own mtime and the ownership read-back are maintained at
-/// [`LOCK_REFRESH_INTERVAL`], not per persisted row: both consumers are
-/// one-hour retention windows, so a one-minute cadence leaves a 60x margin
-/// while removing an open+read+`set_times` from every append (the mtime is
-/// read with a single `stat`, and a lock older than the cadence — a fresh
-/// acquisition, an external backdate, a long-idle manager — is still
-/// refreshed immediately).
+/// The ownership read-back is throttled at [`LOCK_REFRESH_INTERVAL`]: both
+/// consumers are one-hour retention windows, so a one-minute cadence leaves a
+/// 60x margin. The lock file's own mtime is refreshed by an append only when
+/// its on-disk age exceeds the same interval (one `symlink_metadata` per
+/// append): the mtime is the cross-process signal, so it cannot be decided
+/// from an in-memory clock alone — a lock that went stale underneath the
+/// writer must still be refreshed. Neither cadence delays a check of the
+/// transcript under the append handle.
 const LOCK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The session file's exclusive-writer lock.
@@ -417,7 +418,7 @@ pub struct SessionManager {
     file_entries: Vec<Arc<FileEntry>>,
     /// Raw text of lines that failed to deserialize on load. Their presence
     /// refuses migration rewrites so the file is never erased mid-entry.
-    unparsed_raw_lines: Vec<String>,
+    unparsed_raw_lines: Vec<Arc<str>>,
     by_id: HashMap<String, Arc<FileEntry>>,
     /// Resident position of each id in `file_entries`, maintained in lockstep
     /// with `by_id` (`build_index` / `append_entry` / `new_session`). The
@@ -477,6 +478,12 @@ pub struct SessionManager {
     /// probe for "one projection per prompt": a prompt must not build the
     /// transcript twice when no compaction runs).
     projection_builds: AtomicU64,
+    /// Number of entries this manager has STREAMED out of a paged session's
+    /// skipped prefix (every `for_each_prefix_entry` / `find_prefix_entry`
+    /// call). Test/profiling probe: the tab title's first-user read must stop
+    /// at the first user entry instead of parsing the whole prefix, and a
+    /// named session must not scan it at all.
+    prefix_entries_visited: AtomicU64,
     /// PAGED mode (pir extension): the entries before the tail window stayed on
     /// disk and are NOT resident. See [`SessionManager::open_paged`].
     paged: Option<PagedWindow>,
@@ -533,6 +540,13 @@ mod impl_3;
 mod impl_4;
 mod impl_5;
 mod impl_6;
+// `#[doc(hidden)]` profiling probes for the append handle and the header-only
+// listing (both counted PER FILE, so the tests can pin "no reopen on the happy
+// path" and "one open per listed session").
+#[doc(hidden)]
+pub use impl_1::{reset_session_append_reopens, session_append_reopens};
+#[doc(hidden)]
+pub use impl_3::{reset_session_header_list_opens, session_header_list_opens};
 mod tree;
 mod writer_lock;
 #[allow(unused_imports)] // the row-facts struct feeds `walk_tree_rows`

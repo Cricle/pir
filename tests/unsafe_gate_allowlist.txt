@@ -61,4 +61,20 @@ crates/pir-tui/src/terminal/event_loop.rs 1 0 0  # libc::raise(SIGTSTP) for the 
 crates/pir-tui/src/terminal/lifecycle.rs 2 0 0  # sigaction termination latch (async-signal-safe atomic store) + restore of the captured previous disposition (L10)
 crates/pir-tui/src/theme/osc11.rs 5 0 0  # libc fcntl/poll/read on the process' own stdin
 
-# total: 36 file(s), 190 unsafe block(s), 8 unsafe fn, 5 unsafe impl/trait
+# --- 2026-12-31 ci-C review: two new reviewed platform boundaries ---
+# `process.rs` is the pir_node child-process supervisor: Win32 Job Object FFI
+# (CreateJobObjectW / SetInformationJobObject / AssignProcessToJobObject /
+# TerminateJobObject / CloseHandle) plus one libc SIGTERM kill on a child this
+# process spawned. Every block carries a SAFETY note; the two unsafe impls
+# assert the owned kernel handle's Send/Sync, which Win32 guarantees.
+crates/pir-js-runtime/src/pir_node/process.rs 7 0 2  # Win32 Job Object FFI for child-tree kill + Unix SIGTERM on a spawned child; Send/Sync for the owned handle
+# `clipboard_image.rs` probes Win32 clipboard formats (RegisterClipboardFormatW
+# + IsClipboardFormatAvailable): no handle ownership, no out-pointers; failure
+# is reported as "format unavailable".
+crates/pir-tui/src/clipboard_image.rs 2 0 0  # Win32 clipboard-format probe FFI (RegisterClipboardFormatW / IsClipboardFormatAvailable)
+# Concurrent TUI stream's live-turn memory probe: a test-only counting
+# `GlobalAlloc` that forwards every call to `System`. Same reviewed pattern as
+# the `pir-tui/src/alloc_trace.rs` entry, not a new FFI boundary.
+crates/pir-tui/src/terminal/live_turn_memory.rs 2 2 1  # test-only counting GlobalAlloc probe delegating to System
+
+# total: 39 file(s), 201 unsafe block(s), 10 unsafe fn, 8 unsafe impl/trait

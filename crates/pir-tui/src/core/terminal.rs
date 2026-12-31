@@ -41,7 +41,7 @@ impl Terminal {
             writer,
             direct_out: Mutex::new(make_sink()),
             program_status: Mutex::new(ProgramStatusNegotiation::default()),
-            write_log,
+            write_log: std::sync::Arc::new(write_log),
         }
     }
 
@@ -115,6 +115,20 @@ impl Terminal {
             Some(writer) => writer.enqueue(data.into_bytes()),
             None => self.write_direct(&data),
         }
+    }
+
+    /// Detached sink for text that must ride the SAME writer queue as frames
+    /// (OSC 52 clipboard writes): enqueues through `OutputWriter`, appends to
+    /// `PI_TUI_WRITE_LOG`, and participates in the queue's drop accounting.
+    /// `None` when the writer thread is unavailable; the caller then falls
+    /// back to its own stdout path.
+    pub(crate) fn clipboard_sink(&self) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
+        let writer = self.writer.clone()?;
+        let log = std::sync::Arc::clone(&self.write_log);
+        Some(std::sync::Arc::new(move |data: String| {
+            log.append(&data);
+            writer.enqueue(data.into_bytes());
+        }))
     }
 
     /// Synchronous direct-write path: write + flush on the calling thread,

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::extensions::ExtensionHandle;
 
-use super::remote::RemoteRuntime;
+use super::remote::{CatalogProvider, RemoteRuntime};
 use super::session::{BridgeConfig, HostCommands, PoolConfig, SessionBridge, SessionPool};
 
 pub const STATUS_KEY: &str = "pi-phone";
@@ -36,6 +36,52 @@ fn command_env_override(config: &mut PoolConfig, key: &str, value: &str) {
         return;
     }
     config.env.push((key.to_owned(), value.to_owned()));
+}
+
+/// Explicit `-e`/`--extension` specifications recovered from a parent argv.
+///
+/// The pool child is a separate `pir --mode rpc` invocation, so it does not
+/// inherit the parent's extension specs. clap accepts five spellings on the
+/// parent command line — `-e SPEC`, `-e=SPEC`, `-eSPEC`, `--extension SPEC`
+/// and `--extension=SPEC` — and every one of them must reach the child; a
+/// spelling this function did not recognise would silently drop a builtin
+/// (that is how the phone once lost `/mode`). `builtin:phone` is the bridge
+/// that belongs to this process and is never forwarded; the parent answers
+/// its session-listing command for pool children. Unrelated arguments
+/// (`rpc`, `--model`, ...) are ignored, and a spec given twice is forwarded
+/// twice, which clap resolves harmlessly.
+fn forwarded_extension_args(argv: &[std::ffi::OsString]) -> Vec<String> {
+    let mut forwarded = Vec::new();
+    let is_wanted = |spec: &str| !spec.trim().is_empty() && spec.trim() != "builtin:phone";
+    let mut index = 0;
+    while index < argv.len() {
+        let flag = argv[index].to_string_lossy().to_string();
+        let mut inline = None;
+        if (flag == "-e" || flag == "--extension") && index + 1 < argv.len() {
+            let spec = argv[index + 1].to_string_lossy().to_string();
+            index += 2;
+            if is_wanted(&spec) {
+                forwarded.push(flag);
+                forwarded.push(spec);
+            }
+            continue;
+        }
+        if let Some(spec) = flag.strip_prefix("--extension=") {
+            inline = Some(spec.to_string());
+        } else if let Some(spec) = flag.strip_prefix("-e=") {
+            inline = Some(spec.to_string());
+        } else if let Some(spec) = flag.strip_prefix("-e") {
+            // `-eSPEC` (clap takes the rest of the token as the value).
+            inline = Some(spec.to_string());
+        }
+        if let Some(spec) = inline {
+            if is_wanted(&spec) {
+                forwarded.push(flag);
+            }
+        }
+        index += 1;
+    }
+    forwarded
 }
 
 pub fn status_line(running: bool) -> String {
@@ -159,6 +205,17 @@ impl PhoneState {
             return Ok(pool);
         }
         let mut pool_config = PoolConfig::default();
+        // A pool child is a separate `pir --mode rpc` invocation, so it does
+        // not inherit the parent's explicit `-e` specs. Without forwarding
+        // them, a session created from the phone loses the TUI builtins
+        // (mode/plan/foreman/todo/subagent) and its command list has no
+        // `/mode` — the phone then "supports" a mode page for a session the
+        // plugin cannot control. Every clap spelling (`-e SPEC`, `-e=SPEC`,
+        // `-eSPEC`, `--extension SPEC`, `--extension=SPEC`) is recognised by
+        // `forwarded_extension_args`, which also drops the phone bridge
+        // itself, since that belongs to this process.
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        pool_config.args.extend(forwarded_extension_args(&argv));
         if let Ok(executable) = std::env::var("PI_PHONE_SESSION_POOL_EXECUTABLE") {
             if !executable.trim().is_empty() {
                 pool_config.executable = executable.into();
@@ -354,7 +411,17 @@ impl PhoneState {
                 .to_owned()
         })?;
         let (bridge, host_tx) = SessionBridge::start(BridgeConfig::default(), host);
-        let runtime = RemoteRuntime::spawn(config, bridge.clone());
+        // The remote link reads this cell on every connection attempt, so a
+        // reconnect advertises the pool sessions from the current catalog.
+        let published = Arc::clone(&self.host_published);
+        let catalog: CatalogProvider = Arc::new(move || {
+            published
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .catalog
+                .clone()
+        });
+        let runtime = RemoteRuntime::spawn(config, bridge.clone(), catalog);
         let text = runtime.status.status_text();
         *self.bridge.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(BridgeRuntime { bridge, host_tx });
@@ -440,5 +507,47 @@ fn spawn_status_publish(js: ExtensionHandle, text: String) {
         handle.spawn(async move {
             let _ = js.eval_json(&code).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::forwarded_extension_args;
+
+    fn argv(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn forwarded_extension_args_accepts_every_clap_spelling() {
+        // (argv, expected forwarded args). Unrelated tokens must not leak
+        // through; the phone bridge is always dropped (the parent answers its
+        // phone-only commands for child sessions).
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-e", "builtin:mode"], &["-e", "builtin:mode"]),
+            (
+                &["--extension", "builtin:mode"],
+                &["--extension", "builtin:mode"],
+            ),
+            (&["--extension=builtin:mode"], &["--extension=builtin:mode"]),
+            (&["-e=builtin:mode"], &["-e=builtin:mode"]),
+            (&["-ebuiltin:mode"], &["-ebuiltin:mode"]),
+            (&["-e", "builtin:phone"], &[]),
+            (
+                &["rpc", "-e", "builtin:mode", "--model", "m"],
+                &["-e", "builtin:mode"],
+            ),
+            (
+                &["--extension", "builtin:phone", "--extension=builtin:todo"],
+                &["--extension=builtin:todo"],
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = forwarded_extension_args(&argv(input));
+            let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(got, expected, "argv: {input:?}");
+        }
     }
 }

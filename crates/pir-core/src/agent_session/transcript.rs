@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(feature = "phone")]
+use crate::session_manager::projection::{
+    build_session_context_json_page, ContextJsonPage, PageEnd,
+};
+
 impl AgentSession {
     /// Snapshot of model/thinking/turn/token state.
     pub fn state(&self) -> SessionSnapshot {
@@ -319,6 +324,92 @@ impl AgentSession {
         }
     }
 
+    /// [`Self::transcript`] for the TUI attach replay: the RESIDENT window only,
+    /// without widening a paged manager.
+    ///
+    /// Widening here defeated the whole paged-open path: a 100 MB session was
+    /// fully loaded on attach and the "opened paged" notice/load-more cursor
+    /// (computed after the replay) disappeared. The replay is a rendering
+    /// view, not a whole-history reader; public/RPC reads keep using
+    /// [`Self::transcript`] and its widen contract.
+    pub async fn transcript_resident(&self) -> Vec<Message> {
+        match &self.session {
+            Some(session) => session.lock().await.build_session_messages(),
+            None => history_owned(self.history_snapshot()),
+        }
+    }
+
+    /// The text of the session's FIRST user message — the tab title's middle
+    /// precedence step — read WITHOUT widening a paged manager and WITHOUT
+    /// materializing the transcript.
+    ///
+    /// [`Self::transcript_resident`] cannot answer this for a paged attach: its
+    /// window starts mid-session, so its first user message is the first prompt
+    /// of the RESIDENT TAIL, not of the session (an audit P2: the tab was titled
+    /// from a middle-of-session prompt). Widening would defeat the paged open,
+    /// so the skipped prefix is STREAMED instead
+    /// ([`crate::session_manager::SessionManager::find_prefix_entry`], one
+    /// entry at a time, nothing retained, STOPPING at the first user entry),
+    /// and the first stored user text found there is the answer. Only when the
+    /// prefix holds no user text does the
+    /// read fall back to the resident branch path — the projection walk
+    /// [`Self::transcript_resident`] renders (leaf path, retention and
+    /// context-edit rules included) — so a non-paged session keeps exactly the
+    /// text the attach replay's first user message had.
+    ///
+    /// An ephemeral session (`--no-session`) has no file: its in-memory history
+    /// is read directly.
+    ///
+    /// The text rule is the tab title's: every text block joined
+    /// (`collect::<String>()`) and an all-whitespace result skipped, so an
+    /// empty first prompt falls through to the next user message.
+    pub async fn first_user_text(&self) -> Option<String> {
+        let Some(session) = self.session.as_ref() else {
+            return first_user_text_in_messages(&self.history_snapshot());
+        };
+        let manager = session.lock().await;
+        if manager.is_paged() {
+            // The prefix stream reads from the FILE START to the resident
+            // window, oldest first: the first user text it yields is the
+            // session's first prompt even though neither the entry nor the
+            // branch is resident. The walk STOPS at that entry: a session's
+            // first prompt sits near the file start, so parsing the rest of a
+            // 100 MB prefix answered nothing (audit: attach scanned it to the
+            // end). A scan error (an over-long line) degrades to the resident
+            // fallback instead of failing the attach.
+            let found = manager.find_prefix_entry(|entry| {
+                if let crate::session_manager::FileEntry::Message(inner) = &entry {
+                    if let Some(text) = stored_user_text(&inner.message) {
+                        return std::ops::ControlFlow::Break(text);
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if let Ok(Some(text)) = found {
+                return Some(text);
+            }
+        }
+        // Resident branch path, walked entry by entry: the same projection
+        // (leaf path + retention + context edits) the replay renders, without
+        // building the message aggregate.
+        let mut found: Option<String> = None;
+        manager.for_each_projection_entry(&mut |_entry, messages| {
+            if found.is_some() {
+                return;
+            }
+            found = match messages {
+                crate::session_manager::projection::EntryMessages::Stored(message) => {
+                    stored_user_text(message)
+                }
+                crate::session_manager::projection::EntryMessages::Rendered(messages) => {
+                    first_user_text_in_messages(messages)
+                }
+                crate::session_manager::projection::EntryMessages::Empty => None,
+            };
+        });
+        found
+    }
+
     /// [`Self::transcript`] serialized to upstream `AgentMessage` JSON.
     ///
     /// MEMORY SHAPE: a persisted session walks its retained entries and
@@ -365,11 +456,11 @@ impl AgentSession {
     /// the snapshot flag would hide earlier history entirely. Paged managers
     /// are widened exactly like every other whole-history reader (`total` and
     /// the tail MUST describe the same projection); an unpaged manager keeps
-    /// its resident fast path.
+    /// its resident fast path. `limit == 0` is the empty tail (the whole
+    /// projection is still counted).
     ///
     /// [`SNAPSHOT_MESSAGE_WINDOW`]: crate::plugins::builtin::phone::session::SNAPSHOT_MESSAGE_WINDOW
     pub async fn transcript_json_window(&self, limit: usize) -> (usize, Vec<JsonValue>) {
-        let limit = limit.max(1);
         match &self.session {
             Some(session) => {
                 // Mutated only by the `session`-gated widen below.
@@ -379,15 +470,12 @@ impl AgentSession {
                 if manager.is_paged() {
                     let _ = manager.widen_to_full();
                 }
-                let mut all = crate::session_manager::projection::build_session_context_json(
+                crate::session_manager::projection::build_session_context_json_tail(
                     manager.resident_entries(),
                     manager.leaf_id(),
                     !manager.is_paged(),
-                );
-                let total = all.len();
-                let start = total.saturating_sub(limit);
-                all.drain(..start);
-                (total, all)
+                    limit,
+                )
             }
             None => {
                 let history = self.history_snapshot();
@@ -397,6 +485,65 @@ impl AgentSession {
                     total,
                     history.iter().skip(start).map(message_json).collect(),
                 )
+            }
+        }
+    }
+
+    /// One `[start, end)` page of [`Self::transcript_json`] without
+    /// serializing the whole projection — what `load-earlier-messages` pages
+    /// into.
+    ///
+    /// `end` picks the anchor ([`PageEnd::Before`] for an explicit older end,
+    /// [`PageEnd::FromTail`] for a window relative to the newest message);
+    /// `limit` caps the page size. The returned indices and `total` are the
+    /// same absolute index space [`Self::transcript_json_window`] reports, and
+    /// `messages` is byte-identical to the matching `transcript_json()` slice.
+    ///
+    /// Paged managers are widened exactly like every other whole-history
+    /// reader (PIR-SDK-025); a FAILED widen serves the resident window with
+    /// the windowed walk (PIR-BIN-103). An ephemeral session slices the same
+    /// interval out of its history snapshot.
+    ///
+    /// [`PageEnd::Before`]: crate::session_manager::projection::PageEnd::Before
+    /// [`PageEnd::FromTail`]: crate::session_manager::projection::PageEnd::FromTail
+    #[cfg(feature = "phone")]
+    pub(crate) async fn transcript_json_page(&self, end: PageEnd, limit: usize) -> ContextJsonPage {
+        match &self.session {
+            Some(session) => {
+                // Mutated only by the `session`-gated widen below.
+                #[cfg_attr(not(feature = "session"), allow(unused_mut))]
+                let mut manager = session.lock().await;
+                #[cfg(feature = "session")]
+                if manager.is_paged() {
+                    let _ = manager.widen_to_full();
+                }
+                build_session_context_json_page(
+                    manager.resident_entries(),
+                    manager.leaf_id(),
+                    !manager.is_paged(),
+                    end,
+                    limit,
+                )
+            }
+            None => {
+                let history = self.history_snapshot();
+                let total = history.len();
+                let end = match end {
+                    PageEnd::Before(before) => before.min(total),
+                    PageEnd::FromTail(skip) => total.saturating_sub(skip),
+                };
+                let start = end.saturating_sub(limit.max(1));
+                ContextJsonPage {
+                    total,
+                    start,
+                    end,
+                    messages: history
+                        .iter()
+                        .skip(start)
+                        .take(end - start)
+                        .map(message_json)
+                        .collect(),
+                }
             }
         }
     }
@@ -492,19 +639,16 @@ impl AgentSession {
     /// Number of messages in the current transcript (upstream
     /// `get_state.messageCount`).
     ///
-    /// Uses the projection's per-entry METADATA (shared source entries +
-    /// contributed message counts) instead of [`Self::transcript_snapshot`]:
-    /// the count never needs the message bodies, so a transcript-sized
-    /// session is not materialized just to be measured.
+    /// Uses the manager's dedicated projection count instead of building the
+    /// per-entry metadata vector: the count never needs the message bodies,
+    /// and the metadata walk allocates (entry source + count) for every
+    /// resident entry — this is a catalog/poll hot path.
     pub async fn message_count(&self) -> usize {
         match &self.session {
-            Some(session) => session
-                .lock()
-                .await
-                .projection_entry_meta()
-                .iter()
-                .map(|entry| entry.message_count)
-                .sum(),
+            Some(session) => {
+                let session = session.lock().await;
+                session.projected_message_count_for_leaf(session.leaf_id())
+            }
             None => self.history_snapshot().len(),
         }
     }
@@ -605,6 +749,44 @@ fn last_assistant_text_in(messages: &[Message]) -> Option<String> {
     None
 }
 
+/// The first user text in a projected message list (ephemeral history, or one
+/// entry's rendered messages): every text block joined, all-whitespace entries
+/// skipped. The same rule the TUI attach replay applied to
+/// [`AgentSession::transcript_resident`]'s first user message, so the tab
+/// title cannot drift with the reader.
+fn first_user_text_in_messages(messages: &[Message]) -> Option<String> {
+    messages.iter().find_map(|message| match message {
+        Message::User(user) => text_blocks_text(&user.content),
+        _ => None,
+    })
+}
+
+/// The stored-message form of [`first_user_text_in_messages`]: only a stored
+/// `UserRole::User` record is a user prompt (a `role: "system"`/`"developer"`
+/// body rides in the same enum variant but projects as that role).
+fn stored_user_text(message: &crate::session_manager::StoredMessage) -> Option<String> {
+    let crate::session_manager::StoredMessage::User(user) = message else {
+        return None;
+    };
+    if !matches!(user.role, UserRole::User) {
+        return None;
+    }
+    text_blocks_text(&user.content)
+}
+
+/// Every text block of `content` joined (`collect::<String>()`), `None` when
+/// the joined text is empty or all whitespace.
+fn text_blocks_text(content: &[ContentBlock]) -> Option<String> {
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// One retained session entry as upstream `session.messages` records
 /// (`sessionEntryToContextMessages`): message records verbatim, custom
 /// messages and summaries in their own roles.
@@ -614,6 +796,13 @@ fn push_full_entry_messages(
     messages: &mut Vec<JsonValue>,
 ) {
     use crate::session_manager::{FileEntry, StoredMessage};
+    // A `replacement: null` edit omits the target from the projection. Apply
+    // that to EVERY entry kind before the match: the per-role writer below
+    // only knows message/custom shapes, so a compaction/branch-summary edit
+    // would otherwise keep a record the context and `message_count` dropped.
+    if edit.is_some_and(|edit| edit.replacement.is_none()) {
+        return;
+    }
     match entry {
         FileEntry::Message(inner) => {
             // Deviation: excluded `!!` records stay out of this view (see

@@ -52,37 +52,14 @@ pub const PANEL_SHORTCUT: &str = "ctrl+shift+n";
 /// in use are up/down, v, b, f, d, y, z, q, p) and is reachable with one hand,
 /// which a three-modifier chord is not.
 pub const TOGGLE_SHORTCUT: &str = "alt+m";
-/// Bus channel a panel/command decision is delivered on.
-///
-/// The approval queue lives inside `builtin:mode`; the plan panel is this
-/// plugin's. A one-message event keeps the decision semantics owned by the
-/// mode host (`decide_approval` + `apply_decision`) instead of reimplementing
-/// them here. Payload: `{id, approved, feedback?}`.
-pub const PLAN_DECISION_CHANNEL: &str = "plan_decision";
-/// Bus channel a step update is announced on, so the mode host can refresh the
-/// band's `x/y steps` cells without polling the sidecar.
-pub const PLAN_PROGRESS_CHANNEL: &str = "plan_progress";
-/// Bus channel the one-key toggle is delivered on.
-///
-/// The mode state belongs to `builtin:mode`; this plugin only knows the user
-/// pressed the toggle. Payload: `{}` — the mode host decides enter vs leave
-/// from its own current mode.
-pub const PLAN_TOGGLE_CHANNEL: &str = "plan_toggle";
-/// Bus channel asking the plan panel to open, so a submitted plan is
-/// reviewed immediately instead of waiting for `ctrl+shift+n`.
-///
-/// Payload: `{id, source}`. The mode host emits this right after a new plan
-/// approval is created; this plugin owns the panel and opens it (no-op
-/// without a UI or a transcript). Subscribers ignore ids they already show.
-pub const PLAN_PANEL_OPEN_CHANNEL: &str = "plan_panel_open";
-/// Bus channel an abandoned execution contract is cancelled on.
-///
-/// The contract lives in the mode host; abandoning it is that host's state
-/// change (it clears `active_contract`, journals `ContractCancelled`, and
-/// drops the phase). Payload: `{id, reason?}`. The plan plugin only knows the
-/// user asked; a host with no subscriber leaves the contract in place and the
-/// caller reports the failure.
-pub const PLAN_CANCEL_CHANNEL: &str = "plan_cancel";
+// The bus channels are declared by the mode host (`builtin::mode::channels`):
+// the host subscribes/emits them even in a `subagent`-only build, where the
+// `plan` plugin does not exist. Re-exported so the historical
+// `builtin::plan::PLAN_*` names keep resolving.
+pub use crate::plugins::builtin::mode::channels::{
+    PLAN_CANCEL_CHANNEL, PLAN_DECISION_CHANNEL, PLAN_PANEL_OPEN_CHANNEL, PLAN_PROGRESS_CHANNEL,
+    PLAN_TOGGLE_CHANNEL,
+};
 /// Prompt section this mode writes its contract into.
 pub const PLAN_SECTION: &str = "plan_mode";
 
@@ -94,6 +71,9 @@ pub const PLAN_PROMPT: &str = r#"<plan_mode>
 You are in PLAN mode. The user explicitly enabled this mode.
 
 Your job is to investigate and produce a concrete plan:
+- Start with a short brainstorm: state the goal and constraints, propose 2-3
+  concrete approaches with their trade-offs, and ask the user to choose when
+  the choice changes the plan. Do not silently pick one.
 - Do not edit files, run mutating shell commands, or otherwise change the
   workspace. Those tools are hidden and blocked in this mode.
 - Your model-facing tool surface is restricted to read-only tools and
@@ -108,7 +88,12 @@ Your job is to investigate and produce a concrete plan:
   unrelated changes. Order them in execution order.
 - When the plan is ready, call the `submit_plan` tool with the full plan text.
   `tasks` is REQUIRED: one short imperative subject per step, at least one
-  entry, no duplicate subjects. `verification` is REQUIRED and must be a
+  entry, no duplicate subjects; give each step its own `acceptance` check when
+  it has one, so the reviewer can confirm that step rather than only the
+  whole plan. Also pass `approach` (the chosen approach and the alternatives
+  it beat), `files` (`{path, change}` per file), and an optional `diff`
+  preview when you have one; the approver sees them, and none of it is applied
+  automatically. `verification` is REQUIRED and must be a
   non-empty array of exact shell commands runnable in this workspace (for
   example ["cargo test"]); prose is rejected because it cannot be checked. The
   approved plan completes only when one of those commands runs and succeeds.
@@ -117,8 +102,9 @@ Your job is to investigate and produce a concrete plan:
   cycle; a parser, grep, or source inspection alone is not enough.
   If no safe runtime command exists, say so in the plan and name the closest
   executable check. That sends it to the user for approval. If the user approves,
-  the session switches to normal mode and a follow-up message asks you to
-  implement the approved plan. If the user denies or asks for changes, revise
+  the session switches to normal mode (or foreman mode when they choose
+  approve & delegate) and a follow-up message asks you to implement or delegate
+  the approved plan. If the user denies or asks for changes, revise
   the plan and submit it again. Do not try to execute the plan before it is
   approved.
 - After the plan is approved and you are implementing it, call `plan_step`
@@ -409,13 +395,15 @@ impl AgentPlugin for PlanPlugin {
                 }
             })
         });
-        ctx.register_command(
+        ctx.register_command_full(
             COMMAND_NAME,
             Some(
                 "The plan of record: /plan status | /plan panel | /plan approve [id] | \
                  /plan deny [id] [feedback] | /plan clear. \
                  The plan lives next to the session in <session>.plan.json.",
             ),
+            Some("[status|panel|approve|deny|clear|enter|exit]"),
+            false,
             Some(CommandBackend::Rust(handler)),
         );
         // `ctrl+shift+n` opens the plan panel, the same surface as
@@ -506,7 +494,28 @@ async fn handle_plan_command(plugin: &PlanPlugin, args: &str) -> CommandOutcome 
     let subcommand = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
     match subcommand {
-        "" | "status" => match plan {
+        "" | "enter" | "exit" => {
+            // `/plan` is the natural toggle: bare `/plan` flips the mode,
+            // `enter`/`exit` state the direction explicitly. `/plan status`
+            // remains the reader.
+            let target = match subcommand {
+                "enter" => Some("plan"),
+                "exit" => Some("normal"),
+                _ => None,
+            };
+            match set_plan_mode(Some(plugin), target) {
+                CommandOutcome { ok: true, .. } => CommandOutcome {
+                    ok: true,
+                    error: Some(match target {
+                        Some("plan") => "Entering plan mode.".to_owned(),
+                        Some("normal") => "Leaving plan mode.".to_owned(),
+                        _ => "Toggled plan mode. /plan status reads the plan of record.".to_owned(),
+                    }),
+                },
+                outcome => outcome,
+            }
+        }
+        "status" => match plan {
             None => CommandOutcome {
                 ok: true,
                 error: Some(format!(
@@ -603,6 +612,19 @@ async fn handle_plan_command(plugin: &PlanPlugin, args: &str) -> CommandOutcome 
                 return CommandOutcome {
                     ok: false,
                     error: Some("No approval id: submit a plan first.".to_owned()),
+                };
+            }
+            // Only the plan of record is decidable. An older pending record
+            // stays in the journal for audit, but approving it would install
+            // its stale contract over the newer plan.
+            if plan.approval.as_deref() != Some(id.as_str()) {
+                return CommandOutcome {
+                    ok: false,
+                    error: Some(format!(
+                        "Plan approval {id} is no longer the plan of record (current: {}). \
+                         Run /plan status or decide it in /approvals.",
+                        plan.approval.as_deref().unwrap_or("none")
+                    )),
                 };
             }
             // The decision must name a plan record that is actually pending.
@@ -809,19 +831,24 @@ fn plan_state(
             })
         })
     });
-    let decision = approval
-        .and_then(|id| {
-            state
-                .as_ref()
-                .and_then(|state| crate::plugins::builtin::mode::plan_decision_in(state, id))
-        })
-        .filter(|decision| *decision != "expired");
+    let decision = approval.and_then(|id| {
+        state
+            .as_ref()
+            .and_then(|state| crate::plugins::builtin::mode::plan_decision_in(state, id))
+    });
     (awaiting, decision)
 }
 
 /// `alt+m` toggles plan mode by publishing on the bus; `builtin:mode` owns the
 /// actual switch (it is the only component that owns the session mode).
 fn toggle_plan_mode(plugin: Option<&PlanPlugin>) -> CommandOutcome {
+    set_plan_mode(plugin, None)
+}
+
+/// Ask the mode host to enter (`Some("plan")`), leave (`Some("normal")`) or
+/// toggle (`None`) plan mode. One bus message keeps the decision in the host
+/// that owns the mode state.
+fn set_plan_mode(plugin: Option<&PlanPlugin>, target: Option<&str>) -> CommandOutcome {
     let Some(plugin) = plugin else {
         return CommandOutcome {
             ok: false,
@@ -831,7 +858,11 @@ fn toggle_plan_mode(plugin: Option<&PlanPlugin>) -> CommandOutcome {
     match plugin.context() {
         Some(context) if context.events_arc().is_some() => {
             if let Some(events) = context.events_arc() {
-                events.emit(PLAN_TOGGLE_CHANNEL, serde_json::json!({}));
+                let payload = match target {
+                    Some(target) => serde_json::json!({ "target": target }),
+                    None => serde_json::json!({}),
+                };
+                events.emit(PLAN_TOGGLE_CHANNEL, payload);
             }
             CommandOutcome {
                 ok: true,
@@ -1117,6 +1148,19 @@ impl PlanPanel {
                 lines.push(format!("  {line}"));
             }
         }
+        if let Some(approach) = plan
+            .approach
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            lines.push(String::new());
+            lines.push(clip("Approach:", width));
+            for line in pir_builtin_mode::panel::wrap_display(approach, width.saturating_sub(2), 60)
+            {
+                lines.push(format!("  {line}"));
+            }
+        }
         lines.push(String::new());
         if plan.tasks.is_empty() {
             lines.push(clip(
@@ -1136,6 +1180,26 @@ impl PlanPanel {
                     &format!("  {mark} {}. {}", task.id, task.subject),
                     width,
                 ));
+                if let Some(acceptance) = task
+                    .acceptance
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    lines.push(clip(&format!("      ↳ {acceptance}"), width));
+                }
+            }
+        }
+        if !plan.files.is_empty() {
+            lines.push(String::new());
+            lines.push(clip("Files:", width));
+            for file in &plan.files {
+                let change = file.change.trim();
+                if change.is_empty() {
+                    lines.push(clip(&format!("  {}", file.path), width));
+                } else {
+                    lines.push(clip(&format!("  {} — {}", file.path, change), width));
+                }
             }
         }
         if !plan.verification.is_empty() {
@@ -1145,12 +1209,24 @@ impl PlanPanel {
                 lines.push(clip(&format!("  $ {command}"), width));
             }
         }
+        if let Some(diff) = plan
+            .diff
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            lines.push(String::new());
+            lines.push(clip("Diff (preview only):", width));
+            for line in pir_builtin_mode::panel::wrap_display(diff, width.saturating_sub(2), 400) {
+                lines.push(format!("  {line}"));
+            }
+        }
         lines.push(String::new());
         // The last row is the key hint; the host's truncation keeps it even
         // when the body overflows, and the panel never scrolls it away.
         lines.push(clip(
             if awaiting {
-                "↑/↓ PgUp/PgDn scroll · a approve · d deny · r request changes · Esc closes"
+                "↑/↓ PgUp/PgDn scroll · a approve · w approve+delegate · d deny · r request changes · Esc closes"
             } else {
                 "↑/↓ PgUp/PgDn scroll · /plan status prints it · Esc closes"
             },
@@ -1183,6 +1259,12 @@ impl PlanPanel {
     /// confirm it: a host without the mode plugin (or with a subscriber that
     /// refused a non-plan id) must not look like a successful approval.
     fn decide(&self, approved: bool) -> bool {
+        self.decide_with(approved, false)
+    }
+
+    /// `w`: approve and hand execution to the foreman (delegate the plan's
+    /// tasks to workers instead of implementing them in this session).
+    fn decide_with(&self, approved: bool, delegate: bool) -> bool {
         let Some(id) = self.approval_id() else {
             return false;
         };
@@ -1197,7 +1279,12 @@ impl PlanPanel {
         };
         events.emit(
             PLAN_DECISION_CHANNEL,
-            serde_json::json!({ "id": id, "approved": approved, "feedback": JsonValue::Null }),
+            serde_json::json!({
+                "id": id,
+                "approved": approved,
+                "feedback": JsonValue::Null,
+                "delegate": delegate,
+            }),
         );
         let applied = plan_state(self.session_path.as_deref(), Some(&id)).1
             == Some(if approved { "approved" } else { "denied" });
@@ -1309,6 +1396,14 @@ impl OverlayComponent for PlanPanel {
             }
             "a" | "A" => {
                 let decided = self.awaiting() && self.decide(true);
+                if decided {
+                    self.close();
+                }
+            }
+            // Approve & delegate: install the same contract, then run the
+            // execution in foreman mode so the plan's tasks go to workers.
+            "w" | "W" => {
+                let decided = self.awaiting() && self.decide_with(true, true);
                 if decided {
                     self.close();
                 }

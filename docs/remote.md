@@ -101,7 +101,6 @@ Out-of-range or malformed values keep the default rather than failing open.
 |---|---|---|
 | `PIR_ALLOW_REMOTE_AGENT` | **on** | Whether a remote client may send a prompt at all. Set to `false` to refuse prompt execution |
 | `PIR_ALLOW_REMOTE_BASH` | off | When off, the bash tool is excluded from every session's registry, so a remote prompt can never run a shell command |
-| `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | off | Gates parallel side-effecting tool calls |
 
 Each accepts exactly `true` or `1`; anything else (including `yes`, `on`, `2`)
 leaves the value off — except that `PIR_ALLOW_REMOTE_AGENT`'s unset default is
@@ -139,7 +138,7 @@ by `--no-context-files`, not by trust.
 - Remote `write` / `edit` are atomic.
 - An out-of-loop bash command arms `ShellTreeKill` so a killed command cannot
   leave orphaned children.
-- `tools.commandTimeoutMs` (unset/`0` = no default timeout, matching upstream)
+- `tools.commandTimeoutMs` (unset = 120 s default; `0` = no default timeout)
   kills the process tree once set.
 
 ### Credentials
@@ -152,7 +151,12 @@ and never logged; `pir auth print-api-key` is the only command that prints one.
 
 ### Subagents and the process executor
 
-`router=process` runs each task as a child `pir` process. The parent's
+`router=process` runs each task as a child `pir rpc` process (JSON Lines on
+stdin/stdout). The first line is the `prompt` request; the parent keeps stdin
+open and writes `steer`/`follow_up` requests for `send_to_agent`, so a process
+worker is as addressable as an inline one. The reverse direction uses marked
+stderr lines (`PIR_SUBAGENT_REPORT …`): the child's `send_to_parent` writes
+them and the parent forwards each to its own session. The parent's
 provider-scoped credential is passed through `PIR_SUBAGENT_API_KEY` — an
 environment variable, never an argv secret. `PIR_SUBAGENT_DEPTH` carries the
 nesting depth so the global cap stays effective across the process boundary.

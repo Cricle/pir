@@ -31,6 +31,10 @@ missing_const_for_thread_local = "allow"
 # Unicode-aware token estimators. This crate depends on NO other workspace
 # member, which is what keeps it extractable.
 pir-ai-types = { workspace = true }
+# The engine-free compaction policy (algorithms, chunk splitter, prompts,
+# summarization engine, evidence block). Re-exported at the historical
+# `crate::compaction::…` paths below; see `src/compaction/mod.rs`.
+pir-compaction = { workspace = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

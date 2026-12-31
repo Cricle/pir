@@ -31,6 +31,21 @@ pub(crate) fn request_autocomplete(app: &App, force: bool, explicit_tab: bool) {
         .suggestions(&state.lines, state.cursor_line, state.cursor_col, force)
         .filter(|suggestions| !suggestions.items.is_empty());
     let Some(suggestions) = suggestions else {
+        // Argument completions may come from a dynamic provider (native
+        // `CompletionService` or JS `getArgumentCompletions`) with no static
+        // candidates at all — `/mode ` is the canonical case. Give the async
+        // surface a chance even when the static provider returned nothing;
+        // the reply opens the popup later through `apply_extension_completions`.
+        let slash_argument = {
+            let state = app.editor.state_snapshot();
+            state.lines.get(state.cursor_line).is_some_and(|line| {
+                let before: String = line.chars().take(state.cursor_col).collect();
+                before.starts_with('/') && before.contains(' ')
+            })
+        };
+        if slash_argument {
+            request_extension_completions(app);
+        }
         // Empty results cancel an open popup (upstream `editor.ts:2387-2391`).
         *app.autocomplete
             .lock()
@@ -448,75 +463,51 @@ pub(crate) fn handle_command(
     if !args.is_empty() && crate::slash::exact_match_only(name) {
         return SlashCommandOutcome::SubmitAsPrompt;
     }
+    // `/keys [list|check|<id>]` inspects the live keymap. It is handled here
+    // (before the builtin-action and plugin routing) because it is a debug
+    // surface over `app.keybindings`, not an action with side effects; the
+    // rendering itself is pure and lives in `crate::slash` so it is testable
+    // without a terminal.
+    if name == "keys" {
+        use crate::slash::{keys_argument, keys_id_text, keys_text_with_ids, KeysArgument};
+        let (kind, text) = match keys_argument(args) {
+            KeysArgument::List => {
+                // Plugin ids live only in the resolved snapshot; the side map
+                // carries them in host registration order.
+                let plugin_ids: Vec<String> = app
+                    .plugin_shortcuts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.id.clone())
+                    .collect();
+                (
+                    crate::app::NoticeKind::Status,
+                    keys_text_with_ids(&app.keybindings, &plugin_ids),
+                )
+            }
+            KeysArgument::Check => {
+                let plugin_diagnostics = app
+                    .plugin_shortcuts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .diagnostics
+                    .clone();
+                (
+                    crate::app::NoticeKind::Status,
+                    crate::slash::keys_check_text_with(&app.keybindings, &plugin_diagnostics),
+                )
+            }
+            KeysArgument::Id(id) => match keys_id_text(&app.keybindings, &id) {
+                Ok(text) => (crate::app::NoticeKind::Status, text),
+                Err(text) => (crate::app::NoticeKind::Warning, text),
+            },
+        };
+        entries.push(ChatEntry::Notice { kind, text });
+        return SlashCommandOutcome::Handled;
+    }
     let Some(action) = crate::slash::builtin_action(name) else {
-        // `image` is a pir-only extension of the built-in set: a local image
-        // preview. It honors `terminal.showImages` / `terminal.imageWidthCells`
-        // (upstream feeds both into every image render through
-        // `getShowImages()` / `getImageWidthCells()`); without the
-        // `image-protocol` feature the row is the upstream text fallback
-        // instead of halfblocks.
-        if name == "image" {
-            // No argument: preview the image the composer currently carries a
-            // chip for. That is the reading half of the paste flow — the user
-            // dropped an image in and wants to check it before sending — so an
-            // empty composer falls back to the usage line.
-            let args = if args.is_empty() {
-                match app.editor.latest_image_path() {
-                    Some(path) => path,
-                    None => {
-                        entries.push(ChatEntry::Notice {
-                            kind: crate::app::NoticeKind::Warning,
-                            text: "Usage: /image <path> (or paste an image first)".to_string(),
-                        });
-                        return SlashCommandOutcome::Handled;
-                    }
-                }
-            } else {
-                args.to_owned()
-            };
-            let terminal_settings = app
-                .configured
-                .as_ref()
-                .and_then(|configured| configured.settings.terminal.as_ref())
-                .cloned();
-            let image_settings =
-                crate::image_preview::ImageSettings::from_terminal(terminal_settings.as_ref());
-            // Resolve a relative argument against the active session cwd;
-            // absolute paths pass through unchanged.
-            let image_path = crate::image_preview::resolve_image_path(
-                std::path::Path::new(&args),
-                &app.image_cwd(),
-            );
-            // Read/decode/base64 on a helper thread: a 32 MiB camera image
-            // took long enough to freeze input on the UI thread.
-            let event_tx = app
-                .event_tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let thread_path = image_path.clone();
-            let _ = std::thread::Builder::new()
-                .name("pir-image-preview".to_owned())
-                .spawn(move || {
-                    let result = crate::image_preview::render_image_with_terminal(
-                        &thread_path,
-                        IMAGE_PREVIEW_MAX_ROWS,
-                        image_settings,
-                        terminal_settings.as_ref(),
-                    );
-                    if let Some(event_tx) = event_tx {
-                        let _ = event_tx.send(WorkerEvent::ImagePreview {
-                            path: thread_path,
-                            result,
-                        });
-                    }
-                });
-            entries.push(ChatEntry::Notice {
-                kind: crate::app::NoticeKind::Status,
-                text: format!("/image: rendering {}…", image_path.display()),
-            });
-            return SlashCommandOutcome::Handled;
-        }
         // Plugin-registered slash command. Two registries are consulted:
         // - NATIVE commands (Rust backend in the session's `PluginHost`:
         //   `/todos`, `/phone-start`, ...) run on the worker through
@@ -715,11 +706,77 @@ pub(crate) fn handle_command(
                 }
             }
         }
-        // `/clear` (upstream `handleClearCommand`) and `/new` are the same
-        // session switch: both call `runtimeHost.newSession()`. One arm keeps
-        // them on one code path (`slash::action_starts_new_session` is the
-        // unit-tested routing predicate).
-        crate::slash::SlashAction::New | crate::slash::SlashAction::Clear => {
+        // `/image [path]` — pir-only local image preview. It honors
+        // `terminal.showImages` / `terminal.imageWidthCells` (upstream feeds
+        // both into every image render through `getShowImages()` /
+        // `getImageWidthCells()`); without the `image-protocol` feature the
+        // row is the upstream text fallback instead of halfblocks.
+        crate::slash::SlashAction::Image => {
+            // No argument: preview the image the composer currently carries a
+            // chip for. That is the reading half of the paste flow — the user
+            // dropped an image in and wants to check it before sending — so an
+            // empty composer falls back to the usage line.
+            let args = if args.is_empty() {
+                match app.editor.latest_image_path() {
+                    Some(path) => path,
+                    None => {
+                        entries.push(ChatEntry::Notice {
+                            kind: crate::app::NoticeKind::Warning,
+                            text: "Usage: /image <path> (or paste an image first)".to_string(),
+                        });
+                        return SlashCommandOutcome::Handled;
+                    }
+                }
+            } else {
+                args.to_owned()
+            };
+            let terminal_settings = app
+                .configured
+                .as_ref()
+                .and_then(|configured| configured.settings.terminal.as_ref())
+                .cloned();
+            let image_settings =
+                crate::image_preview::ImageSettings::from_terminal(terminal_settings.as_ref());
+            // Resolve a relative argument against the active session cwd;
+            // absolute paths pass through unchanged.
+            let image_path = crate::image_preview::resolve_image_path(
+                std::path::Path::new(&args),
+                &app.image_cwd(),
+            );
+            // Read/decode/base64 on a helper thread: a 32 MiB camera image
+            // took long enough to freeze input on the UI thread.
+            let event_tx = app
+                .event_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let thread_path = image_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("pir-image-preview".to_owned())
+                .spawn(move || {
+                    let result = crate::image_preview::render_image_with_terminal(
+                        &thread_path,
+                        IMAGE_PREVIEW_MAX_ROWS,
+                        image_settings,
+                        terminal_settings.as_ref(),
+                    );
+                    if let Some(event_tx) = event_tx {
+                        let _ = event_tx.send(WorkerEvent::ImagePreview {
+                            path: thread_path,
+                            result,
+                        });
+                    }
+                });
+            entries.push(ChatEntry::Notice {
+                kind: crate::app::NoticeKind::Status,
+                text: format!("/image: rendering {}…", image_path.display()),
+            });
+            return SlashCommandOutcome::Handled;
+        }
+        // `/new` starts the same session switch as the `app.session.new`
+        // keybinding; `/clear` is a hidden alias that routes here too
+        // (`slash::HIDDEN_ALIASES`).
+        crate::slash::SlashAction::New => {
             start_new_session(app, entries, worker);
         }
         crate::slash::SlashAction::Compact => {
@@ -815,7 +872,8 @@ pub(crate) fn handle_command(
             }
         }
         crate::slash::SlashAction::Session => {
-            // Session info and stats; the report arrives as a worker event.
+            // Hidden `/session` info view (the `/sessions` picker is the
+            // menu-visible surface); the report arrives as a worker event.
             worker.session_info();
         }
         crate::slash::SlashAction::Sessions => {
@@ -1341,44 +1399,31 @@ pub(crate) fn handle_command(
                 ("Other", other),
             ];
             {
-                let shortcuts = app
-                    .extension_shortcuts
+                // Render ONLY the resolved plugin bindings: the raw JS
+                // `registerShortcut` cache is a second registry that cannot
+                // reflect a `[]` disable, a user rebind, a reserved-chord
+                // rejection or a shadowing conflict. `plugin_shortcuts.bindings`
+                // is the host's accepted set and `keybindings.key_text_for`
+                // applies the user layer.
+                let plugin_bindings = app
+                    .plugin_shortcuts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .bindings
                     .clone();
-                let mut rows: Vec<(String, String)> = shortcuts
-                    .iter()
-                    .map(|shortcut| {
-                        (
-                            shortcut.key.clone(),
-                            shortcut
-                                .description
-                                .clone()
-                                .unwrap_or_else(|| shortcut.source_info.path.clone()),
-                        )
-                    })
-                    .collect();
-                // Rust-backed builtin bindings (`ctrl+shift+a` subagents,
-                // `ctrl+shift+t` todo dock) are not JS registrations, but they
-                // are user-facing shortcuts and belong in the same list.
-                for shortcut in app
-                    .native_shortcuts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .iter()
-                {
-                    if !rows
-                        .iter()
-                        .any(|(key, _)| key.eq_ignore_ascii_case(&shortcut.key))
-                    {
-                        rows.push((
-                            shortcut.key.clone(),
-                            shortcut
-                                .description
-                                .clone()
-                                .unwrap_or_else(|| "Plugin shortcut".to_owned()),
-                        ));
+                let mut rows: Vec<(String, String)> = Vec::new();
+                for shortcut in &plugin_bindings {
+                    let key = app.keybindings.key_text_for(&shortcut.id);
+                    if key.is_empty() {
+                        continue;
                     }
+                    rows.push((
+                        key,
+                        shortcut
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| "Plugin shortcut".to_owned()),
+                    ));
                 }
                 if !rows.is_empty() {
                     sections.push(("Extensions", rows));

@@ -340,21 +340,7 @@ pub(super) async fn run(
         // opening user message both fixes that and gives every task a truthful
         // starting record.
         let objective = objective.as_deref().unwrap_or_default();
-        session_manager.append_message(pir::ai::types::Message::User(
-            pir::ai::types::UserMessage {
-                role: pir::ai::types::UserRole::User,
-                content: vec![pir::ai::types::ContentBlock::Text(
-                    pir::ai::types::TextContent {
-                        text: objective.to_owned(),
-                        text_signature: None,
-                    },
-                )],
-                tools_added: None,
-                tools_removed: None,
-                timestamp: 1,
-                sections: None,
-            },
-        ))?;
+        session_manager.append_message(objective_message(objective))?;
         session_manager.append_custom_entry(
             TASK_HOST_ENTRY,
             Some(serde_json::json!({ "objective": objective })),
@@ -695,6 +681,28 @@ struct ResumeTranscript {
     from_per_task_pointer: bool,
 }
 
+/// The transcript's opening user turn (the task objective).
+///
+/// The timestamp is the real wall clock: the first version used `1`, which put
+/// every task objective at 1970-01-01 in exports and in any timestamp-sorted
+/// view — a fabricated time, not merely an imprecise one. Nothing needs the
+/// objective to sort first: it is the first entry in the file.
+fn objective_message(objective: &str) -> pir::ai::types::Message {
+    pir::ai::types::Message::User(pir::ai::types::UserMessage {
+        role: pir::ai::types::UserRole::User,
+        content: vec![pir::ai::types::ContentBlock::Text(
+            pir::ai::types::TextContent {
+                text: objective.to_owned(),
+                text_signature: None,
+            },
+        )],
+        tools_added: None,
+        tools_removed: None,
+        timestamp: pir::ai::types::util::now_ms(),
+        sections: None,
+    })
+}
+
 /// The task id a transcript records, if any. Transcripts written before the
 /// per-task association existed carry a `task_host` entry with no `taskId`.
 fn transcript_task_id(manager: &SessionManager) -> Option<i64> {
@@ -825,5 +833,36 @@ fn record_task_association(session_path: &Path, store: &Path, objective: &str, i
         Err(error) => {
             pir::ext_diag!("[task] transcript association open failed: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P3: the objective turn carried `timestamp: 1` and every export showed
+    /// the task's opening message at 1970-01-01. The stamp must be the wall
+    /// clock at write time, and it must never be the old placeholder.
+    #[test]
+    fn the_objective_turn_is_stamped_with_the_wall_clock_not_1970() {
+        let before = pir::ai::types::util::now_ms();
+        let message = objective_message("audit the bash tools");
+        let after = pir::ai::types::util::now_ms();
+        let pir::ai::types::Message::User(user) = message else {
+            panic!("objective_message must build a user message");
+        };
+        assert!(
+            (before..=after).contains(&user.timestamp),
+            "timestamp {} is outside the [{before}, {after}] window",
+            user.timestamp
+        );
+        assert_ne!(user.timestamp, 1, "the 1970 placeholder came back");
+        // 2020-09-13: catches a future coarse/dry-run clock, while staying far
+        // below any plausible real time.
+        assert!(
+            user.timestamp > 1_600_000_000_000,
+            "{} is not a real time",
+            user.timestamp
+        );
     }
 }

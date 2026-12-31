@@ -651,12 +651,16 @@ pub(crate) fn transform_markdown(
         message_id: message_id.map(str::to_owned),
         timestamp: timestamp.map(str::to_owned),
     };
-    let defs = app
-        .renderer_defs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let js_registered = renderer_registered(&defs, RendererKind::Markdown, "");
+    // Check registration under the lock, then drop the guard before running
+    // any renderer: the defs `Value` (renderer sources included) is no longer
+    // deep-cloned on every markdown transform/turn.
+    let js_registered = {
+        let defs = app
+            .renderer_defs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        renderer_registered(&defs, RendererKind::Markdown, "")
+    };
     let native = native_renderer_service(app);
     let native_count = native
         .as_ref()
@@ -703,6 +707,25 @@ pub(crate) fn transform_markdown(
     (text, error)
 }
 
+/// Whether a finished assistant message needs the markdown-transform pass: a
+/// JS markdown renderer or a native markdown transformer is registered. The
+/// event loop uses this to decide whether the worker's shared
+/// `AssistantDone` message must be cloned for in-place rewriting; the common
+/// no-transformer build stores the shared `Arc` directly.
+pub(crate) fn assistant_markdown_transform_needed(app: &App) -> bool {
+    let js_registered = {
+        let defs = app
+            .renderer_defs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        renderer_registered(&defs, RendererKind::Markdown, "")
+    };
+    js_registered
+        || native_renderer_service(app)
+            .as_ref()
+            .is_some_and(|service| service.markdown_transformer_count() > 0)
+}
+
 /// Transform the text blocks of a finished assistant message; transformer
 /// failures surface as transcript notices (P2-10).
 pub(crate) fn transform_assistant_markdown(
@@ -710,15 +733,7 @@ pub(crate) fn transform_assistant_markdown(
     message: &mut pir_core::ai::types::AssistantMessage,
     entries: &mut Vec<ChatEntry>,
 ) {
-    let defs = app
-        .renderer_defs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let native_available = native_renderer_service(app)
-        .as_ref()
-        .is_some_and(|service| service.markdown_transformer_count() > 0);
-    if !renderer_registered(&defs, RendererKind::Markdown, "") && !native_available {
+    if !assistant_markdown_transform_needed(app) {
         return;
     }
     for block in &mut message.content {
@@ -733,6 +748,158 @@ pub(crate) fn transform_assistant_markdown(
             }
             text_block.text = transformed;
         }
+    }
+}
+
+/// Per-call partial tool-render throttle.
+///
+/// A partial `ToolUpdate` is a STREAM snapshot: with a registered JS tool
+/// renderer every one of them used to deep-copy the payload and run
+/// `invoke_renderer_sync` (a mailbox spin plus up to the 2 s callback
+/// deadline) synchronously on the TUI thread. The throttle keeps at most one
+/// pending payload per call and lets a render through only when the call has
+/// not rendered within [`TOOL_PARTIAL_RENDER_WINDOW`] (or the caller forces
+/// one). Every transition carries the caller's `now`, so the state machine is
+/// testable without sleeping on a wall clock; [`Self::note_rendered`] records
+/// when a renderer call RETURNED, so the window measures render-to-render and
+/// a slow renderer is never fired twice back to back.
+#[doc(hidden)]
+pub struct ToolRenderThrottle<T> {
+    /// Minimum spacing between two renders of the same call.
+    window: Duration,
+    /// `call_id` → its slot. A slot lives from the call's first partial until
+    /// the call's final update ([`Self::remove`]).
+    calls: std::collections::HashMap<String, ToolRenderThrottleSlot<T>>,
+}
+
+struct ToolRenderThrottleSlot<T> {
+    /// When the call's last render RETURNED; `None` until one ran (the first
+    /// streamed snapshot always renders immediately).
+    last_render_done: Option<Instant>,
+    /// The newest payload that lost the race against the window.
+    pending: Option<T>,
+}
+
+impl<T> ToolRenderThrottle<T> {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            calls: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Offer one partial payload.
+    ///
+    /// Returns `Some(payload)` when the caller must render it NOW — the
+    /// call's first payload, one whose window elapsed, or `force` — and
+    /// `None` when the payload was parked as the pending one (replacing any
+    /// older parked payload: only the newest snapshot matters). A returned
+    /// payload also clears the parked one: it is at least as fresh.
+    pub fn submit(&mut self, call_id: &str, payload: T, now: Instant, force: bool) -> Option<T> {
+        match self.calls.get_mut(call_id) {
+            Some(slot) => {
+                let due = slot
+                    .last_render_done
+                    .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+                if force || due {
+                    slot.pending = None;
+                    Some(payload)
+                } else {
+                    slot.pending = Some(payload);
+                    None
+                }
+            }
+            None => {
+                self.calls.insert(
+                    call_id.to_string(),
+                    ToolRenderThrottleSlot {
+                        last_render_done: None,
+                        pending: None,
+                    },
+                );
+                Some(payload)
+            }
+        }
+    }
+
+    /// Every parked payload whose window closed at `now` (map order). The
+    /// caller installs each one (re-checking its digest) and then records the
+    /// result through [`Self::note_rendered`].
+    pub fn take_due(&mut self, now: Instant) -> Vec<(String, T)> {
+        self.take_due_limited(now, usize::MAX)
+    }
+
+    /// At most `max` parked payloads whose window closed at `now`.
+    ///
+    /// Same semantics as [`Self::take_due`] (the window gate, the payload is
+    /// removed from its slot), but a flush that installs each payload through
+    /// a renderer call (up to the 2 s callback deadline) MUST NOT pull every
+    /// due call at once: up to 8 concurrent calls would freeze the TUI thread
+    /// for ~16 s. The slots left behind stay `pending` with their old
+    /// `last_render_done`, so they are still due — [`Self::next_due_in`]
+    /// returns `Some(Duration::ZERO)` for them and the next loop iteration
+    /// flushes again immediately.
+    pub fn take_due_limited(&mut self, now: Instant, max: usize) -> Vec<(String, T)> {
+        let mut due = Vec::new();
+        if max == 0 {
+            return due;
+        }
+        let window = self.window;
+        for (call_id, slot) in &mut self.calls {
+            if due.len() >= max {
+                break;
+            }
+            if slot.pending.is_none() {
+                continue;
+            }
+            let ready = slot
+                .last_render_done
+                .is_none_or(|last| now.saturating_duration_since(last) >= window);
+            if ready {
+                if let Some(payload) = slot.pending.take() {
+                    due.push((call_id.clone(), payload));
+                }
+            }
+        }
+        due
+    }
+
+    /// Record that a render for `call_id` returned at `now` (called after the
+    /// renderer's lines were installed — or proven identical — so the next
+    /// window opens from the render's completion).
+    pub fn note_rendered(&mut self, call_id: &str, now: Instant) {
+        if let Some(slot) = self.calls.get_mut(call_id) {
+            slot.last_render_done = Some(now);
+        }
+    }
+
+    /// Drop the call's slot (its final update was installed, or its block is
+    /// gone): no parked partial may survive into the settled block.
+    pub fn remove(&mut self, call_id: &str) {
+        self.calls.remove(call_id);
+    }
+
+    /// Drop every slot (aborted turn, transcript reset).
+    pub fn clear(&mut self) {
+        self.calls.clear();
+    }
+
+    /// How long until the earliest parked payload is due (`None` when nothing
+    /// is parked). The event loop folds this into its wait deadline instead
+    /// of waking at the frame cadence just to drain the throttle.
+    pub fn next_due_in(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for slot in self.calls.values() {
+            if slot.pending.is_none() {
+                continue;
+            }
+            let remaining = slot.last_render_done.map_or(Duration::ZERO, |last| {
+                self.window
+                    .saturating_sub(now.saturating_duration_since(last))
+            });
+            earliest = Some(earliest.map_or(remaining, |current| current.min(remaining)));
+        }
+        earliest
     }
 }
 
@@ -798,16 +965,40 @@ pub(crate) fn tool_render_digest(app: &App, input: ToolRenderDigest<'_>) -> u64 
 /// `serde_json::to_writer`: a deeply nested MCP result/argument must not
 /// recurse through the serializer (and its per-level generic frames) on the
 /// render path.
-fn hash_json_into(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
+///
+/// `pub(crate)` for the worker bridge's rendered-vs-persisted tool-result
+/// signature (the same no-serialization walk).
+pub(crate) fn hash_json_into(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
     hash_json_at(value, hasher, 0);
 }
 
 fn hash_json_at(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher, depth: usize) {
     use std::hash::Hash as _;
     if depth >= crate::messages::MAX_JSON_RENDER_DEPTH {
-        // One marker byte distinguishes the elided subtree from a real
-        // scalar at the same position.
-        0xFFu8.hash(hasher);
+        // Stop recursion, but keep the container's shape/size AND one level of
+        // children (keys + scalar values): a value rewritten below the cutoff
+        // with a different child or scalar must not hash like the elided
+        // original (the tool-result settle signature would then skip a real
+        // rewrite). Deeper containers keep only type+size, which bounds the
+        // work and the stack.
+        match value {
+            serde_json::Value::Array(items) => {
+                0xFEu8.hash(hasher);
+                items.len().hash(hasher);
+                for item in items {
+                    hash_json_shallow(item, hasher);
+                }
+            }
+            serde_json::Value::Object(object) => {
+                0xFDu8.hash(hasher);
+                object.len().hash(hasher);
+                for (key, item) in object {
+                    key.hash(hasher);
+                    hash_json_shallow(item, hasher);
+                }
+            }
+            _ => 0xFFu8.hash(hasher),
+        }
         return;
     }
     match value {
@@ -838,6 +1029,36 @@ fn hash_json_at(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher, 
                 key.hash(hasher);
                 hash_json_at(item, hasher, depth + 1);
             }
+        }
+    }
+}
+
+/// One-level fingerprint used at the depth cutoff: scalars hash their value,
+/// containers hash only their type and size (never their children, so the
+/// stack and work stay bounded).
+fn hash_json_shallow(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(flag) => {
+            1u8.hash(hasher);
+            flag.hash(hasher);
+        }
+        serde_json::Value::Number(number) => {
+            2u8.hash(hasher);
+            number.to_string().hash(hasher);
+        }
+        serde_json::Value::String(text) => {
+            3u8.hash(hasher);
+            text.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+        }
+        serde_json::Value::Object(object) => {
+            5u8.hash(hasher);
+            object.len().hash(hasher);
         }
     }
 }
@@ -916,12 +1137,13 @@ fn render_tool_entry_shared(
             image_lines: Arc::clone(&image_lines),
         })
     };
-    let defs = app
-        .renderer_defs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let js_registered = renderer_registered(&defs, RendererKind::Tool, &tool_name);
+    let js_registered = {
+        let defs = app
+            .renderer_defs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        renderer_registered(&defs, RendererKind::Tool, &tool_name)
+    };
     // JS chain first (its load order), then the native resolvers (per-tool
     // registration order, then fallbacks), then the built-in block.
     if js_registered {
@@ -963,39 +1185,370 @@ fn render_tool_entry_shared(
         }
     }
     if let Some(service) = native_renderer_service(app) {
-        // The native request carries the same call data as the JS payload;
-        // `result` stays the tool output/details pair both faces consume.
-        let result = serde_json::json!({
-            "output": output.as_ref(),
-            "details": details.as_deref(),
-        });
-        let request = ToolRenderRequest {
-            tool_name: &tool_name,
-            args: args.as_ref(),
-            result: &result,
-            is_error,
-            width,
-        };
-        if let Some(outcome) =
-            with_native_render_guard(app, || native_tool_outcome(service.as_ref(), &request))
-        {
-            if let Some(lines) = outcome.outcome.lines {
-                return ChatEntry::Raw {
-                    call_id: call_id.clone(),
-                    lines,
-                    render: Some(provenance(outcome.shell)),
-                };
+        // `native_tool_outcome` checks `has` itself; check first so a service
+        // bound without a tool renderer (the common plugin-host build) does
+        // not build the whole result JSON for nothing.
+        if service.has(ServiceRendererKind::Tool, &tool_name) {
+            // The native request carries the same call data as the JS payload;
+            // `result` stays the tool output/details pair both faces consume.
+            let result = serde_json::json!({
+                "output": output.as_ref(),
+                "details": details.as_deref(),
+            });
+            let request = ToolRenderRequest {
+                tool_name: &tool_name,
+                args: args.as_ref(),
+                result: &result,
+                is_error,
+                width,
+            };
+            if let Some(outcome) =
+                with_native_render_guard(app, || native_tool_outcome(service.as_ref(), &request))
+            {
+                if let Some(lines) = outcome.outcome.lines {
+                    return ChatEntry::Raw {
+                        call_id: call_id.clone(),
+                        lines,
+                        render: Some(provenance(outcome.shell)),
+                    };
+                }
             }
         }
     }
     default_entry()
 }
 
-/// Re-render every [`ChatEntry::Raw`] block whose cached renderer output no
-/// longer answers this frame's render inputs (width / palette generation /
-/// Ctrl+O expansion), so a resize, a live `setTheme` or a tool-expand toggle
-/// restyles extension tool output instead of leaving bytes built for the old
-/// inputs on screen.
+/// The transcript index of the call's live block when that block already shows
+/// exactly `digest`; `None` when the extension renderer must run.
+///
+/// The cached digest is valid only for the block it was rendered into
+/// (`(index, digest)`), so a call id the provider REUSED — for which
+/// [`upsert_pending_tool_entry`] appended a new pending card — never hits the
+/// fast path on the earlier block's digest: the final update renders and
+/// settles the new card. The same-block case (stream snapshots of one call)
+/// still hits.
+#[doc(hidden)]
+pub fn unchanged_tool_block(
+    entries: &[ChatEntry],
+    tool_entries: &std::collections::HashMap<String, usize>,
+    tool_render_digests: &ToolRenderDigests,
+    call_id: &str,
+    digest: u64,
+) -> Option<usize> {
+    let index = locate_tool_entry(entries, tool_entries, call_id)?;
+    (tool_render_digests.get(call_id).copied() == Some((index, digest))).then_some(index)
+}
+
+/// The arguments one tool-update payload must render with.
+///
+/// A background completion arrives as the `{"background": true}` marker (the
+/// worker's session-event bridge, `input_batch.rs`): it carries no arguments
+/// of its own, so the call's current block keeps its real streamed arguments —
+/// both for the extension renderer request and for the Raw provenance the
+/// block stores. Every other payload passes through untouched.
+#[doc(hidden)]
+pub fn tool_update_display_args(
+    entries: &[ChatEntry],
+    tool_entries: &std::collections::HashMap<String, usize>,
+    call_id: Option<&str>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    if !is_background_completion_marker(args) {
+        return args.clone();
+    }
+    let previous = call_id
+        .and_then(|id| locate_tool_entry(entries, tool_entries, id))
+        .and_then(|index| match entries.get(index) {
+            Some(ChatEntry::ToolExecution { args, .. }) => Some(args.as_ref()),
+            Some(ChatEntry::Raw {
+                render: Some(crate::app::RawRender::Tool(tool)),
+                ..
+            }) => Some(tool.args.as_ref()),
+            _ => None,
+        });
+    previous.cloned().unwrap_or_else(|| args.clone())
+}
+
+/// Install one rendered tool entry for `call_id`: replace the call's live
+/// block in place (upstream `pendingTools` lookup by `toolCallId`, carrying
+/// the live state across), or append it. A rendered [`ChatEntry::Raw`] result
+/// records `digest` against the index it now occupies.
+///
+/// Returns the index the entry was installed at, so the caller publishes the
+/// change and marks the frame dirty (the digest gate lives in
+/// [`install_tool_render`], before the renderer runs).
+#[doc(hidden)]
+pub fn install_rendered_tool_entry(
+    entries: &mut Vec<ChatEntry>,
+    tool_entries: &mut std::collections::HashMap<String, usize>,
+    tool_render_digests: &mut ToolRenderDigests,
+    call_id: Option<String>,
+    mut entry: ChatEntry,
+    digest: Option<u64>,
+    partial: bool,
+) -> usize {
+    // Cache only a rendered RESULT (see the digest-gate note on
+    // `install_tool_render`): a fallback or warning entry leaves the cache
+    // alone so its notice is not silently suppressed on identical updates.
+    let rendered = matches!(&entry, ChatEntry::Raw { .. });
+    match call_id.as_ref().and_then(|id| {
+        locate_tool_entry(entries, tool_entries, id).map(|index| (id.clone(), index))
+    }) {
+        Some((id, index)) => {
+            if let (
+                ChatEntry::ToolExecution {
+                    args: previous_args,
+                    duration_ms: previous,
+                    started_at: previous_started,
+                    preview: previous_preview,
+                    details: previous_details,
+                    pending: previous_pending,
+                    is_error: previous_error,
+                    ..
+                },
+                ChatEntry::ToolExecution {
+                    args: next_args,
+                    duration_ms: next,
+                    started_at: next_started,
+                    preview: next_preview,
+                    details: next_details,
+                    pending: next_pending,
+                    is_error: next_error,
+                    ..
+                },
+            ) = (&entries[index], &mut entry)
+            {
+                if next.is_none() {
+                    *next = *previous;
+                }
+                // A background completion arrives as the `{"background": true}`
+                // marker (the worker's session-event bridge): it carries no
+                // arguments of its own, so the block keeps the call's real
+                // streamed arguments. No other producer emits that exact
+                // object — the scheduler STRIPS the `background` key before
+                // any tool sees its arguments — so this cannot change
+                // foreground rendering.
+                if is_background_completion_marker(next_args) {
+                    *next_args = previous_args.clone();
+                }
+                *next_started = *previous_started;
+                *next_preview = previous_preview.clone();
+                if next_details.is_none() {
+                    *next_details = previous_details.clone();
+                }
+                if partial {
+                    *next_pending = *previous_pending;
+                    *next_error = *previous_error;
+                }
+            }
+            entries[index] = entry;
+            if rendered {
+                if let Some(digest) = digest {
+                    tool_render_digests.insert(id.clone(), (index, digest));
+                }
+            }
+            tool_entries.insert(id, index);
+            index
+        }
+        None => {
+            entries.push(entry);
+            let index = entries.len() - 1;
+            if rendered {
+                if let (Some(id), Some(digest)) = (call_id, digest) {
+                    tool_render_digests.insert(id, (index, digest));
+                }
+            }
+            index
+        }
+    }
+}
+
+/// Render one tool update through the extension renderer chain and install the
+/// result in the transcript — the shared body of the immediate `ToolUpdate`
+/// path and the throttled flush (`flush_tool_renders` in the event loop).
+///
+/// A background completion's `{"background": true}` marker is replaced by the
+/// block's real arguments BEFORE the digest / renderer / provenance see them
+/// ([`tool_update_display_args`]), so a JS tool renderer paints the real
+/// command instead of the marker.
+///
+/// The digest gate runs before the renderer: a repeated update whose renderer
+/// inputs match the block already on screen cannot change its lines, so the
+/// renderer is never invoked (the JS bridge deep-copies the payload and can
+/// spin up to 2 s on this thread). The cache records the block INDEX with the
+/// digest, so a digest left behind by an earlier block of a REUSED call id
+/// never answers for the new pending card ([`unchanged_tool_block`]); a
+/// fallback or warning path leaves the cache alone so its notice is not
+/// silently suppressed on identical updates.
+///
+/// When the call already has a live block the new entry REPLACES it in place
+/// (upstream `pendingTools` lookup by `toolCallId`); otherwise it is appended.
+/// The replacement carries the live state across: the duration recorded at
+/// `tool_execution_end`, the start clock, the edit preview, the details, the
+/// real arguments behind a background-completion marker and — on a partial
+/// snapshot — the pending/error phase itself.
+///
+/// Returns whether the transcript changed (`false`: the digest gate kept the
+/// existing block).
+pub(crate) fn install_tool_render(
+    app: &mut App,
+    entries: &mut Vec<ChatEntry>,
+    tool_entries: &mut std::collections::HashMap<String, usize>,
+    tool_render_digests: &mut ToolRenderDigests,
+    payload: ToolRenderPayload,
+) -> bool {
+    let ToolRenderPayload {
+        call_id,
+        tool_name,
+        args,
+        output,
+        is_error,
+        blocked,
+        details,
+        images,
+        pending,
+    } = payload;
+    let partial = pending;
+    // A background completion carries only the marker: keep the block's real
+    // arguments so the extension renderer (and the Raw provenance it hands
+    // back) paints the actual command/input, exactly like the no-renderer
+    // `ToolExecution` path keeps them below.
+    let args = if is_background_completion_marker(&args) {
+        Arc::new(tool_update_display_args(
+            entries,
+            tool_entries,
+            call_id.as_deref(),
+            args.as_ref(),
+        ))
+    } else {
+        args
+    };
+    let js_renderer = app.renderer.is_some() && {
+        let defs = app
+            .renderer_defs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        renderer_registered(&defs, RendererKind::Tool, &tool_name)
+    };
+    let render_digest = js_renderer.then(|| {
+        tool_render_digest(
+            app,
+            ToolRenderDigest {
+                tool_name: &tool_name,
+                args: args.as_ref(),
+                output: output.as_ref(),
+                is_error,
+                blocked,
+                details: details.as_deref(),
+                images: images.as_slice(),
+                partial,
+            },
+        )
+    });
+    if let (Some(id), Some(digest)) = (&call_id, render_digest) {
+        if let Some(index) =
+            unchanged_tool_block(entries, tool_entries, tool_render_digests, id, digest)
+        {
+            // Same renderer inputs as the block already shows: keep it (all
+            // renderer-visible fields — args/output/details/is_error/pending
+            // phase — are covered by the digest).
+            tool_entries.insert(id.clone(), index);
+            return false;
+        }
+    }
+    let entry = render_tool_entry(
+        app,
+        ToolRenderPayload {
+            call_id: call_id.clone(),
+            tool_name,
+            args,
+            output,
+            is_error,
+            blocked,
+            details,
+            images,
+            pending,
+        },
+        entries,
+    );
+    let index = install_rendered_tool_entry(
+        entries,
+        tool_entries,
+        tool_render_digests,
+        call_id,
+        entry,
+        render_digest,
+        partial,
+    );
+    app.note_entry_changed(index);
+    true
+}
+
+/// First transcript index this frame's stale-Raw pass must validate: the
+/// LOWEST entry the chat container can have materialized.
+///
+/// Once a window has been planned, `window_start` IS the band top: both the
+/// windowed sync and the regular main-screen tail install their slice as
+/// `entries[window_start..]`. A settled band that legitimately starts at
+/// entry 0 (the user is at the top of history, or a search reveal holds the
+/// band there) must still be validated from 0, so a planned origin is always
+/// trusted.
+///
+/// Before the first plan (or after a reset) the origin is still `0` while the
+/// planner will materialize a bounded TAIL, and walking a 100k-entry
+/// transcript from entry 0 would re-run the renderer for every stale block in
+/// it. `following` is the view's follow state and `window_following` the
+/// window's last planned state: a never-planned window (`window_following ==
+/// false`) on a following view — and regular mode, which always plans the
+/// regular tail — will materialize at most [`TRANSCRIPT_WINDOW_MAX_ENTRIES`]
+/// entries, and the planner's hysteresis keeps a previous origin for at most
+/// one further window, so `total - 2 * MAX` is a safe floor (it saturates to
+/// 0 for transcripts under two windows, which are materialized whole).
+#[doc(hidden)]
+pub fn raw_stale_band_floor(
+    total: usize,
+    window_start: usize,
+    windowed: bool,
+    following: bool,
+    window_following: bool,
+) -> usize {
+    let current = window_start.min(total);
+    if current > 0 || total <= TRANSCRIPT_WINDOW_MAX_ENTRIES {
+        return current;
+    }
+    // A windowed band planned as SCROLLED materializes from entry 0 upward,
+    // so its whole prefix is on screen; so does a window planned as following
+    // while a hold (the search reveal) kept its top at entry 0. Only a
+    // never-planned (or reset) window on a following view is still going to
+    // plan a tail.
+    let plans_a_tail = if windowed {
+        !window_following && following
+    } else {
+        // Regular mode always plans the bounded regular tail.
+        true
+    };
+    if plans_a_tail {
+        total.saturating_sub(2 * TRANSCRIPT_WINDOW_MAX_ENTRIES)
+    } else {
+        0
+    }
+}
+
+/// Re-render every [`ChatEntry::Raw`] block IN THE MATERIALIZED BAND whose
+/// cached renderer output no longer answers this frame's render inputs
+/// (width / palette generation / Ctrl+O expansion), so a resize, a live
+/// `setTheme` or a tool-expand toggle restyles extension tool output instead
+/// of leaving bytes built for the old inputs on screen.
+///
+/// The walk starts at `band_start` (see [`raw_stale_band_floor`]) and never
+/// leaves the band: blocks above it are not on screen, their provenance
+/// travels with them, and the caller re-runs this pass whenever the band
+/// origin moves — so a Raw rendered under the old inputs is rebuilt exactly
+/// when the window materializes it again (scroll back, page load, search
+/// reveal). Walking the WHOLE resident transcript here used to invoke the
+/// extension renderer (up to its 2 s callback deadline) synchronously, once
+/// per stale tool block, on every resize / theme move: a 100k-entry session
+/// with thousands of tool calls stalled the UI for minutes.
 ///
 /// Returns the inclusive-exclusive index range of the rebuilt entries (the
 /// caller publishes that exact delta and marks the frame dirty).
@@ -1006,46 +1559,47 @@ fn render_tool_entry_shared(
 /// previews, the custom-entry JSON fallback) are never touched: they were not
 /// renderer output and have no inputs to re-render.
 ///
-/// The epoch guard keeps the common frame free: when the triple did not move
-/// since the last pass, one compare replaces the transcript scan (the scan
-/// only costs an entry walk, but it runs on every rendered frame otherwise).
+/// `band_moved` carries the caller's "the window origin moved since the last
+/// pass" bit: the input triple is compared here (one lock + compare on a
+/// steady frame), and either signal admits the band walk. The walk itself is
+/// bounded by the band, so a settled pass costs provenance compares, never
+/// renderer calls.
 pub(crate) fn rerender_stale_raw_entries(
     app: &App,
     entries: &mut Vec<ChatEntry>,
+    band_start: usize,
+    band_moved: bool,
 ) -> Option<(usize, usize)> {
     let width = app.core.columns();
     let expanded = app.tools_expanded.load(Ordering::SeqCst);
     let epoch = (width, crate::theme::Theme::generation(), expanded);
-    {
+    let inputs_moved = {
         let mut seen = app
             .raw_render_epoch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if seen.as_ref() == Some(&epoch) {
-            return None;
+            false
+        } else {
+            *seen = Some(epoch);
+            true
         }
-        *seen = Some(epoch);
+    };
+    if !inputs_moved && !band_moved {
+        return None;
     }
-    let mut changed: Option<(usize, usize)> = None;
     let mut warnings: Vec<ChatEntry> = Vec::new();
-    for (index, entry) in entries.iter_mut().enumerate() {
-        let ChatEntry::Raw {
-            call_id,
-            lines,
-            render: Some(provenance),
-            ..
-        } = entry
-        else {
-            continue;
-        };
-        if provenance.answers(epoch.0, epoch.1, epoch.2) {
-            continue;
-        }
-        let replacement = match provenance {
+    let changed = rerender_stale_raw_in_band(
+        entries,
+        band_start,
+        width,
+        epoch.1,
+        expanded,
+        |provenance, call_id, lines| match provenance {
             crate::app::RawRender::Tool(tool) => render_tool_entry_shared(
                 app,
                 ToolRenderPayload {
-                    call_id: call_id.clone(),
+                    call_id: call_id.map(str::to_string),
                     tool_name: tool.tool_name.clone(),
                     args: Arc::clone(&tool.args),
                     output: Arc::clone(&tool.output),
@@ -1068,20 +1622,59 @@ pub(crate) fn rerender_stale_raw_entries(
                     width,
                     expanded,
                     custom.is_message,
-                    Some(lines.clone()),
+                    Some(lines.to_vec()),
                 )
             }
-        };
-        *entry = replacement;
-        changed = Some(match changed {
-            Some((start, _)) => (start, index + 1),
-            None => (index, index + 1),
-        });
-    }
+        },
+    );
     // Renderer failures surface as transcript warnings, exactly like the live
     // path (P2-10: never stderr mid-frame).
     if !warnings.is_empty() {
         entries.extend(warnings);
+    }
+    changed
+}
+
+/// [`rerender_stale_raw_entries`]'s pure walk: re-render every
+/// renderer-produced [`ChatEntry::Raw`] at or after `band_start` whose cached
+/// lines do not answer `(width, theme_generation, expanded)`, in transcript
+/// order and EXACTLY ONCE per block (the returned entry replaces it at the
+/// same index, so a tool block keeps its `call_id` and position).
+///
+/// `render` receives the block's provenance, its entry-level `call_id` (the
+/// live render path stamps both from the same source) and its currently
+/// cached lines (a custom block keeps them on screen until the async result
+/// lands). Returns the inclusive-exclusive range of rebuilt entries, `None`
+/// when the band holds no stale block.
+#[doc(hidden)]
+pub fn rerender_stale_raw_in_band(
+    entries: &mut [ChatEntry],
+    band_start: usize,
+    width: usize,
+    theme_generation: u64,
+    expanded: bool,
+    mut render: impl FnMut(&crate::app::RawRender, Option<&str>, &[String]) -> ChatEntry,
+) -> Option<(usize, usize)> {
+    let start = band_start.min(entries.len());
+    let mut changed: Option<(usize, usize)> = None;
+    for (index, entry) in entries.iter_mut().enumerate().skip(start) {
+        let ChatEntry::Raw {
+            call_id,
+            lines,
+            render: Some(provenance),
+        } = entry
+        else {
+            continue;
+        };
+        if provenance.answers(width, theme_generation, expanded) {
+            continue;
+        }
+        let replacement = render(provenance, call_id.as_deref(), lines);
+        *entry = replacement;
+        changed = Some(match changed {
+            Some((first, _)) => (first, index + 1),
+            None => (index, index + 1),
+        });
     }
     changed
 }
@@ -1120,19 +1713,42 @@ pub(crate) fn locate_tool_entry(
 
 /// Create the pending tool block for a call, or update its arguments in
 /// place (upstream `pendingTools.set` / `ToolExecutionComponent.updateArgs`).
-pub(crate) fn upsert_pending_tool_entry(
+///
+/// Second line of the streamed-argument dedup: an update carrying the
+/// arguments already on the block is a no-op (no `Arc` replacement, no
+/// `note_entry_changed`). `toolcall_start`/`toolcall_end`/
+/// `tool_execution_start` can all re-send the same snapshot, and re-dirtying
+/// the entry for an identical payload only re-renders it.
+#[doc(hidden)]
+pub fn upsert_pending_tool_entry(
     entries: &mut Vec<ChatEntry>,
     tool_entries: &mut std::collections::HashMap<String, usize>,
     call_id: &str,
     tool_name: &str,
     args: Option<serde_json::Value>,
 ) -> Option<usize> {
-    if let Some(index) = locate_tool_entry(entries, tool_entries, call_id) {
+    // A provider can reuse a call id across turns (index-derived ids). Only
+    // a still-pending block may be updated in place: a settled/Raw block with
+    // the same id belongs to an earlier call, so this call appends a new card
+    // instead of overwriting history.
+    let reusable = locate_tool_entry(entries, tool_entries, call_id).filter(|&index| match entries
+        .get(index)
+    {
+        Some(ChatEntry::ToolExecution { pending: true, .. }) => true,
+        Some(ChatEntry::Raw {
+            render: Some(crate::app::RawRender::Tool(tool)),
+            ..
+        }) => tool.pending,
+        _ => false,
+    });
+    if let Some(index) = reusable {
         let mut changed = false;
         if let Some(args) = args {
             if let Some(ChatEntry::ToolExecution { args: current, .. }) = entries.get_mut(index) {
-                *current = Arc::new(args);
-                changed = true;
+                if **current != args {
+                    *current = Arc::new(args);
+                    changed = true;
+                }
             }
         }
         tool_entries.insert(call_id.to_string(), index);
@@ -1219,13 +1835,67 @@ pub fn streamed_tool_call_args(
     delta: &str,
     raw_buffer: &mut String,
 ) -> Option<serde_json::Value> {
+    streamed_tool_call_args_changed(call, delta, raw_buffer, None)
+}
+
+/// [`streamed_tool_call_args`] deduplicated against the snapshot already
+/// delivered for this call (`delivered`: the arguments last sent for the call
+/// on this stream).
+///
+/// The delta is ALWAYS appended to `raw_buffer` — a length-truncated stream
+/// executes the call without a `toolcall_end`, and the raw buffer is that
+/// path's only argument source — but a mirrored snapshot equal to the last
+/// delivery is not serialized again. Adapters refresh the mirror at a bounded
+/// cadence (first fragment, root-container close, then every 8 KiB; the OpenAI
+/// Completions parser applies incremental changes), so most deltas arrive with
+/// the previous snapshot: `to_value`ing the whole accumulated map for each of
+/// them was O(accumulated args) per delta of pure waste.
+///
+/// The comparison is structural and allocation-free. `partial` is an
+/// `Arc<AssistantMessage>` handed out by `Arc::make_mut`-based accumulators,
+/// but holding the previous handle here to compare pointers would make every
+/// later provider mutation copy the whole accumulated message on write (the
+/// parsers pin "no per-delta copies", and the TUI would break that for the
+/// whole stream), so this path pays an O(args) value comparison per delta
+/// instead — still far cheaper than a serialize + clone + channel send.
+pub fn streamed_tool_call_args_changed(
+    call: &pir_core::ai::types::ToolCall,
+    delta: &str,
+    raw_buffer: &mut String,
+    delivered: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
     raw_buffer.push_str(delta);
-    let parsed = if call.arguments.is_empty() {
-        pir_core::ai::api::openai_responses::shared::parse_partial_json(raw_buffer)
-    } else {
-        tool_args_json(call)
-    };
+    if call.arguments.is_empty() {
+        // Adapter without a mirrored snapshot: the accumulated buffer is the
+        // argument source, so it still parses per delta (the live block
+        // follows the stream); an unchanged parse is not re-delivered.
+        let parsed = pir_core::ai::api::openai_responses::shared::parse_partial_json(raw_buffer);
+        return (parsed.is_object() && delivered != Some(&parsed)).then_some(parsed);
+    }
+    if delivered.is_some_and(|delivered| json_object_matches_arguments(delivered, &call.arguments))
+    {
+        // The mirror did not move since the last delivery: nothing to
+        // serialize, cache, or send. The delta stays in `raw_buffer` above.
+        return None;
+    }
+    let parsed = tool_args_json(call);
     parsed.is_object().then_some(parsed)
+}
+
+/// Whether `delivered` (a JSON object) equals the call's in-flight arguments.
+/// Reads the delivered map and looks each key up in the mirrored map: no
+/// `to_value`, no allocation.
+fn json_object_matches_arguments(
+    delivered: &serde_json::Value,
+    arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let Some(delivered) = delivered.as_object() else {
+        return false;
+    };
+    delivered.len() == arguments.len()
+        && delivered
+            .iter()
+            .all(|(key, value)| arguments.get(key) == Some(value))
 }
 
 /// call_id → model-issued arguments for every assistant tool call of a run
@@ -1396,10 +2066,22 @@ fn request_custom_entry_render(
     }
 }
 
+/// Apply one off-thread custom-entry render result to the entry that owns
+/// `entry_key`.
+///
+/// `indices` is the caller's `entry_key -> position in entries` cache. It
+/// exists because a theme or width change re-renders EVERY custom entry, and
+/// an uncached `position()` per result made that O(K*N) over the transcript.
+/// The cached slot is reused only after it validates against the entry's
+/// CURRENT payload identity; a miss (absent slot, or the entry moved/replaced)
+/// drops the slot and pays for exactly one full scan, which then repopulates
+/// the cache. A caller that shifts the entry list (older-page prepend) or
+/// swaps transcripts must clear the map before the next result lands.
 #[doc(hidden)]
 pub fn apply_custom_render_result(
     scheduler: &RenderScheduler<u64>,
     entries: &mut Vec<ChatEntry>,
+    indices: &mut std::collections::HashMap<u64, usize>,
     result: CustomRenderResult,
     entry_delta: &mut EntryDelta,
     transcript_epoch: &AtomicU64,
@@ -1417,21 +2099,39 @@ pub fn apply_custom_render_result(
     if !scheduler.accept(&entry_key, token, inputs) {
         return false;
     }
-    let index = entries.iter().position(|entry| {
+    // The key is the payload allocation identity, so the cached slot is valid
+    // only while the entry at that position still carries this exact payload
+    // pointer.
+    let owns_key = |entries: &[ChatEntry], index: usize| {
         matches!(
-            entry,
-            ChatEntry::Raw {
+            entries.get(index),
+            Some(ChatEntry::Raw {
                 render: Some(crate::app::RawRender::Custom(custom)),
                 ..
-            } if Arc::as_ptr(&custom.payload) as u64 == entry_key
+            }) if Arc::as_ptr(&custom.payload) as u64 == entry_key
         )
-    });
-    let Some(index) = index else {
-        // The owning entry is gone (removed or a transcript reset landed while
-        // the render was in flight): retire the slot so the pointer-keyed map
-        // does not accumulate dead keys.
-        scheduler.forget(&entry_key);
-        return false;
+    };
+    let cached = indices
+        .get(&entry_key)
+        .copied()
+        .filter(|&index| owns_key(entries, index));
+    let index = match cached {
+        Some(index) => index,
+        None => {
+            // Absent or stale slot (the entry moved with a prepend the caller
+            // did not announce, or was replaced): drop it and rescan once.
+            indices.remove(&entry_key);
+            let found = (0..entries.len()).find(|&index| owns_key(entries, index));
+            let Some(index) = found else {
+                // The owning entry is gone (removed or a transcript reset landed
+                // while the render was in flight): retire the slot so the
+                // pointer-keyed map does not accumulate dead keys.
+                scheduler.forget(&entry_key);
+                return false;
+            };
+            indices.insert(entry_key, index);
+            index
+        }
     };
     let (changed, warning) = {
         let ChatEntry::Raw {
@@ -2012,4 +2712,46 @@ pub(crate) fn update_autocomplete(app: &App) {
         .as_ref()
         .is_some_and(|popup| popup.forced);
     request_autocomplete(app, forced, false);
+}
+
+#[cfg(test)]
+mod deep_hash_tests {
+    use super::hash_json_into;
+    use serde_json::{json, Value};
+    use std::hash::Hasher as _;
+
+    fn hash(value: &Value) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_json_into(value, &mut hasher);
+        hasher.finish()
+    }
+
+    fn deep(leaf: Value) -> Value {
+        let mut value = leaf;
+        // 65 wrappers put the leaf one level BELOW the depth cutoff, where
+        // only the immediate child level is fingerprinted.
+        for _ in 0..65 {
+            value = json!({ "k": value });
+        }
+        value
+    }
+
+    #[test]
+    fn depth_cutoff_still_hashes_the_first_child_level() {
+        assert_ne!(hash(&deep(json!("a"))), hash(&deep(json!("b"))));
+    }
+
+    #[test]
+    fn depth_cutoff_hashes_object_keys() {
+        let with_key = |key: &str| {
+            let mut object = serde_json::Map::new();
+            object.insert(key.to_owned(), json!(1));
+            let mut value = Value::Object(object);
+            for _ in 0..64 {
+                value = json!({ "k": value });
+            }
+            value
+        };
+        assert_ne!(hash(&with_key("a")), hash(&with_key("b")));
+    }
 }

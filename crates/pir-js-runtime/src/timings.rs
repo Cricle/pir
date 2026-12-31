@@ -24,15 +24,11 @@ pub const ENV_STARTUP_BENCHMARK: &str = "PI_STARTUP_BENCHMARK";
 /// `PI_TIMING`, strict `"1"`).
 pub const ENV_TIMING: &str = "PI_TIMING";
 
-/// Upstream `isTruthyEnvFlag`: `1`, `true`, or `yes` (case-insensitive).
+/// Upstream `isTruthyEnvFlag`, through the workspace's one reader
+/// ([`pir_ai_types::flag::is_truthy`]): `1`, `true`, `yes` or `on`,
+/// case-insensitive and trimmed.
 pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
-    match value {
-        Some(value) => {
-            let value = value.trim();
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        }
-        None => false,
-    }
+    pir_ai_types::flag::is_truthy(value)
 }
 
 /// Whether the startup benchmark is enabled for this process (upstream

@@ -449,7 +449,7 @@ pub(in crate::mcp) fn stale_lock_owner(lock_path: &Path, stale: Duration) -> Opt
 /// all (a legacy/partial marker) with age as the only signal. A marker naming
 /// THIS process is never stale — it may be a second thread here.
 pub(in crate::mcp) fn owner_is_reclaimable(owner: &str) -> bool {
-    match crate::config::settings::lock_liveness::lock_owner_pid(owner) {
+    match crate::config::advisory_lock::lock_owner_pid(owner) {
         Some(pid) if pid == std::process::id() => false,
         Some(pid) => !crate::process_probe::process_is_alive(pid),
         None => true,

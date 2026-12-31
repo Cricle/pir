@@ -1653,254 +1653,127 @@ pub fn models_schema() -> Value {
 
 /// Build the keybindings.json JSON Schema (upstream
 /// `core/keybindings-schema.ts`).
-/// The upstream keybinding action ids and their user-facing descriptions,
-/// in upstream declaration order (upstream `core/keybindings.ts`
-/// `APP_KEYBINDINGS` + `packages/tui/src/keybindings.ts` `TUI_KEYBINDINGS`).
 ///
-/// The TUI registry (`crate::tui::keybindings::TUI_KEYBINDING_DEFINITIONS`)
-/// and the app-layer registry (`crate::config::keybindings::
-/// default_keybinding_definitions_for`) cover subsets; the published schema
-/// must list every bindable id, so the generator owns the union here.
-const KEYBINDING_ACTIONS: &[(&str, &str)] = &[
-    ("tui.editor.cursorUp", "Move cursor up"),
-    ("tui.editor.cursorDown", "Move cursor down"),
-    (
-        "tui.editor.historyPrevious",
-        "Select previous prompt history entry",
-    ),
-    ("tui.editor.historyNext", "Select next prompt history entry"),
-    ("tui.editor.cursorLeft", "Move cursor left"),
-    ("tui.editor.cursorRight", "Move cursor right"),
-    ("tui.editor.cursorWordLeft", "Move cursor word left"),
-    ("tui.editor.cursorWordRight", "Move cursor word right"),
-    ("tui.editor.cursorLineStart", "Move to line start"),
-    ("tui.editor.cursorLineEnd", "Move to line end"),
-    ("tui.editor.jumpForward", "Jump forward to character"),
-    ("tui.editor.jumpBackward", "Jump backward to character"),
-    ("tui.editor.pageUp", "Page up"),
-    ("tui.editor.pageDown", "Page down"),
-    ("tui.editor.deleteCharBackward", "Delete character backward"),
-    ("tui.editor.deleteCharForward", "Delete character forward"),
-    ("tui.editor.deleteWordBackward", "Delete word backward"),
-    ("tui.editor.deleteWordForward", "Delete word forward"),
-    ("tui.editor.deleteToLineStart", "Delete to line start"),
-    ("tui.editor.deleteToLineEnd", "Delete to line end"),
-    ("tui.editor.yank", "Yank"),
-    ("tui.editor.yankPop", "Yank pop"),
-    ("tui.editor.undo", "Undo"),
-    ("tui.input.newLine", "Insert newline"),
-    ("tui.input.submit", "Submit input"),
-    ("tui.input.tab", "Tab / autocomplete"),
-    ("tui.input.copy", "Copy selection"),
-    ("tui.select.up", "Move selection up"),
-    ("tui.select.down", "Move selection down"),
-    ("tui.select.pageUp", "Selection page up"),
-    ("tui.select.pageDown", "Selection page down"),
-    ("tui.select.confirm", "Confirm selection"),
-    ("tui.select.cancel", "Cancel selection"),
-    ("tui.altScreen.pageUp", "Scroll viewport up one page"),
-    ("tui.altScreen.pageDown", "Scroll viewport down one page"),
-    ("tui.altScreen.halfPageUp", "Scroll viewport up half a page"),
-    (
-        "tui.altScreen.halfPageDown",
-        "Scroll viewport down half a page",
-    ),
-    ("tui.altScreen.lineUp", "Scroll viewport up one line"),
-    ("tui.altScreen.lineDown", "Scroll viewport down one line"),
-    (
-        "tui.altScreen.previousPrompt",
-        "Jump to previous semantic prompt",
-    ),
-    ("tui.altScreen.nextPrompt", "Jump to next semantic prompt"),
-    ("tui.altScreen.search", "Search the primary scroll view"),
-    ("tui.altScreen.searchNext", "Select the next search match"),
-    (
-        "tui.altScreen.searchPrevious",
-        "Select the previous search match",
-    ),
-    ("tui.altScreen.searchClose", "Close transcript search"),
-    ("tui.altScreen.top", "Scroll viewport to top"),
-    ("tui.altScreen.bottom", "Scroll viewport to bottom"),
-    ("app.interrupt", "Cancel or abort"),
-    ("app.clear", "Clear editor"),
-    ("app.exit", "Exit when editor is empty"),
-    ("app.suspend", "Suspend to background"),
-    ("app.thinking.cycle", "Cycle thinking level"),
-    ("app.thinking.save", "Save thinking level"),
-    ("app.model.cycleForward", "Cycle to next model"),
-    ("app.model.cycleBackward", "Cycle to previous model"),
-    ("app.model.select", "Open model selector"),
-    ("app.tools.expand", "Toggle tool output"),
-    (
-        "app.tools.output",
-        "Page the last finished tool call's output",
-    ),
-    ("app.thinking.toggle", "Toggle thinking blocks"),
-    (
-        "app.session.toggleNamedFilter",
-        "Toggle named session filter",
-    ),
-    ("app.editor.external", "Open external editor"),
-    (
-        "app.message.copy",
-        "Copy selection or last assistant message",
-    ),
-    ("app.message.followUp", "Queue follow-up message"),
-    ("app.message.dequeue", "Restore queued messages"),
-    (
-        "app.clipboard.pasteImage",
-        "Paste files on macOS, images, or text from clipboard",
-    ),
-    ("app.session.new", "Start a new session"),
-    ("app.session.tree", "Open session tree"),
-    ("app.session.fork", "Fork current session"),
-    ("app.session.resume", "Resume a session"),
-    ("app.tree.foldOrUp", "Fold tree branch or move up"),
-    ("app.tree.unfoldOrDown", "Unfold tree branch or move down"),
-    ("app.tree.editLabel", "Edit tree label"),
-    (
-        "app.tree.toggleLabelTimestamp",
-        "Toggle tree label timestamps",
-    ),
-    ("app.session.togglePath", "Toggle session path display"),
-    ("app.session.toggleSort", "Toggle session sort mode"),
-    ("app.session.rename", "Rename session"),
-    ("app.session.delete", "Delete session"),
-    (
-        "app.session.deleteNoninvasive",
-        "Delete session when query is empty",
-    ),
-    ("app.models.save", "Save model selection"),
-    ("app.models.enableAll", "Enable all models"),
-    ("app.models.clearAll", "Clear all models"),
-    (
-        "app.models.toggleProvider",
-        "Toggle all models for provider",
-    ),
-    ("app.models.reorderUp", "Move model up in order"),
-    ("app.models.reorderDown", "Move model down in order"),
-    ("app.tree.filter.default", "Tree filter: default view"),
-    ("app.tree.filter.noTools", "Tree filter: hide tool results"),
-    (
-        "app.tree.filter.userOnly",
-        "Tree filter: user messages only",
-    ),
-    (
-        "app.tree.filter.labeledOnly",
-        "Tree filter: labeled entries only",
-    ),
-    ("app.tree.filter.all", "Tree filter: show all entries"),
-    ("app.tree.filter.cycleForward", "Tree filter: cycle forward"),
-    (
-        "app.tree.filter.cycleBackward",
-        "Tree filter: cycle backward",
-    ),
+/// The published id list is generated from [`pir_keymap::KEYMAP_DEFINITIONS`]
+/// — the same registry the TUI resolves and dispatches against — so the schema
+/// can never advertise an id the runtime does not know (or omit one it does).
+/// Ids that resolve without a handler (`tui.input.copy`) stay listed: the
+/// loader accepts them, and their descriptions say they are display-only.
+/// The key grammar below mirrors [`pir_keymap::parse_chord`]: the same
+/// modifier aliases, named keys, `f1`-`f12`, single characters and literal
+/// `+`, the same rejection of `clear` and of duplicate modifiers.
+/// Every modifier spelling [`pir_keymap::parse_chord`] accepts. Longer
+/// spellings come first so the alternation cannot stop at a prefix (`cmd`
+/// would otherwise shadow `command` if it were listed first).
+const KEYBINDING_MODIFIERS: &[&str] = &[
+    "control", "command", "ctrl", "alt", "meta", "opt", "shift", "super", "cmd", "win",
 ];
 
-pub fn keybindings_schema() -> Value {
-    let named_keys = [
-        "escape",
-        "esc",
-        "enter",
-        "return",
-        "tab",
-        "space",
-        "backspace",
-        "delete",
-        "insert",
-        "clear",
-        "home",
-        "end",
-        "pageUp",
-        "pageDown",
-        "up",
-        "down",
-        "left",
-        "right",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10",
-        "f11",
-        "f12",
-        "`",
-        "-",
-        "=",
-        "[",
-        "]",
-        "\\",
-        ";",
-        "'",
-        ",",
-        ".",
-        "/",
-        "!",
-        "@",
-        "#",
-        "$",
-        "%",
-        "^",
-        "&",
-        "*",
-        "(",
-        ")",
-        "_",
-        "+",
-        "|",
-        "~",
-        "{",
-        "}",
-        ":",
-        "<",
-        ">",
-        "?",
-    ];
-    // Regex-escape every named key (upstream `escapeRegex`): metacharacters
-    // such as `[`, `.`, `$`, `(` must stay literal inside the alternation.
-    let escaped: Vec<String> = named_keys
+/// The named keys `parse_chord` accepts, aliases included. `clear` is
+/// deliberately absent: pir has no portable terminal event for it and the
+/// parser rejects it instead of silently dropping the binding.
+const KEYBINDING_NAMED_KEYS: &[&str] = &[
+    "enter",
+    "return",
+    "esc",
+    "escape",
+    "tab",
+    "backtab",
+    "backspace",
+    "delete",
+    "del",
+    "insert",
+    "ins",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pgup",
+    "pagedown",
+    "pgdn",
+    "space",
+];
+
+/// The canonical modifier groups whose repetition is a duplicate-modifier
+/// error: `ctrl+control+x` is the same duplicate as `ctrl+ctrl+x`, and
+/// `meta+opt+x` the same as `alt+alt+x`.
+const KEYBINDING_MODIFIER_GROUPS: &[&[&str]] = &[
+    &["ctrl", "control"],
+    &["alt", "meta", "opt"],
+    &["shift"],
+    &["super", "cmd", "command", "win"],
+];
+
+fn keybinding_alternation(parts: &[&str]) -> String {
+    parts
         .iter()
-        .map(|key| {
-            let mut escaped = String::with_capacity(key.len());
-            for character in key.chars() {
-                if "\\^$.|?*+()[]{}".contains(character) {
-                    escaped.push('\\');
-                }
-                escaped.push(character);
+        .map(|part| keybinding_case_insensitive_literal(part))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// One literal matched case-insensitively the ECMAScript way: `(?i)` is not
+/// part of ECMA-262, so every ASCII letter becomes a two-member class. The
+/// parser lowercases modifiers and key names, so `Enter` / `PAGEUP` /
+/// `CTRL+X` must validate exactly like their lowercase spellings.
+fn keybinding_case_insensitive_literal(word: &str) -> String {
+    let mut pattern = String::with_capacity(word.len() * 4);
+    for character in word.chars() {
+        if character.is_ascii_alphabetic() {
+            pattern.push('[');
+            pattern.push(character.to_ascii_lowercase());
+            pattern.push(character.to_ascii_uppercase());
+            pattern.push(']');
+        } else {
+            if "\\^$.|?*+()[]{}".contains(character) {
+                pattern.push('\\');
             }
-            escaped
-        })
-        .collect();
-    let base_key_pattern = format!(r#"(?:[a-z0-9]|{})"#, escaped.join("|"));
-    let modifiers = ["ctrl", "shift", "alt", "super"];
-    let duplicate_modifier_pattern: Vec<String> = modifiers
-        .iter()
-        .map(|modifier| format!(r"{modifier}\+.*{modifier}\+"))
-        .collect();
-    let key_id_pattern = format!(
-        r#"^(?!.*(?:{}))(?:(?:{})\+){{0,4}}{}$"#,
-        duplicate_modifier_pattern.join("|"),
-        modifiers.join("|"),
-        base_key_pattern
+            pattern.push(character);
+        }
+    }
+    pattern
+}
+
+/// The `pattern` of the shared key grammar: modifiers in any order (each at
+/// most once), then a named key, `f1`-`f12`, a single character, or the
+/// literal `+` (`"+"`, `"ctrl++"`).
+fn keybinding_key_pattern() -> String {
+    let modifier = format!("(?:{})", keybinding_alternation(KEYBINDING_MODIFIERS));
+    let named = keybinding_alternation(KEYBINDING_NAMED_KEYS);
+    let mut duplicates = String::new();
+    for group in KEYBINDING_MODIFIER_GROUPS {
+        let alternation = keybinding_alternation(group);
+        // A duplicate always has a `+` after it (a modifier in key position is
+        // a multi-character unknown key and fails the main pattern anyway).
+        duplicates.push_str(&format!(r"(?!.*(?:{alternation})\+.*(?:{alternation})\+)"));
+    }
+    // `f12` settles on the two-digit arm: `[1-9]` matches the `1` first and
+    // the anchored `$` forces the engine to backtrack into `1[0-2]`.
+    let function_key = format!(
+        "{}(?:[1-9]|1[0-2])",
+        keybinding_case_insensitive_literal("f")
     );
+    format!(r#"^{duplicates}(?:{modifier}\+){{0,4}}(?:{named}|{function_key}|\+\+|\+|[^+])$"#)
+}
+
+pub fn keybindings_schema() -> Value {
+    let key_id_pattern = keybinding_key_pattern();
     let key_id = json!({
         "type": "string",
         "pattern": key_id_pattern,
-        "description": "Key identifier with optional ctrl, shift, alt, or super modifiers.",
+        "description": "Key identifier: optional ctrl/control, alt/meta/opt, shift, or super/cmd/command/win modifiers followed by a named key, f1-f12, a single character, or a literal +.",
     });
     let mut properties = serde_json::Map::new();
     properties.insert("$schema".into(), json!({ "type": "string" }));
-    for (id, description) in KEYBINDING_ACTIONS {
+    for definition in pir_keymap::KEYMAP_DEFINITIONS {
         properties.insert(
-            (*id).to_string(),
+            definition.id.to_string(),
             json!({
                 "$ref": "#/$defs/KeybindingValue",
-                "description": description,
+                "description": definition.description,
             }),
         );
     }
