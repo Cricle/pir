@@ -281,8 +281,7 @@ mod tests {
         ))
     }
 
-    fn stamps() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, RefreshStamp>>
-    {
+    fn stamps() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, RefreshStamp>> {
         refresh_stamps()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

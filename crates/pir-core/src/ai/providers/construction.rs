@@ -422,27 +422,79 @@ impl CatalogProviderEntry {
             models,
         }))
     }
+}
 
-    fn env_keys(&self) -> Vec<String> {
-        let bearer: Vec<&str> = env_api_keys::bearer_env_vars(&self.provider_id);
-        let from_registry = env_api_keys::all()
-            .into_iter()
-            .find(|(id, _)| *id == self.provider_id)
-            .map(|(_, keys)| {
-                keys.iter()
-                    // Bearer env vars resolve to headers, not api keys.
-                    .filter(|key| !bearer.contains(key))
-                    .map(|key| (*key).to_string())
-                    .collect::<Vec<_>>()
-            });
-        match from_registry {
-            Some(keys) => keys,
-            // Fall back to the per-provider default env var
-            // (`<PROVIDER_ID>_API_KEY`, snake-cased), so models.json-only
-            // providers keep an ambient env auth surface.
-            None => vec![default_env_var_for_provider(&self.provider_id)],
+/// The api-key env vars a catalog provider reads (bearer vars excluded, they
+/// resolve to headers). Shared by [`CatalogProviderEntry`] and the lazy
+/// catalog handle
+/// ([`LazyCatalogProvider`](super::lazy::LazyCatalogProvider)) so the two
+/// cannot drift.
+fn catalog_env_keys(provider_id: &str) -> Vec<String> {
+    let bearer: Vec<&str> = env_api_keys::bearer_env_vars(provider_id);
+    let from_registry = env_api_keys::all()
+        .into_iter()
+        .find(|(id, _)| *id == provider_id)
+        .map(|(_, keys)| {
+            keys.iter()
+                // Bearer env vars resolve to headers, not api keys.
+                .filter(|key| !bearer.contains(key))
+                .map(|key| (*key).to_string())
+                .collect::<Vec<_>>()
+        });
+    match from_registry {
+        Some(keys) => keys,
+        // Fall back to the per-provider default env var
+        // (`<PROVIDER_ID>_API_KEY`, snake-cased), so models.json-only
+        // providers keep an ambient env auth surface.
+        None => vec![default_env_var_for_provider(provider_id)],
+    }
+}
+
+/// The [`crate::ai::provider::Provider::api_key_auth`] value of a catalog
+/// provider: one api-key method labelled with the display name, carrying the
+/// provider's env vars. Shared by [`CatalogProviderEntry`] and the lazy
+/// catalog handle.
+pub(crate) fn catalog_api_key_auth(provider_id: &str, display_name: &str) -> Vec<ApiKeyAuth> {
+    let env_keys = catalog_env_keys(provider_id);
+    let bearer_env_vars: Vec<String> = env_api_keys::bearer_env_vars(provider_id)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if env_keys.is_empty() && bearer_env_vars.is_empty() {
+        Vec::new()
+    } else {
+        vec![ApiKeyAuth::new(format!("{display_name} API key"), env_keys)
+            .with_bearer_env_vars(bearer_env_vars)]
+    }
+}
+
+/// Credential-specific availability (upstream `filterModels`) for a catalog
+/// provider: GitHub Copilot's API exposes the model ids a subscription may use
+/// in the OAuth credential's `availableModelIds` extra field; when present,
+/// only those models are available. Every other provider lists its full
+/// catalog. Shared by [`CatalogProviderEntry`] and the lazy catalog handle.
+pub(crate) fn catalog_filter_models(
+    provider_id: &str,
+    models: Vec<Model>,
+    credential: Option<&crate::ai::auth::StoredCredential>,
+) -> Vec<Model> {
+    if provider_id == "github-copilot" {
+        if let Some(crate::ai::auth::StoredCredential::OAuth(credential)) = credential {
+            if let Some(ids) = credential
+                .extra
+                .get("availableModelIds")
+                .and_then(serde_json::Value::as_array)
+            {
+                let available: std::collections::BTreeSet<&str> =
+                    ids.iter().filter_map(serde_json::Value::as_str).collect();
+                return models
+                    .into_iter()
+                    .filter(|model| available.contains(model.id.as_str()))
+                    .collect();
+            }
         }
     }
+    models
 }
 
 /// The per-provider default api-key env var: the provider id uppercased and
@@ -484,39 +536,11 @@ impl crate::ai::provider::Provider for CatalogProviderEntry {
         models: Vec<Model>,
         credential: Option<&crate::ai::auth::StoredCredential>,
     ) -> Vec<Model> {
-        if self.provider_id == "github-copilot" {
-            if let Some(crate::ai::auth::StoredCredential::OAuth(credential)) = credential {
-                if let Some(ids) = credential
-                    .extra
-                    .get("availableModelIds")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    let available: std::collections::BTreeSet<&str> =
-                        ids.iter().filter_map(serde_json::Value::as_str).collect();
-                    return models
-                        .into_iter()
-                        .filter(|model| available.contains(model.id.as_str()))
-                        .collect();
-                }
-            }
-        }
-        models
+        catalog_filter_models(&self.provider_id, models, credential)
     }
 
     fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
-        let env_keys = self.env_keys();
-        let bearer_env_vars: Vec<String> = env_api_keys::bearer_env_vars(&self.provider_id)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        if env_keys.is_empty() && bearer_env_vars.is_empty() {
-            Vec::new()
-        } else {
-            vec![
-                ApiKeyAuth::new(format!("{} API key", self.display_name), env_keys)
-                    .with_bearer_env_vars(bearer_env_vars),
-            ]
-        }
+        catalog_api_key_auth(&self.provider_id, &self.display_name)
     }
 
     fn oauth_flow(&self) -> Option<crate::ai::auth::OAuthFlowBox> {
@@ -572,8 +596,9 @@ impl crate::ai::provider::Provider for CatalogProviderEntry {
 }
 
 /// Terminate a catalog request that cannot be dispatched with a typed `Error`
-/// event (unknown/catalog-uncompiled api).
-fn catalog_stream_error(
+/// event (unknown/catalog-uncompiled api, or a broken embedded resource the
+/// lazy catalog handle found on materialization).
+pub(crate) fn catalog_stream_error(
     model: &Model,
     message_text: String,
 ) -> pir_ai_types::event_stream::AssistantMessageEventStream {

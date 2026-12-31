@@ -1730,7 +1730,10 @@ mod tests {
     #[test]
     fn status_refreshes_log_bytes_on_terminal_record() {
         let id = "job-1798595463-175292-0";
-        for (tag, status) in [("abort", JobStatus::Killed), ("completion", JobStatus::Exited)] {
+        for (tag, status) in [
+            ("abort", JobStatus::Killed),
+            ("completion", JobStatus::Exited),
+        ] {
             let (root, store) = terminal_fixture(tag, id, status);
             let meta = store.status(id).expect("status");
             assert_eq!(meta.status, status);
@@ -1754,7 +1757,10 @@ mod tests {
         let reaped = store.reap(id, 1024, 10).expect("reap");
         assert_eq!(reaped.log.bytes, 13);
         assert_eq!(reaped.meta.log_bytes, 13);
-        assert_eq!(read_meta(&store.job_dir(id).unwrap()).unwrap().log_bytes, 13);
+        assert_eq!(
+            read_meta(&store.job_dir(id).unwrap()).unwrap().log_bytes,
+            13
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

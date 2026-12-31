@@ -512,11 +512,21 @@ struct PreviousRequest {
 /// saturating. Usage rows come from providers and session logs, so a hostile
 /// or corrupt row at the counter ceiling must clamp rather than overflow
 /// (debug panic) or wrap (release).
-fn prompt_tokens_saturating(usage: &crate::ai::types::Usage) -> u64 {
+fn prompt_tokens_saturating(usage: &pir_ai_types::Usage) -> u64 {
     usage
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
+}
+
+/// Test seam for [`prompt_tokens_saturating`]: the counter-ceiling clamp is
+/// only observable through this arithmetic, and the caller is the crate's
+/// integration test (`crates/pir-core/tests/agent_session_cache_waste.rs`),
+/// which never links the crate with `cfg(test)`. `#[doc(hidden)] pub` follows
+/// the in-repo seam convention (cf. `lock_is_reclaimable_for_test`).
+#[doc(hidden)]
+pub fn prompt_tokens_saturating_for_tests(usage: &pir_ai_types::Usage) -> u64 {
+    prompt_tokens_saturating(usage)
 }
 
 /// Cumulative cache waste across the session (upstream `computeCacheWaste`).
@@ -604,36 +614,4 @@ pub fn compute_cache_waste(
         }
     }
     totals
-}
-
-#[cfg(test)]
-mod cache_waste_overflow {
-    use super::prompt_tokens_saturating;
-    use crate::ai::types::Usage;
-
-    /// A usage row at the counter ceiling: the pre-fix `input + cache_read +
-    /// cache_write` panicked here (`attempt to add with overflow`, debug) and
-    /// wrapped (release). It must clamp instead.
-    #[test]
-    fn prompt_tokens_saturates_at_u64_max() {
-        let usage = Usage {
-            input: u64::MAX,
-            cache_read: u64::MAX,
-            cache_write: u64::MAX,
-            ..Default::default()
-        };
-        assert_eq!(prompt_tokens_saturating(&usage), u64::MAX);
-    }
-
-    #[test]
-    fn prompt_tokens_sums_normal_rows() {
-        let usage = Usage {
-            input: 10,
-            cache_read: 20,
-            cache_write: 30,
-            output: 40,
-            ..Default::default()
-        };
-        assert_eq!(prompt_tokens_saturating(&usage), 60);
-    }
 }

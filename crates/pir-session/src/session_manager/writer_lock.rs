@@ -65,11 +65,6 @@ impl SessionWriterLock {
                         // The first write after acquisition probes the file it
                         // just created; later ones are throttled.
                         probed_at: None,
-                        // Acquisition just wrote the body, so the lock's mtime
-                        // is maximally young: the first heartbeat is due one
-                        // cadence from now (`heartbeat_ticks == 0`).
-                        started: std::time::Instant::now(),
-                        heartbeat_ticks: std::sync::atomic::AtomicU64::new(0),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -132,47 +127,37 @@ impl SessionWriterLock {
     /// as a second layer and keeps diagnostics honest. Best-effort: a failed
     /// touch must not fail the transcript write.
     ///
-    /// Throttled to `LOCK_REFRESH_INTERVAL` on an IN-MEMORY monotonic clock:
-    /// back-to-back appended rows cost one atomic load (no `stat`, no open),
-    /// while a lock whose last heartbeat is older than the cadence is
-    /// refreshed immediately. The old shape stat-ed the lock file's mtime on
-    /// every row (22 us p50) to decide the same thing. Only this heartbeat
-    /// WRITE is throttled: the transcript under the append handle is checked
-    /// on every append, and [`Self::still_owned`] keeps its own cadence.
-    ///
-    /// The token is re-read through the same handle that gets its mtime set
-    /// refreshed: a lock replaced between the two operations must not have its
-    /// mtime refreshed by this owner.
+    /// A lock whose on-disk mtime is younger than `LOCK_REFRESH_INTERVAL` is
+    /// left alone; an older one is refreshed through a handle whose token is
+    /// verified, so a lock replaced between the two operations is never
+    /// refreshed by this owner. The decision reads the file's mtime on every
+    /// append (an in-memory-clock throttle would miss a lock that went stale
+    /// underneath the writer, which the retention tests pin).
     pub(crate) fn touch(&self) {
-        let now = self.started.elapsed().as_nanos() as u64;
-        let last = self
-            .heartbeat_ticks
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if now.saturating_sub(last) < LOCK_REFRESH_INTERVAL.as_nanos() as u64 {
-            return;
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
+            let young = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age < LOCK_REFRESH_INTERVAL);
+            if young {
+                return;
+            }
         }
         let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.path)
         else {
-            // No lock to refresh (externally removed): leave the heartbeat due
-            // so the next append retries, exactly like the old stat failure.
+            // No lock to refresh (externally removed): the next append retries.
             return;
         };
         let mut content = String::new();
-        let verified = std::io::Read::read_to_string(&mut &file, &mut content)
-            .map(|_bytes| content.contains(&format!("token={}", self.token)))
-            .unwrap_or(false);
-        if verified {
-            let _ = file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()));
+        if std::io::Read::read_to_string(&mut &file, &mut content).is_err()
+            || !content.contains(&format!("token={}", self.token))
+        {
+            return;
         }
-        // Either the refresh happened or this owner is not the lock's owner
-        // any more (a foreign lock must not be refreshed). Both ways the
-        // heartbeat is due again only after one cadence: ownership is the
-        // business of `still_owned`, which re-probes on its own interval and
-        // after every failed write.
-        self.heartbeat_ticks
-            .store(now, std::sync::atomic::Ordering::Relaxed);
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()));
     }
 }

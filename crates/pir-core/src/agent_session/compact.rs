@@ -1775,6 +1775,29 @@ pub(super) fn install_compaction_signal(
     compaction_signal
 }
 
+/// Test seam for [`record_compaction_cancel`]: the claim→install window is
+/// only reachable through these two helpers, and the caller is the crate's
+/// integration test (`crates/pir-core/tests/agent_session_compact_cancel.rs`),
+/// which never links the crate with `cfg(test)` (`#[doc(hidden)] pub` follows
+/// the in-repo seam convention).
+#[doc(hidden)]
+pub fn record_compaction_cancel_for_tests(
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+    signal: &std::sync::Mutex<AbortSignal>,
+) {
+    record_compaction_cancel(run_abort_requested, signal);
+}
+
+/// Test seam for [`install_compaction_signal`]; same rationale as
+/// [`record_compaction_cancel_for_tests`].
+#[doc(hidden)]
+pub fn install_compaction_signal_for_tests(
+    signal: &std::sync::Mutex<AbortSignal>,
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+) -> AbortSignal {
+    install_compaction_signal(signal, run_abort_requested)
+}
+
 impl Drop for ManualCompactionClaim {
     fn drop(&mut self) {
         self.release();
@@ -2253,49 +2276,4 @@ pub(crate) async fn persist_failed_summarization_usage(
     }
     let mut guard = session.lock().await;
     append_failed_summarization_usage(&mut guard, model, usage);
-}
-
-#[cfg(test)]
-mod cancel_window_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
-
-    /// rv-core-a P3: a cancel that lands BETWEEN the manual claim's CAS and
-    /// the fresh signal install must stop the compaction. `abort_compaction`'s
-    /// SESSION_COMPACTING branch records the request (and fires the current
-    /// signal); the install's re-check aborts the fresh signal the summarizer
-    /// pipeline is about to await.
-    #[test]
-    fn cancel_between_claim_and_install_reaches_the_fresh_signal() {
-        let signal = Mutex::new(AbortSignal::new());
-        let requested = AtomicBool::new(false);
-        // The window: the claim is held (state SESSION_COMPACTING), no fresh
-        // signal installed yet. This is exactly what `abort_compaction` runs.
-        record_compaction_cancel(&requested, &signal);
-        assert!(signal.lock().expect("signal").is_aborted());
-        // `compact()` now installs the fresh signal: the recorded cancel must
-        // abort it, or the summarizer would run to completion.
-        let fresh = install_compaction_signal(&signal, &requested);
-        assert!(
-            fresh.is_aborted(),
-            "the cancel recorded in the claim→install window must stop the compaction"
-        );
-        assert!(!requested.load(Ordering::SeqCst), "the request is consumed");
-        assert!(
-            signal.lock().expect("signal").is_aborted(),
-            "the session's installed signal is the cancelled one"
-        );
-    }
-
-    /// Without a recorded cancel the fresh signal stays live (no spurious
-    /// abort), and the request flag is consumed.
-    #[test]
-    fn install_without_a_recorded_cancel_keeps_the_signal_live() {
-        let signal = Mutex::new(AbortSignal::new());
-        let requested = AtomicBool::new(false);
-        let fresh = install_compaction_signal(&signal, &requested);
-        assert!(!fresh.is_aborted());
-        assert!(!requested.load(Ordering::SeqCst));
-    }
 }

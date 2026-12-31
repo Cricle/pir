@@ -453,8 +453,11 @@ fn print_dispatches_native_todos_command_without_a_model_request() {
         request_count == 0,
         "the native command must consume the turn (zero model requests), got {request_count}"
     );
+    // `todos` no longer requires a UI: in print mode it reports the current
+    // (empty) list on the stderr command channel. Pin the exact envelope AND
+    // payload — an unrelated line containing "todos" must not satisfy this.
     assert!(
-        stderr.contains("[ext] command:todos: /todos requires interactive mode"),
+        stderr.contains("[ext] command:todos: No todos yet. Ask the agent to add some!"),
         "native command output missing from stderr: {stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);

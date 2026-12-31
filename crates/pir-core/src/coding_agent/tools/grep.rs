@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{
-    format_size, tool_output_max_bytes, truncate_head,
-};
+use crate::coding_agent::truncate::{format_size, tool_output_max_bytes, truncate_head};
 
 use super::abort_watcher::AbortWatcherGuard;
 use super::grep_engine::{search_matches, SearchRequest};

@@ -2577,17 +2577,34 @@ pub fn preprocess_args(args: Vec<String>) -> (Vec<String>, BTreeMap<String, Stri
     // Explicit `-e builtin:*` entries stay; a duplicate is deduped by the
     // loader. The one-shot `PIR_START_PLAN` tells the mode host to enter the
     // mode once the first session binds.
-    if cleaned.iter().any(|arg| arg == "--plan") {
+    //
+    // Only the flag region counts: after `--` every token is a positional
+    // (prompt text), so `pir -- --plan` must neither load the builtins nor
+    // set the one-shot, and the appended `-e` pairs must land BEFORE the
+    // terminator (appending them after it would turn them into prompt words).
+    let terminator = cleaned.iter().position(|arg| arg == "--");
+    let flag_region_end = terminator.unwrap_or(cleaned.len());
+    if cleaned[..flag_region_end].iter().any(|arg| arg == "--plan") {
+        let mut extra: Vec<String> = Vec::new();
         for builtin in ["builtin:mode", "builtin:plan"] {
-            let present = cleaned.iter().enumerate().any(|(index, arg)| {
-                arg == builtin
-                    && index > 0
-                    && (cleaned[index - 1] == "-e" || cleaned[index - 1] == "--extension")
-            });
+            let present = cleaned[..flag_region_end]
+                .iter()
+                .enumerate()
+                .any(|(index, arg)| {
+                    arg == builtin
+                        && index > 0
+                        && (cleaned[index - 1] == "-e" || cleaned[index - 1] == "--extension")
+                });
             if !present {
-                cleaned.push("-e".to_owned());
-                cleaned.push(builtin.to_owned());
+                extra.push("-e".to_owned());
+                extra.push(builtin.to_owned());
             }
+        }
+        match terminator {
+            Some(at) => {
+                cleaned.splice(at..at, extra);
+            }
+            None => cleaned.extend(extra),
         }
         std::env::set_var("PIR_START_PLAN", "1");
     }
@@ -2598,6 +2615,11 @@ mod mcp_runtime;
 #[allow(unused_imports)] // glob re-export keeps each item's own visibility
 pub use mcp_runtime::*;
 
+// Test-only module. The bare `#[cfg(test)]` line makes the test region
+// explicit to the source-hygiene scanner (whose `.expect(` exemption starts
+// at that line); it intersects with the feature gate below, so the compiled
+// code is unchanged.
+#[cfg(test)]
 #[cfg(all(test, feature = "cli"))]
 mod session_command_flag_tests {
     use super::*;
@@ -2614,8 +2636,7 @@ mod session_command_flag_tests {
         // `pir session --session <id>` used to print the storage report and
         // ignore the id (exit 0), which read as "not found, but fine".
         let cli = parsed(&["session", "--session", "abc"]);
-        let error =
-            validate_parsed_flags(&cli).expect_err("--session is ignored by `pir session`");
+        let error = validate_parsed_flags(&cli).expect_err("--session is ignored by `pir session`");
         assert!(error.contains("--session"), "{error}");
         assert!(error.contains("pir session"), "{error}");
         assert!(error.contains("pir --session <id>"), "{error}");
@@ -2625,11 +2646,8 @@ mod session_command_flag_tests {
     fn session_command_accepts_the_plain_status_report() {
         assert!(validate_parsed_flags(&parsed(&["session"])).is_ok());
         // `--session-dir` is the one session-shaped flag this command honors.
-        assert!(validate_parsed_flags(&parsed(&[
-            "session",
-            "--session-dir",
-            "./sessions"
-        ]))
-        .is_ok());
+        assert!(
+            validate_parsed_flags(&parsed(&["session", "--session-dir", "./sessions"])).is_ok()
+        );
     }
 }

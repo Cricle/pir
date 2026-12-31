@@ -1048,7 +1048,11 @@ fn parse_mime_type_list(bytes: &[u8]) -> Vec<String> {
 /// Run a read-only clipboard command with a hard timeout and a stdout cap
 /// (upstream `runClipboardCommand`: 50 MiB, kill on timeout, `undefined` on
 /// any failure). Stdin is /dev/null so no writer can wait on us.
-pub(crate) fn run_clipboard_capture(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+pub(crate) fn run_clipboard_capture(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     use std::process::Stdio;
     let mut command = std::process::Command::new(program);
     command
@@ -1217,9 +1221,12 @@ mod osc52_sink_tests {
         };
         set_osc52_sink(Some(sink));
         let mut out = Osc52Out;
-        out.write_all(b"\x1b]52;c;QUJD\x07").expect("in-memory sink");
+        out.write_all(b"\x1b]52;c;QUJD\x07")
+            .expect("in-memory sink");
         set_osc52_sink(None);
-        let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(seen.as_slice(), ["\x1b]52;c;QUJD\x07".to_string()]);
     }
 }

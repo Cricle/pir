@@ -1662,7 +1662,6 @@ pub fn models_schema() -> Value {
 /// The key grammar below mirrors [`pir_keymap::parse_chord`]: the same
 /// modifier aliases, named keys, `f1`-`f12`, single characters and literal
 /// `+`, the same rejection of `clear` and of duplicate modifiers.
-
 /// Every modifier spelling [`pir_keymap::parse_chord`] accepts. Longer
 /// spellings come first so the alternation cannot stop at a prefix (`cmd`
 /// would otherwise shadow `command` if it were listed first).

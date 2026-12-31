@@ -335,8 +335,7 @@ impl Drop for ChildGuard {
         // shutdown protocol for a stdio MCP server, and a healthy server may
         // take up to ~1 s for its own teardown on a loaded box. No external
         // process runs in this window.
-        let cooperative_deadline =
-            std::time::Instant::now() + COOPERATIVE_CLOSE_BUDGET;
+        let cooperative_deadline = std::time::Instant::now() + COOPERATIVE_CLOSE_BUDGET;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {

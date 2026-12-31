@@ -16,7 +16,9 @@
 
 use crate::delta::apply_immutable_batches;
 use crate::errors::{StorageError, StorageRequestError};
-use crate::ids::{ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId, MAX_WIRE_INTEGER};
+use crate::ids::{
+    ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId, MAX_WIRE_INTEGER,
+};
 use crate::storage::scan::{page_of_owned, scan_start, ScanStart};
 use crate::types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,

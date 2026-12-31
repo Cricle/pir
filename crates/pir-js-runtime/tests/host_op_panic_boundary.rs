@@ -14,7 +14,9 @@ fn panicking_host_op_becomes_an_eio_envelope() {
         .expect_err("a panicking op must not unwind past the boundary");
     assert_eq!(error.code, "EIO");
     assert!(
-        error.message.contains("fs.writeFile panicked: boom in an op"),
+        error
+            .message
+            .contains("fs.writeFile panicked: boom in an op"),
         "{}",
         error.message
     );

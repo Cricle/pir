@@ -595,12 +595,11 @@ pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(JsonValue::as_str) {
                             if text.chars().count() > FINAL_MESSAGE_TEXT_CAP {
-                                block["text"] = JsonValue::String(
-                                    truncate_chars_with_omitted_marker(
+                                block["text"] =
+                                    JsonValue::String(truncate_chars_with_omitted_marker(
                                         text,
                                         FINAL_MESSAGE_TEXT_CAP,
-                                    ),
-                                );
+                                    ));
                             }
                         }
                         true

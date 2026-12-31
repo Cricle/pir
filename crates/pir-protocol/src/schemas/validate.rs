@@ -656,7 +656,15 @@ mod tests {
 
         // Every version outside the supported range is rejected with the same
         // rule (and message) the server direction uses.
-        for version in [0, 1, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1, 9, 99, i64::MAX] {
+        for version in [
+            0,
+            1,
+            PROTOCOL_VERSION - 1,
+            PROTOCOL_VERSION + 1,
+            9,
+            99,
+            i64::MAX,
+        ] {
             if version == PROTOCOL_VERSION {
                 continue;
             }

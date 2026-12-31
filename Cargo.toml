@@ -626,6 +626,14 @@ harness = false
 name = "sdk_benchmark"
 harness = false
 
+[[bench]]
+name = "main_path_bench"
+harness = false
+
+[[bench]]
+name = "coverage_bench"
+harness = false
+
 # Standalone SQLite trigram-vs-LIKE evaluation harness (PIR-BIN-021 follow-up,
 # lane-builtin cycle77). Not a criterion bench: a plain binary driven by the
 # corpus/out dirs on the command line, so the numbers stay reproducible.

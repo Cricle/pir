@@ -127,11 +127,7 @@ pub fn write_private_text_atomic(path: &Path, contents: &str) -> io::Result<()> 
     write_text_atomic_impl(path, contents, Some(0o600))
 }
 
-fn write_text_atomic_impl(
-    path: &Path,
-    contents: &str,
-    create_mode: Option<u32>,
-) -> io::Result<()> {
+fn write_text_atomic_impl(path: &Path, contents: &str, create_mode: Option<u32>) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -5,10 +5,7 @@
 
 #[test]
 fn ctx_tool_names_are_pinned_by_name_not_position() {
-    assert_eq!(
-        pir_builtin_context_mode::CTX_BATCH_TOOL_NAME,
-        "ctx_batch"
-    );
+    assert_eq!(pir_builtin_context_mode::CTX_BATCH_TOOL_NAME, "ctx_batch");
     assert_eq!(
         pir_builtin_context_mode::CTX_FETCH_AND_INDEX_TOOL_NAME,
         "ctx_fetch_and_index"

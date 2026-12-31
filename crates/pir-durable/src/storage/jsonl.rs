@@ -1441,7 +1441,8 @@ pub async fn replace_sidecar_file(directory: &Path, fsync: bool, file: &str, con
             .create_new(true)
             .open(&temporary)
             .await?;
-        target.write_all(content.as_bytes()).await?;        target.flush().await?;
+        target.write_all(content.as_bytes()).await?;
+        target.flush().await?;
         if fsync {
             target.sync_all().await?;
         }
@@ -1513,12 +1514,16 @@ pub fn reset_parent_dir_sync_calls() {
     PARENT_DIR_SYNC_CALLS.with(|calls| calls.set(0));
 }
 
+/// One-shot recovery test hook shared by [`BEFORE_WATERMARK`] and
+/// [`BEFORE_REPLAY`] (named so the hook type is not spelled out inline).
+type RecoveryHook = Box<dyn FnOnce(&Path)>;
+
 thread_local! {
     /// Test seam (recovery watermark): a one-shot hook invoked with the main
     /// log's path immediately after the replay scan and immediately before
     /// recovery reads the length watermark, so a test can simulate another
     /// writer appending a marker inside that window.
-    static BEFORE_WATERMARK: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+    static BEFORE_WATERMARK: std::cell::RefCell<Option<RecoveryHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1530,7 +1535,7 @@ thread_local! {
 /// recovery attempt that reaches the watermark, so the retry the hook causes
 /// sees a stable log.
 #[doc(hidden)]
-pub fn set_before_watermark_hook(hook: Option<Box<dyn FnOnce(&Path)>>) {
+pub fn set_before_watermark_hook(hook: Option<RecoveryHook>) {
     BEFORE_WATERMARK.with(|slot| *slot.borrow_mut() = hook);
 }
 
@@ -1548,7 +1553,7 @@ thread_local! {
     /// storage directory after the sidecar scan and immediately before the
     /// replay scan, so a test can simulate another writer appending a sidecar
     /// line and then its marker inside that window.
-    static BEFORE_REPLAY: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+    static BEFORE_REPLAY: std::cell::RefCell<Option<RecoveryHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1558,7 +1563,7 @@ thread_local! {
 /// and its replay scan, and exactly that window is the "marker replayed against
 /// a sidecar list that predates it" bug this seam guards.
 #[doc(hidden)]
-pub fn set_before_replay_hook(hook: Option<Box<dyn FnOnce(&Path)>>) {
+pub fn set_before_replay_hook(hook: Option<RecoveryHook>) {
     BEFORE_REPLAY.with(|slot| *slot.borrow_mut() = hook);
 }
 
@@ -1983,7 +1988,9 @@ fn is_reclaim_file_name(name: &str) -> bool {
     let Some((sidecar, pid)) = prefix.rsplit_once('.') else {
         return false;
     };
-    !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) && is_sidecar_file_name(sidecar)
+    !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && is_sidecar_file_name(sidecar)
 }
 
 fn is_canonical_id(text: &str) -> bool {

@@ -246,8 +246,7 @@ impl TuiCore {
             // ends in the same state as the clear without the visible
             // full-screen flash (measured 13 `2J` flashes in a 25 tok/s
             // turn — one per row the answer grew).
-            let geometry_changed =
-                self.previous_width != width || self.previous_height != height;
+            let geometry_changed = self.previous_width != width || self.previous_height != height;
             if forced_clear {
                 // Same rule as the main path's clearing full render: a
                 // windowed (tail-only) surface has no rows above the band to

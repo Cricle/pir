@@ -727,19 +727,21 @@ mod tests {
 
     #[test]
     fn the_panel_renders_the_queue_marker_and_plan_details() {
-        let mut plan = PlanFile::default();
-        plan.plan = "1. read\n2. write".to_owned();
-        plan.approval = Some("p1".to_owned());
-        plan.approach = Some("extract a helper".to_owned());
-        plan.files = vec![pir_builtin_mode::PlanFileEntry {
-            path: "src/lib.rs".to_owned(),
-            change: "add the helper".to_owned(),
-        }];
-        plan.diff = Some("+ fn helper() {}".to_owned());
-        plan.tasks = vec![PlanTask {
-            acceptance: Some("cargo test helper".to_owned()),
-            ..PlanTask::new(1, "read the file")
-        }];
+        let plan = PlanFile {
+            plan: "1. read\n2. write".to_owned(),
+            approval: Some("p1".to_owned()),
+            approach: Some("extract a helper".to_owned()),
+            files: vec![pir_builtin_mode::PlanFileEntry {
+                path: "src/lib.rs".to_owned(),
+                change: "add the helper".to_owned(),
+            }],
+            diff: Some("+ fn helper() {}".to_owned()),
+            tasks: vec![PlanTask {
+                acceptance: Some("cargo test helper".to_owned()),
+                ..PlanTask::new(1, "read the file")
+            }],
+            ..PlanFile::default()
+        };
         let (values, done) = decided();
         let panel = approvals_panel_for_tests(
             vec![plan_record("p1"), worker_record("w1")],

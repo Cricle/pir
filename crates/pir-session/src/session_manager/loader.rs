@@ -660,10 +660,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let directory = std::env::temp_dir().join(format!(
-            "pir-session-{tag}-{}-{stamp}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("pir-session-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create fixture directory");
         let path = directory.join("oversized.jsonl");
         let mut file = std::fs::File::create(&path).expect("create session file");

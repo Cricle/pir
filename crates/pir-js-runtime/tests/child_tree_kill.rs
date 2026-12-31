@@ -140,7 +140,11 @@ fn teardown_kills_grandchildren() {
         probe.display()
     );
     let started = runtime
-        .invoke("child", "spawnStart", &json!({ "cmd": line, "shell": true }))
+        .invoke(
+            "child",
+            "spawnStart",
+            &json!({ "cmd": line, "shell": true }),
+        )
         .expect("spawn the shell wrapper");
     let id = started["id"].as_u64().expect("child id");
 
@@ -159,7 +163,10 @@ fn teardown_kills_grandchildren() {
     pir_js_runtime::pir_node::modules::child::release_generation(GENERATION);
 
     let gone = wait_until(Duration::from_secs(10), || !probe_running(&image));
-    eprintln!("[tree-kill] grandchild {image} alive after teardown: {}", !gone);
+    eprintln!(
+        "[tree-kill] grandchild {image} alive after teardown: {}",
+        !gone
+    );
     assert!(
         gone,
         "the grandchild survived release_generation (orphan tree: {image})"

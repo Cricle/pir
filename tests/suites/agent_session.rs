@@ -803,9 +803,11 @@ async fn compaction_hook_invoked_and_persisted_over_threshold() {
     }));
     let session = SessionManager::create(".", &temp.0).expect("create session");
     let path = session.path().to_path_buf();
-    // Tiny context window + reserve 1 => every context exceeds the budget.
+    // A window the summarizer accepts (8192 >= 5632) with a matching reserve:
+    // 8192 - 8129 keeps the original 63-token threshold, so every context still
+    // exceeds the budget exactly as it did on the 64/1 fixture.
     let mut model = fake_model();
-    model.context_window = 64;
+    model.context_window = 8_192;
     let agent = Arc::new(AgentSession::new(AgentSessionConfig {
         performance: Default::default(),
         provider_registry: registry,
@@ -816,7 +818,7 @@ async fn compaction_hook_invoked_and_persisted_over_threshold() {
         session: Some(session),
         compaction: Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_129,
             keep_recent_tokens: 8,
         }),
         max_turns: 4,
@@ -3452,9 +3454,11 @@ async fn threshold_triggering_provider_request_materializes_the_projection_once(
     }));
     let session = SessionManager::create(".", &temp.0).expect("create session");
     let path = session.path().to_path_buf();
-    // Tiny window + reserve 1: every request exceeds the budget.
+    // A window the summarizer accepts (8192 >= 5632) with a matching reserve:
+    // 8192 - 8129 keeps the original 63-token threshold, so every request still
+    // exceeds the budget exactly as it did on the 64/1 fixture.
     let mut model = fake_model();
-    model.context_window = 64;
+    model.context_window = 8_192;
     let agent = AgentSession::new(AgentSessionConfig {
         performance: Default::default(),
         provider_registry: registry,
@@ -3465,7 +3469,7 @@ async fn threshold_triggering_provider_request_materializes_the_projection_once(
         session: Some(session),
         compaction: Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_129,
             keep_recent_tokens: 8,
         }),
         max_turns: 4,
@@ -6871,7 +6875,8 @@ async fn in_loop_threshold_swap_with_stale_rebuilt_context_does_not_write_into_r
     // Keep a wide margin: the prompt-start gate sees the seed history plus
     // this run's tool declarations only, while the first loop turn also
     // carries the (large) starting prompt and must cross the threshold.
-    model.context_window = 1_000;
+    // 8192 - 7193 keeps the original 999-token threshold on a legal window.
+    model.context_window = 8_192;
     let agent = Arc::new(AgentSession::new_with_plugins(
         AgentSessionConfig {
             performance: Default::default(),
@@ -6883,7 +6888,7 @@ async fn in_loop_threshold_swap_with_stale_rebuilt_context_does_not_write_into_r
             session: Some(first),
             compaction: Some(pir::compaction::CompactionConfig {
                 enabled: true,
-                reserve_tokens: 1,
+                reserve_tokens: 7_193,
                 keep_recent_tokens: 8,
             }),
             max_turns: 6,
@@ -7010,7 +7015,8 @@ async fn threshold_compaction_retry_after_failed_append_does_not_write_into_repl
     // Same sizing as the stale-rebuilt test above: the prompt-start gate
     // (seed + tool declarations) is below the usable window; the first loop
     // turn additionally carries the large starting prompt and crosses.
-    model.context_window = 1_000;
+    // 8192 - 7193 keeps the original 999-token threshold on a legal window.
+    model.context_window = 8_192;
     let (failed_recorder, plugin_failures) =
         PluginEventRecorder::new("threshold-failed-recorder", &["session_compact_failed"]);
     let agent = Arc::new(AgentSession::new_with_plugins(
@@ -7024,7 +7030,7 @@ async fn threshold_compaction_retry_after_failed_append_does_not_write_into_repl
             session: Some(first),
             compaction: Some(pir::compaction::CompactionConfig {
                 enabled: true,
-                reserve_tokens: 1,
+                reserve_tokens: 7_193,
                 keep_recent_tokens: 8,
             }),
             max_turns: 6,
@@ -7176,7 +7182,9 @@ async fn in_loop_threshold_compaction_still_succeeds_without_swap() {
     let mut model = fake_model();
     // Seed history ~408 tokens < 469; the ~315-char starting prompt pushes
     // the first loop turn to ~487, comfortably over the 469-token budget.
-    model.context_window = 470;
+    // A legal summarizer window with the matching reserve keeps that 469-token
+    // threshold (8192 - 7723 = 469) and the same 3/4 x 469 chunk budget.
+    model.context_window = 8_192;
     let agent = Arc::new(AgentSession::new_with_plugins(
         AgentSessionConfig {
             performance: Default::default(),
@@ -7188,7 +7196,7 @@ async fn in_loop_threshold_compaction_still_succeeds_without_swap() {
             session: Some(session),
             compaction: Some(pir::compaction::CompactionConfig {
                 enabled: true,
-                reserve_tokens: 1,
+                reserve_tokens: 7_723,
                 keep_recent_tokens: 8,
             }),
             max_turns: 2,
@@ -7874,8 +7882,10 @@ async fn js_only_threshold_compaction_orders_its_lifecycle_events() {
     let mut session = SessionManager::create(".", &temp.0).expect("create session");
     seed_compactable_history(&mut session);
     let mut model = fake_model();
-    // Tiny window: the seeded history crosses the threshold at prompt start.
-    model.context_window = 64;
+    // The seeded history crosses the threshold at prompt start. A legal
+    // summarizer window with the matching reserve keeps the original 63-token
+    // threshold (8192 - 8129).
+    model.context_window = 8_192;
     let agent = AgentSession::new_with_plugins(
         AgentSessionConfig {
             performance: Default::default(),
@@ -7887,7 +7897,7 @@ async fn js_only_threshold_compaction_orders_its_lifecycle_events() {
             session: Some(session),
             compaction: Some(pir::compaction::CompactionConfig {
                 enabled: true,
-                reserve_tokens: 1,
+                reserve_tokens: 8_129,
                 keep_recent_tokens: 8,
             }),
             max_turns: 2,

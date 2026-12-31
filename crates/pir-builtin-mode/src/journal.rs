@@ -419,7 +419,7 @@ impl JournalState {
                 // (`Phase { verified }`, written by `mark_verified` after
                 // `judge_agent_passed`) follows and the pass names the judge
                 // delegation the journal recorded (see the `Phase` arm).
-                replay.pending_pass = pass.then(|| PendingPass {
+                replay.pending_pass = pass.then_some(PendingPass {
                     generation: self.generation,
                     call,
                 });
@@ -977,6 +977,37 @@ pub fn write_atomic_json(path: &Path, value: &serde_json::Value) -> std::io::Res
     write_atomic(path, &bytes, true)
 }
 
+/// Replace `to` with `from`, retrying the Windows sharing violations a
+/// concurrent writer (or a scanner briefly holding the destination) can cause:
+/// `MoveFileExW` reports `ERROR_ACCESS_DENIED`/`ERROR_SHARING_VIOLATION` even
+/// though the same rename succeeds a millisecond later. The retry is bounded
+/// (8 attempts, ~140 ms worst case) and only covers those errors; every other
+/// failure is returned unchanged.
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut delay = std::time::Duration::from_millis(2);
+        for attempt in 1..=8u32 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < 8
+                        && matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33)) =>
+                {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(40));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the loop returns on the last attempt")
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -1032,7 +1063,7 @@ fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
         }));
     };
     let result = (|| {
-        std::fs::rename(&tmp, path)?;
+        rename_replacing(&tmp, path)?;
         if sync {
             sync_parent_directory(parent)?;
         }

@@ -171,9 +171,9 @@ pub use pir_builtin_todo::{
     replay_from_entries, sanitize_terminal_text, snapshot_from_details, BatchItem, ReplayScan,
     Task, TaskAction, TaskStatus, TodoOp, TodoParams, TodoResponse, TodoState, TodoStats,
     TodoStatsSnapshot, TodoStore, COMMAND_NAME, DEFAULT_PROMPT_GUIDELINES, DEFAULT_PROMPT_SNIPPET,
-    MAX_ACTIVE_FORM_CHARS, MAX_BATCH_ITEMS, MAX_DESCRIPTION_CHARS,
-    MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS,
-    MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_DESCRIPTION, TOOL_LABEL, TOOL_NAME,
+    MAX_ACTIVE_FORM_CHARS, MAX_BATCH_ITEMS, MAX_DESCRIPTION_CHARS, MAX_METADATA_BYTES,
+    MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS, MAX_TASKS_PER_SESSION, MSG_NO_TODOS,
+    TOOL_DESCRIPTION, TOOL_LABEL, TOOL_NAME,
 };
 
 /// The engine-side result for one todo mutation: the crate builds the response

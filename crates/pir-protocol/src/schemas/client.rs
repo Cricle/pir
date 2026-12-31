@@ -92,10 +92,7 @@ mod tests {
             serde_json::json!({ "type": "hello", "version": PROTOCOL_VERSION })
         );
         let explicit = ClientHello::new(PROTOCOL_VERSION).expect("supported version");
-        assert_eq!(
-            serde_json::to_value(explicit).expect("serialize"),
-            value
-        );
+        assert_eq!(serde_json::to_value(explicit).expect("serialize"), value);
     }
 
     /// Supported version passes through the builder.

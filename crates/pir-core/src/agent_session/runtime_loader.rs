@@ -208,11 +208,8 @@ fn prune_extension_failure_cache(file: &mut ExtensionFailureCacheFile) -> bool {
             .map(|(key, entry)| (key.clone(), entry.mtime_secs, entry.mtime_nanos))
             .collect();
         // Newest first; the tail is evicted.
-        by_age.sort_by(|left, right| (right.1, right.2).cmp(&(left.1, left.2)));
-        for (key, _, _) in by_age
-            .into_iter()
-            .skip(EXTENSION_FAILURE_CACHE_MAX_ENTRIES)
-        {
+        by_age.sort_by_key(|entry| std::cmp::Reverse((entry.1, entry.2)));
+        for (key, _, _) in by_age.into_iter().skip(EXTENSION_FAILURE_CACHE_MAX_ENTRIES) {
             file.entries.remove(&key);
         }
     }
@@ -1389,9 +1386,12 @@ mod extension_failure_cache_tests {
         assert!(!file
             .entries
             .contains_key(&extension_failure_cache_key(&dir.join("ext-0.js"))));
-        assert!(file.entries.contains_key(&extension_failure_cache_key(
-            &dir.join(format!("ext-{}.js", EXTENSION_FAILURE_CACHE_MAX_ENTRIES + 4))
-        )));
+        assert!(file
+            .entries
+            .contains_key(&extension_failure_cache_key(&dir.join(format!(
+                "ext-{}.js",
+                EXTENSION_FAILURE_CACHE_MAX_ENTRIES + 4
+            )))));
     }
 
     /// Startup trim (the P3 caveat): a stale oversized cache must shrink even
@@ -1427,8 +1427,7 @@ mod extension_failure_cache_tests {
             "a 100-entry cache is trimmed"
         );
         let text = std::fs::read_to_string(&cache_path).expect("cache exists");
-        let trimmed: ExtensionFailureCacheFile =
-            serde_json::from_str(&text).expect("cache parses");
+        let trimmed: ExtensionFailureCacheFile = serde_json::from_str(&text).expect("cache parses");
         // The entry cap applies first, then the byte cap evicts the oldest
         // entries until the pretty-printed file fits.
         assert!(
@@ -1461,7 +1460,10 @@ mod extension_failure_cache_tests {
         for index in 0..EXTENSION_FAILURE_CACHE_MAX_ENTRIES {
             let path = dir.join(format!("byte-cap-extension-with-a-long-name-{index}.js"));
             std::fs::write(&path, "x").expect("fixture");
-            entries.insert(extension_failure_cache_key(&path), entry(index as u64, &reason));
+            entries.insert(
+                extension_failure_cache_key(&path),
+                entry(index as u64, &reason),
+            );
         }
         let mut file = ExtensionFailureCacheFile {
             version: EXTENSION_FAILURE_CACHE_VERSION,

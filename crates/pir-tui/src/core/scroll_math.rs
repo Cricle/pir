@@ -144,7 +144,6 @@ pub struct ViewportGeometry {
     pub max_offset: usize,
 }
 
-
 /// Transcript viewport geometry for one frame (upstream `ScrollView`'s
 /// `contentHeight`/`viewportHeight` pair plus the largest in-bounds
 /// `scrollTop`). THE single dock/transcript definition: the follow render
@@ -177,7 +176,14 @@ mod viewport_geometry_tests {
     /// `contentHeight - viewportHeight`.
     #[test]
     fn dock_anchoring_is_one_definition_at_round4_sizes() {
-        for (rows, dock) in [(40usize, 1usize), (40, 8), (24, 3), (15, 3), (10, 2), (5, 1)] {
+        for (rows, dock) in [
+            (40usize, 1usize),
+            (40, 8),
+            (24, 3),
+            (15, 3),
+            (10, 2),
+            (5, 1),
+        ] {
             for frame_len in [0usize, 1, 3, dock, rows - 1, rows, rows + 25, 200] {
                 let geometry = viewport_geometry(frame_len, dock, rows);
                 let dock_eff = dock.min(frame_len).min(rows - 1);
@@ -189,7 +195,9 @@ mod viewport_geometry_tests {
                 assert!(geometry.viewport_height >= 1);
                 assert_eq!(
                     geometry.max_offset,
-                    geometry.transcript_end.saturating_sub(geometry.viewport_height)
+                    geometry
+                        .transcript_end
+                        .saturating_sub(geometry.viewport_height)
                 );
                 // The painted dock rows are the last `dock_eff` frame rows and
                 // never overlap the transcript viewport.

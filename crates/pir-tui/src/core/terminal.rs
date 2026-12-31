@@ -122,9 +122,7 @@ impl Terminal {
     /// `PI_TUI_WRITE_LOG`, and participates in the queue's drop accounting.
     /// `None` when the writer thread is unavailable; the caller then falls
     /// back to its own stdout path.
-    pub(crate) fn clipboard_sink(
-        &self,
-    ) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
+    pub(crate) fn clipboard_sink(&self) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
         let writer = self.writer.clone()?;
         let log = std::sync::Arc::clone(&self.write_log);
         Some(std::sync::Arc::new(move |data: String| {

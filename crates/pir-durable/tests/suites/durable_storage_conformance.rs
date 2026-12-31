@@ -1541,12 +1541,23 @@ async fn jsonl_recovery_rejects_an_exhausted_sequence_as_corruption() {
 
     match JsonlStorage::open(dir.path()).await {
         Err(StorageError::Corruption(error)) => {
+            // The wire ceiling is enforced at DECODE (`Seq`'s
+            // `check_wire_integer`, ±2^53-1), so an out-of-range sequence is a
+            // typed deserialize failure and is reported as the malformed
+            // complete line — not as the `Invalid committed state` path that a
+            // duplicate conversation id takes. Recovery must still refuse the
+            // log as corruption (never "invalid caller request").
             assert!(
                 error
                     .message
-                    .contains("Invalid committed state at sequence 9223372036854775807"),
+                    .contains("Malformed complete main.jsonl line 1"),
                 "unexpected corruption message: {}",
                 error.message
+            );
+            let cause = error.cause.as_deref().unwrap_or_default();
+            assert!(
+                cause.contains("commit sequence") && cause.contains("wire-safe integer range"),
+                "the decoder must name the sequence ceiling: {cause}"
             );
         }
         other => panic!("expected StorageError::Corruption, got {other:?}"),

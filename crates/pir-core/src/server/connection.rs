@@ -645,7 +645,10 @@ mod tests {
             .expect("write hello");
         let mut decoder = ServerMessageDecoder::with_default_limits();
         let reply = read_one(&mut client, &mut decoder).await;
-        assert_eq!(reply.get("type").and_then(Value::as_str), Some("hello_error"));
+        assert_eq!(
+            reply.get("type").and_then(Value::as_str),
+            Some("hello_error")
+        );
         let error = reply.get("error").expect("error object");
         assert_eq!(error.get("code").and_then(Value::as_str), Some("version"));
         assert_eq!(
@@ -703,7 +706,10 @@ mod tests {
         }
         let mut decoder = ServerMessageDecoder::with_default_limits();
         let reply = read_one(&mut client, &mut decoder).await;
-        assert_eq!(reply.get("type").and_then(Value::as_str), Some("hello_error"));
+        assert_eq!(
+            reply.get("type").and_then(Value::as_str),
+            Some("hello_error")
+        );
         assert_eq!(
             reply
                 .get("error")

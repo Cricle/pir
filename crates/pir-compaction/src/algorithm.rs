@@ -380,8 +380,7 @@ impl<'a> CutEntryRef<'a> {
             is_context_edit,
             context_edit_target_id,
             has_replacement,
-            intrinsically_visible: !is_context_edit
-                && projected_message_count(source, None) > 0,
+            intrinsically_visible: !is_context_edit && projected_message_count(source, None) > 0,
             is_assistant,
             messages,
         }

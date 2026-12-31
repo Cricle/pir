@@ -56,7 +56,11 @@ fn a_capped_history_drops_the_oldest_terminal_records_first() {
     let mut events = Vec::new();
     for index in 0..300 {
         let id = format!("w{index}");
-        events.push(approval(&id, ApprovalKind::Worker, ApprovalState::Requested));
+        events.push(approval(
+            &id,
+            ApprovalKind::Worker,
+            ApprovalState::Requested,
+        ));
         events.push(approval(&id, ApprovalKind::Worker, ApprovalState::Approved));
     }
     events.push(approval("p1", ApprovalKind::Plan, ApprovalState::Requested));
@@ -100,7 +104,11 @@ fn a_capped_history_keeps_the_pending_record_visible() {
     )];
     for index in 0..300 {
         let id = format!("w{index}");
-        events.push(approval(&id, ApprovalKind::Worker, ApprovalState::Requested));
+        events.push(approval(
+            &id,
+            ApprovalKind::Worker,
+            ApprovalState::Requested,
+        ));
         events.push(approval(&id, ApprovalKind::Worker, ApprovalState::Denied));
     }
     append(&mut journal, events);
@@ -555,7 +563,10 @@ fn a_judge_only_delegation_without_a_recorded_judge_is_not_a_worker() {
     assert_eq!(state.generation, 0, "a judge-only call must not bump it");
     assert_eq!(state.phase, Phase::Idle, "and must not flip the phase");
     assert_eq!(state.last_worker_call, None);
-    assert_eq!(state.reviewer, None, "without a judge role it cannot be one");
+    assert_eq!(
+        state.reviewer, None,
+        "without a judge role it cannot be one"
+    );
 
     std::fs::remove_dir_all(session.parent().expect("parent")).ok();
 }

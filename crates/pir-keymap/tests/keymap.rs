@@ -288,7 +288,12 @@ fn plugin_contribution_is_remappable_and_disableable() {
         "plugin:test:deploy".to_owned(),
         UserEntry::Chords(vec![parse_chord("f10").unwrap()]),
     );
-    let snapshot = KeymapSnapshot::build(1, other_platform(), &user, &[contribution.clone()]);
+    let snapshot = KeymapSnapshot::build(
+        1,
+        other_platform(),
+        &user,
+        std::slice::from_ref(&contribution),
+    );
     assert_eq!(
         snapshot.lookup_scope(KeyScope::Global, parse_chord("f10").unwrap()),
         Some("plugin:test:deploy")

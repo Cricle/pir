@@ -41,7 +41,10 @@ fn fake_model() -> Model {
             },
             tiers: Vec::new(),
         },
-        context_window: 4096,
+        // 8192 is the smallest window the summarizer accepts (4096 context
+        // safety + 1024 framing + 256 summary output + 256 chunk = 5632); the
+        // manual-compaction SDK tests must run on a legal window.
+        context_window: 8_192,
         max_tokens: 256,
         sampling_params: None,
         headers: None,

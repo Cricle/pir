@@ -3,8 +3,8 @@
 pub mod advisory_lock;
 pub mod defaults;
 pub mod env;
-pub mod flag;
 pub mod first_run;
+pub mod flag;
 pub mod keybindings;
 pub mod mcp;
 pub mod migrations;

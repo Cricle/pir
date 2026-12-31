@@ -1292,9 +1292,7 @@ pub async fn client_ws(
     ws.max_message_size(max)
         .max_frame_size(max)
         .protocols(["pi-phone.v1"])
-        .on_upgrade(move |socket| {
-            client_loop(state, user_id, token_id, socket, connection_permit)
-        })
+        .on_upgrade(move |socket| client_loop(state, user_id, token_id, socket, connection_permit))
 }
 
 /// Cached per-frame liveness. A raw `Store::token_active` opened a read
@@ -2070,19 +2068,17 @@ async fn build_catalog(
     // Same fail-open shape as the old `.unwrap_or_default()`: a store error
     // used to produce an empty catalog with no trace. Report the failure so
     // the phone can distinguish "no sessions" from "relay could not read".
-    let (mut sessions, store_error) = match state.store.list_sessions(
-        user_id,
-        offset,
-        limit.saturating_add(1),
-        query,
-        device_id,
-    ) {
-        Ok(sessions) => (sessions, false),
-        Err(error) => {
-            tracing::warn!(user_id, "catalog read failed: {error}");
-            (Vec::new(), true)
-        }
-    };
+    let (mut sessions, store_error) =
+        match state
+            .store
+            .list_sessions(user_id, offset, limit.saturating_add(1), query, device_id)
+        {
+            Ok(sessions) => (sessions, false),
+            Err(error) => {
+                tracing::warn!(user_id, "catalog read failed: {error}");
+                (Vec::new(), true)
+            }
+        };
     let has_more = sessions.len() > limit;
     sessions.truncate(limit);
     let next_cursor = has_more.then(|| (offset + sessions.len()).to_string());

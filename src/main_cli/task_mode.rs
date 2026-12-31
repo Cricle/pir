@@ -859,6 +859,10 @@ mod tests {
         assert_ne!(user.timestamp, 1, "the 1970 placeholder came back");
         // 2020-09-13: catches a future coarse/dry-run clock, while staying far
         // below any plausible real time.
-        assert!(user.timestamp > 1_600_000_000_000, "{} is not a real time", user.timestamp);
+        assert!(
+            user.timestamp > 1_600_000_000_000,
+            "{} is not a real time",
+            user.timestamp
+        );
     }
 }

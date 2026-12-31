@@ -183,4 +183,3 @@ fn is_state_entry(kind: &str) -> bool {
         "thinking_level_change" | "model_change" | "usage" | "label" | "session_info" | "custom"
     )
 }
-

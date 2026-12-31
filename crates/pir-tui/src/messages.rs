@@ -26,7 +26,12 @@
 //! its `TRANSCRIPT_TAIL_BYTES` / `TRANSCRIPT_WINDOW_MAX_BYTES` /
 //! `TRANSCRIPT_WINDOW_MAX_ENTRIES` budgets — rather than in a per-component
 //! LRU here: a long session's resident rows are bounded by the window, and
-//! the components inside it keep the memo guarantees above.
+//! the components inside it keep the memo guarantees above. Inside a long
+//! materialized band the per-entry row caches are additionally bounded behind
+//! the live tail by `ChatBlockCache::release_rendered_caches_behind_tail`
+//! (`terminal::BLOCK_RENDER_CACHE_TAIL_ENTRIES`): the components there are
+//! rebuilt from the same entries, so the rows are a cache miss, never a
+//! different render (PIR-TUI-028).
 
 // Pre-existing baseline lints (tui is frozen for the parity batch).
 #![allow(clippy::field_reassign_with_default)]

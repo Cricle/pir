@@ -212,6 +212,23 @@ impl Conn {
         self.writer.flush().await.expect("flush");
     }
 
+    /// Frame an already-encoded CBOR payload without the client validator.
+    /// Version skew is exactly the case the client encoder refuses to emit
+    /// (`check_protocol_version`), so a foreign-version hello has to be built
+    /// by hand for the server's pre-decode peek to answer it.
+    async fn send_unvalidated_payload(&mut self, payload: &[u8]) {
+        let length = u32::try_from(payload.len()).expect("payload length");
+        self.writer
+            .write_all(&length.to_be_bytes())
+            .await
+            .expect("write frame header");
+        self.writer
+            .write_all(payload)
+            .await
+            .expect("write frame payload");
+        self.writer.flush().await.expect("flush");
+    }
+
     async fn read(&mut self) -> Value {
         if let Some(value) = self.pending.pop_front() {
             return value;
@@ -318,14 +335,23 @@ async fn v8_hello_handshake_accepts_version_8_and_rejects_other_versions() {
     }
 
     // A wrong version must produce hello_error with the "version" code; the
-    // server then closes the (otherwise clean) connection.
+    // server then closes the (otherwise clean) connection. The current client
+    // encoder rejects a foreign version client-side (P2 regression fix), so
+    // the skew frame is the golden-vector CBOR map with version 7 written
+    // without the client validator: the server's pre-decode peek is what has
+    // to answer here.
     let accepting = {
         let server = server.clone();
         tokio::spawn(async move { server.accept_once().await })
     };
     let mut conn = Conn::connect(address).await;
-    conn.send(&serde_json::json!({"type": "hello", "version": 7}))
-        .await;
+    // {"type":"hello","version":7} — same definite-length map as
+    // `protocol_golden_vector_decodes_and_reencodes`, final byte 0x07.
+    let foreign_hello = [
+        0xa2, 0x64, b't', b'y', b'p', b'e', 0x65, b'h', b'e', b'l', b'l', b'o', 0x67, b'v', b'e',
+        b'r', b's', b'i', b'o', b'n', 0x07,
+    ];
+    conn.send_unvalidated_payload(&foreign_hello).await;
     let error = conn.read().await;
     assert_eq!(error["type"], "hello_error");
     assert_eq!(error["error"]["code"], "version");

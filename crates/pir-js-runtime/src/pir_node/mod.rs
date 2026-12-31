@@ -30,11 +30,7 @@ use serde_json::Value as JsonValue;
 /// `{ok:false, code:"EIO", …}` envelope every other host failure uses instead.
 /// Op state that panics while holding a lock poisons it; every op-table lock
 /// already recovers from poisoning, so the runtime stays usable.
-pub fn catch_host_op(
-    module: &str,
-    op: &str,
-    body: impl FnOnce() -> NodeResult,
-) -> NodeResult {
+pub fn catch_host_op(module: &str, op: &str, body: impl FnOnce() -> NodeResult) -> NodeResult {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(result) => result,
         Err(panic) => Err(NodeError::new(

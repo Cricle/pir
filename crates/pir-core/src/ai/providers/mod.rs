@@ -18,6 +18,7 @@ pub mod config_value;
 pub mod construction;
 mod dynamic;
 pub mod js_stream;
+mod lazy;
 pub mod models_store;
 mod pi_config;
 pub mod radius;
@@ -37,6 +38,7 @@ pub use js_stream::{
     js_virtual_route_callback, JsStreamProvider, RegisterJsStreamProviderShared,
     JS_ROUTE_HOOK_PREFIX, JS_STREAM_HOOK_PREFIX,
 };
+pub use lazy::LazyCatalogProvider;
 pub use models_store::{
     read_models_store_entry, write_models_store_entry, FileModelsStore, InMemoryModelsStore,
     ModelsStore, ModelsStoreEntry,
@@ -62,21 +64,35 @@ pub use settings::{agent_dir, load_settings, load_settings_in, resolve_agent_dir
 /// `builtinModels()`). Returns the number of registered providers. models.json
 /// entries keep winning: they are registered on top and dynamic/registry
 /// lookup consults them through the normal upsert order.
+///
+/// Registration itself does no catalog work: each id in
+/// [`catalog::CATALOG_FILES`] becomes a [`LazyCatalogProvider`] whose embedded
+/// JSON resource is parsed on first use. A cold start that resolves one model
+/// therefore parses one provider file instead of the whole 43-provider /
+/// ~1700-model catalog; a consumer that enumerates the catalog still sees
+/// every provider and model, in the same order.
 pub fn register_builtin_catalog(
     registry: &mut crate::ai::provider::ProviderRegistry,
 ) -> AiResult<usize> {
-    let providers = catalog::load_all_shared()?;
-    let count = providers.len();
-    for entry in providers.iter() {
-        // Radius ships a baseline catalog but the gateway's account catalog
-        // (which can disable models) replaces it via refresh; the provider
-        // owns both the baseline and the dynamic state.
-        let provider = if entry.id == "radius" {
-            RadiusProvider::from_catalog(entry)?
-        } else {
-            CatalogProviderEntry::from_catalog(entry)?
-        };
-        registry.set_provider(provider);
+    register_builtin_catalog_excluding(registry, |_| false)
+}
+
+/// [`register_builtin_catalog`] minus the providers the caller composes itself
+/// (a `models.json` entry or the Claude Code anthropic bootstrap registers its
+/// own provider for that id right after). The registry is keyed by provider id
+/// (`BTreeMap`), so leaving an id out cannot change lookup or enumeration
+/// order.
+pub(crate) fn register_builtin_catalog_excluding(
+    registry: &mut crate::ai::provider::ProviderRegistry,
+    excluded: impl Fn(&str) -> bool,
+) -> AiResult<usize> {
+    let mut registered = 0;
+    for (provider_id, _) in catalog::CATALOG_FILES {
+        if excluded(provider_id) {
+            continue;
+        }
+        registry.set_provider(std::sync::Arc::new(LazyCatalogProvider::new(provider_id)));
+        registered += 1;
     }
-    Ok(count)
+    Ok(registered)
 }

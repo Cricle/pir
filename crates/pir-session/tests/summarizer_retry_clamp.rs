@@ -126,9 +126,7 @@ fn non_retryable_error_message_is_not_retried() {
         let counter = Arc::clone(&calls);
         let complete: Arc<compaction::CompleteFn> = Arc::new(Box::new(move |_context: Context| {
             counter.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                Ok(error_message("HTTP 401: Invalid API key"))
-            })
+            Box::pin(async move { Ok(error_message("HTTP 401: Invalid API key")) })
         }));
         let result = compaction::with_summarization_retry_policy(
             Arc::new(|_event| {}),

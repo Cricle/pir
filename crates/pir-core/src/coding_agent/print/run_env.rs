@@ -2512,9 +2512,9 @@ pub async fn run_print_with_environment(
             .map(|(_, text)| text)
     });
     #[cfg(feature = "subagent")]
-    let unverified = unverified_phase.as_deref().is_some_and(|text| {
-        text.contains("UNVERIFIED") || text.contains("REWORK")
-    });
+    let unverified = unverified_phase
+        .as_deref()
+        .is_some_and(|text| text.contains("UNVERIFIED") || text.contains("REWORK"));
     #[cfg(not(feature = "subagent"))]
     let unverified = false;
     // The verdict must be machine-readable, not only an exit status: a JSONL
@@ -2572,9 +2572,7 @@ pub async fn run_print_with_environment(
 /// was shared, JSON exited 0 for `length` while text exited 1 for the same
 /// truncated/empty response.
 fn json_terminal_exit_code(stop_reason: pir_ai_types::StopReason) -> i32 {
-    if stop_reason == pir_ai_types::StopReason::Error
-        || truncation_notice(stop_reason).is_some()
-    {
+    if stop_reason == pir_ai_types::StopReason::Error || truncation_notice(stop_reason).is_some() {
         return TERMINAL_ERROR_EXIT_CODE;
     }
     0
@@ -2806,7 +2804,10 @@ mod paged_prefix_tests {
         let path = manager.path().to_path_buf();
         drop(manager);
         let manager = SessionManager::open_paged(&path, 512, 2).expect("open paged fixture");
-        assert!(manager.is_paged(), "the fixture must start as a tail window");
+        assert!(
+            manager.is_paged(),
+            "the fixture must start as a tail window"
+        );
         (dir, manager)
     }
 

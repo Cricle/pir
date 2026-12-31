@@ -28,7 +28,9 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 /// One document commit: a `main.jsonl` marker plus one `doc-50.jsonl` sidecar.
 async fn seed(directory: &Path) {
-    let storage = JsonlStorage::open(directory).await.expect("open seed store");
+    let storage = JsonlStorage::open(directory)
+        .await
+        .expect("open seed store");
     storage
         .commit(vec![StorageWrite::DocumentCreate {
             record: DocumentCreate {
@@ -67,7 +69,9 @@ async fn copy_directory(from: &Path, to: &Path) {
 async fn tear(path: &Path) -> Vec<u8> {
     let mut bytes = tokio::fs::read(path).await.expect("read log");
     bytes.extend_from_slice(TORN);
-    tokio::fs::write(path, &bytes).await.expect("write torn log");
+    tokio::fs::write(path, &bytes)
+        .await
+        .expect("write torn log");
     bytes
 }
 

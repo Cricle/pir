@@ -13,7 +13,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Default timeout applied to async JS calls (tool execution, dispatch).

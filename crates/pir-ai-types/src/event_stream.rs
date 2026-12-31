@@ -705,6 +705,10 @@ mod tests {
     /// handle its own raw data pointer, so two of them are never `will_wake`.
     struct NoopWake;
 
+    // `Waker::noop()` returns ONE shared waker; this test needs a distinct raw
+    // data pointer per instance to exercise `will_wake`, so the manual no-op
+    // impl is deliberate.
+    #[allow(clippy::manual_noop_waker)]
     impl Wake for NoopWake {
         fn wake(self: Arc<Self>) {}
     }

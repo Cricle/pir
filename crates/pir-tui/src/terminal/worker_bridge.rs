@@ -214,7 +214,7 @@ impl WorkerEventSender {
     /// the UI to drain instead of jumping the queue.
     fn push_ordered(
         &self,
-        mut event: WorkerEvent,
+        event: WorkerEvent,
     ) -> Result<(), Box<std::sync::mpsc::SendError<WorkerEvent>>> {
         loop {
             let mut overflow = self
@@ -1469,7 +1469,10 @@ mod deadlock_tests {
             }
             order
         };
-        assert_eq!(lane, vec!["status:two".to_string(), "stream:delta".to_string()]);
+        assert_eq!(
+            lane,
+            vec!["status:two".to_string(), "stream:delta".to_string()]
+        );
         // Channel still holds the oldest event, drained first by the UI.
         assert!(matches!(rx.try_recv().unwrap(), WorkerEvent::Status(t) if t == "one"));
         assert!(rx.try_recv().is_err());

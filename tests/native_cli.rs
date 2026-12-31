@@ -502,7 +502,12 @@ fn grep_native_honors_gitignore_by_default_with_no_ignore_escape() {
     let root = dir.path.to_str().expect("utf-8 temp path");
 
     let filtered = run(&["grep", "-n", "needle", root, "--no-fallback"]);
-    assert_eq!(filtered.status.code(), Some(0), "stderr: {}", stderr(&filtered));
+    assert_eq!(
+        filtered.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&filtered)
+    );
     let text = stdout(&filtered);
     assert!(text.contains("kept.txt"), "{text}");
     assert!(

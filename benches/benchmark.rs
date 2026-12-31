@@ -623,16 +623,21 @@ fn tool_bash_spawn(c: &mut Criterion) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fixture = BenchFixture::new("bash-spawn");
     // Setup probe (untimed): a shell whose `echo bench` produces no output —
-    // e.g. legacy WSL `bash -s` fed the wrong transport — must fail loudly
-    // here rather than silently bench an empty run.
+    // e.g. legacy WSL `bash -s` fed the wrong transport — must not be
+    // silently benchmarked. Skip the bash benches with a printed reason
+    // instead of taking down the WHOLE bench binary: the probe runs before
+    // criterion's filter, so a panic here made every unrelated main-path
+    // benchmark unrunnable on hosts whose bash is wrapped/aliased.
     let probe = runtime.block_on(spawn_bench_shell(&shell, fixture.dir()));
-    assert!(
-        probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("bench"),
-        "bash spawn bench probe must echo: status {:?}, stdout {:?}, stderr {:?}",
-        probe.status,
-        String::from_utf8_lossy(&probe.stdout),
-        String::from_utf8_lossy(&probe.stderr),
-    );
+    if !(probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("bench")) {
+        eprintln!(
+            "[bench] skipping bash tool benches: probe did not echo: status {:?}, stdout {:?}, stderr {:?}",
+            probe.status,
+            String::from_utf8_lossy(&probe.stdout),
+            String::from_utf8_lossy(&probe.stderr),
+        );
+        return;
+    }
     c.bench_function("tool_bash_spawn_fixed_run", |b| {
         b.iter(|| {
             black_box(runtime.block_on(async {
@@ -1907,6 +1912,14 @@ fn session_search_keystroke(c: &mut Criterion) {
 /// same outlier, so `1k <= 2 * 100` is a valid "peak does not grow linearly
 /// with session count" comparison rather than an outlier-size comparison.
 fn session_search_listing(c: &mut Criterion) {
+    // These are host-fragile invariant probes (1k sessions plus a 256 MiB
+    // single-line outlier). They run before criterion's filter, so on a
+    // constrained host a failing probe took down every unrelated benchmark in
+    // this binary. PIR_BENCH_SKIP_HEAVY=1 skips them explicitly.
+    if std::env::var_os("PIR_BENCH_SKIP_HEAVY").is_some() {
+        eprintln!("[bench] skipping session listing probes (PIR_BENCH_SKIP_HEAVY)");
+        return;
+    }
     use pir::session_manager::{
         reset_session_list_file_reads, reset_session_listing_corpus_bytes, session_list_file_reads,
         session_listing_corpus_bytes, FileEntry, MessageEntry, SessionHeader, SessionManager,

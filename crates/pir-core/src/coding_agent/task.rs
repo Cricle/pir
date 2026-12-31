@@ -1073,7 +1073,10 @@ mod phase_prompt_tests {
     #[test]
     fn fresh_prompt_keeps_the_historical_shape() {
         let phase = TaskPhase::new("p1", "do the thing");
-        assert_eq!(phase_prompt(&phase, &[], false), "Phase `p1`:\ndo the thing");
+        assert_eq!(
+            phase_prompt(&phase, &[], false),
+            "Phase `p1`:\ndo the thing"
+        );
         let checks = [CheckSpec::new("test -f phase.log", ".")];
         let with_checks = phase_prompt(&phase, &checks, false);
         assert!(with_checks.starts_with("Phase `p1`:\ndo the thing\n\n"));

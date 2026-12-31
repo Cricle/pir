@@ -188,11 +188,8 @@ impl TuiCore {
         // scrolled path and [fitted] window might otherwise disagree about
         // where the dock starts (the old inline `min(len)` form skipped the
         // rows-1 clamp the scrolled path applies).
-        let geometry = crate::core::scroll_math::viewport_geometry(
-            new_lines.len(),
-            self.dock_height,
-            height,
-        );
+        let geometry =
+            crate::core::scroll_math::viewport_geometry(new_lines.len(), self.dock_height, height);
         let transcript_end = geometry.transcript_end;
         let decorated = self.apply_decorator(
             &mut new_lines,

@@ -76,7 +76,9 @@ fn header_listing_reports_header_name_and_activity_with_one_open_per_file() {
     }
     // Give one session a name through a `session_info` row.
     let mut named = SessionManager::open(&paths[0]).expect("open named session");
-    named.append_session_info("alpha").expect("name the session");
+    named
+        .append_session_info("alpha")
+        .expect("name the session");
     named.sync_now().expect("sync named");
     drop(named);
 
@@ -109,8 +111,11 @@ fn header_listing_reports_header_name_and_activity_with_one_open_per_file() {
             "header cwd: {}",
             summary.cwd
         );
-        assert_eq!(summary.modified, SystemTime::UNIX_EPOCH + Duration::from_millis(1_767_000_000_001),
-            "activity is the newest numeric timestamp in the final row, not the mtime");
+        assert_eq!(
+            summary.modified,
+            SystemTime::UNIX_EPOCH + Duration::from_millis(1_767_000_000_001),
+            "activity is the newest numeric timestamp in the final row, not the mtime"
+        );
     }
     let named = headers
         .iter()

@@ -20,11 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect(
-    addr: std::net::SocketAddr,
-    path: &str,
-    token: &str,
-) -> anyhow::Result<Ws> {
+async fn connect(addr: std::net::SocketAddr, path: &str, token: &str) -> anyhow::Result<Ws> {
     let mut request = format!("ws://{addr}{path}").into_client_request()?;
     request.headers_mut().insert(
         "Authorization",

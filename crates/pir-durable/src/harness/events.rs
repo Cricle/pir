@@ -2335,14 +2335,7 @@ mod equivalence_tests {
             Seg::Key("1".to_owned()),
             Seg::Key("output".to_owned()),
         ];
-        let cases = [
-            vec![],
-            short,
-            exact,
-            deeper,
-            other_index,
-            index_where_key,
-        ];
+        let cases = [vec![], short, exact, deeper, other_index, index_where_key];
         for (index, path) in cases.iter().enumerate() {
             for at in 0..2 {
                 assert_eq!(
@@ -2403,9 +2396,11 @@ mod perf_probe {
             .map(|index| {
                 let mut progress = SlotProgress::new(format!("call_{index}"), "bash");
                 progress.status = SlotStatus::Running;
-                progress.output = Some(
-                    "x".repeat(if index == 0 { output_chars } else { other_chars }),
-                );
+                progress.output = Some("x".repeat(if index == 0 {
+                    output_chars
+                } else {
+                    other_chars
+                }));
                 ToolSlot {
                     progress,
                     task_id: None,
@@ -2421,7 +2416,9 @@ mod perf_probe {
     }
 
     fn port(docs: &BTreeMap<String, Arc<JsonObject>>) -> ViewPort {
-        ViewPort::from_docs(Vec::new(), |kind| docs.get(kind).map(|value| (**value).clone()))
+        ViewPort::from_docs(Vec::new(), |kind| {
+            docs.get(kind).map(|value| (**value).clone())
+        })
     }
 
     fn docs_of(object: JsonObject) -> BTreeMap<String, Arc<JsonObject>> {
@@ -2585,19 +2582,19 @@ mod perf_probe {
                 _ => set = true,
             }
         }
-        let output = if set || (slot.output != previous.output && trim_start == 0 && append.is_empty())
-        {
-            Some(ToolOutputChange::Set {
-                set: slot.output.clone().unwrap_or_default(),
-            })
-        } else if trim_start > 0 || !append.is_empty() {
-            Some(ToolOutputChange::Window {
-                trim_start: (trim_start > 0).then_some(trim_start),
-                append: (!append.is_empty()).then_some(append),
-            })
-        } else {
-            None
-        };
+        let output =
+            if set || (slot.output != previous.output && trim_start == 0 && append.is_empty()) {
+                Some(ToolOutputChange::Set {
+                    set: slot.output.clone().unwrap_or_default(),
+                })
+            } else if trim_start > 0 || !append.is_empty() {
+                Some(ToolOutputChange::Window {
+                    trim_start: (trim_start > 0).then_some(trim_start),
+                    append: (!append.is_empty()).then_some(append),
+                })
+            } else {
+                None
+            };
         let details = if slot.details == previous.details {
             Tri::Absent
         } else {

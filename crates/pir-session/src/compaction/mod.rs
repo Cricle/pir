@@ -145,7 +145,7 @@ pub use chunking::{
     chunk_estimated_tokens, span_estimated_tokens, split_summarization_chunks,
     summarization_chunk_budget, summarizer_window_error, StreamingChunker, SummarizationChunk,
     SummarizationChunkBudget, FALLBACK_CONTEXT_WINDOW, MIN_CHUNK_BUDGET_TOKENS,
-    MIN_SUMMARY_OUTPUT_TOKENS, MIN_SUMMARIZER_CHUNK_TOKENS, SUMMARIZER_CONTEXT_SAFETY_TOKENS,
+    MIN_SUMMARIZER_CHUNK_TOKENS, MIN_SUMMARY_OUTPUT_TOKENS, SUMMARIZER_CONTEXT_SAFETY_TOKENS,
     SUMMARIZER_FRAMING_ALLOWANCE_TOKENS,
 };
 pub use paged::{
@@ -162,7 +162,6 @@ pub use pir_ai_types::{
     estimate_text_tokens_conservative, text_token_units, ContextUsageEstimate, MessageSequence,
     CHARS_PER_TOKEN, CONSERVATIVE_CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS,
 };
-
 
 /// Pre-calculated compaction plan (upstream `CompactionPreparation`).
 #[derive(Debug, Clone)]
@@ -1287,8 +1286,8 @@ mod tests {
     fn projected_message_count_matches_projection_for_every_entry_kind() {
         use pir_ai_types::session::types::{
             BashExecutionRole, BranchSummaryEntry, CompactionEntry, ContextEditEntry,
-            CustomMessageEntry, FileEntry, MessageEntry, StoredBashExecutionMessage,
-            StoredMessage, StoredSystemMessage, SystemRole,
+            CustomMessageEntry, FileEntry, MessageEntry, StoredBashExecutionMessage, StoredMessage,
+            StoredSystemMessage, SystemRole,
         };
 
         fn user_entry() -> FileEntry {
@@ -1316,7 +1315,8 @@ mod tests {
                     role: BashExecutionRole::BashExecution,
                     command: "echo hi".to_owned(),
                     output: "hi
-".to_owned(),
+"
+                    .to_owned(),
                     exit_code: Some(0),
                     cancelled: false,
                     truncated: false,
@@ -1422,5 +1422,4 @@ mod tests {
             crate::session_manager::projection::user_text_message("hello", user.timestamp)
         );
     }
-
 }

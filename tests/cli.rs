@@ -683,8 +683,11 @@ fn preprocess_normalizes_bundled_shorts() {
 
 #[test]
 fn preprocess_collects_unknown_flags_with_values() {
+    // `--plan` used to stand in here, back when it was an unknown extension
+    // flag. It is now a clap long flag (`pub plan: bool`), so the collector
+    // needs a name clap does not define to exercise the value-attachment rule.
     let (cleaned, unknown) = pir::coding_agent::cli::preprocess_args(args(&[
-        "--plan",
+        "--custom",
         "pro",
         "--verbose",
         "--other=1",
@@ -692,7 +695,7 @@ fn preprocess_collects_unknown_flags_with_values() {
         "x.ts",
     ]));
     assert_eq!(cleaned, args(&["--verbose", "-e", "x.ts"]));
-    assert_eq!(unknown.get("plan").map(String::as_str), Some("pro"));
+    assert_eq!(unknown.get("custom").map(String::as_str), Some("pro"));
     assert_eq!(unknown.get("other").map(String::as_str), Some("1"));
 }
 

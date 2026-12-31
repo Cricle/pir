@@ -1214,9 +1214,7 @@ impl SettingsMenu {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let budget = self
-            .visible_rows
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let budget = self.visible_rows.load(std::sync::atomic::Ordering::Relaxed);
         let (all_rows, visible) = state.display_rows();
         let selected = state
             .current_index_in(all_rows, &visible)
@@ -2034,9 +2032,7 @@ impl Component for SettingsMenu {
         // FIRST, then the list windows around the selection, so the title and
         // the selected row can never be clamped off the top of a short
         // terminal.
-        let budget = self
-            .visible_rows
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let budget = self.visible_rows.load(std::sync::atomic::Ordering::Relaxed);
         let query_rows = usize::from(!state.query.is_empty());
         let hint_on = state.submenu.is_none() && state.query.is_empty();
         let desired = MAX_VISIBLE.min(rows.len());
@@ -2156,7 +2152,10 @@ mod budget_tests {
     #[test]
     fn unbounded_budget_keeps_the_full_frame() {
         let layout = settings_layout(0, 10, 0, true);
-        assert_eq!((layout.capacity, layout.compact, layout.bare), (10, false, false));
+        assert_eq!(
+            (layout.capacity, layout.compact, layout.bare),
+            (10, false, false)
+        );
         // Full chrome: border + spacer + title + spacer above the list.
         assert_eq!(layout.header_rows, 4);
         // A query adds the search line, which moves the list one row down.
@@ -2164,7 +2163,10 @@ mod budget_tests {
 
         // No hint/submenu row and no query: still the full frame.
         let layout = settings_layout(0, 10, 0, false);
-        assert_eq!((layout.capacity, layout.compact, layout.bare), (10, false, false));
+        assert_eq!(
+            (layout.capacity, layout.compact, layout.bare),
+            (10, false, false)
+        );
     }
 
     #[test]
@@ -2222,7 +2224,6 @@ mod budget_tests {
         // Selected row 6: the window centers, so row 2 maps to item 4.
         let start = settings_window_start(6, 10, layout.capacity);
         assert_eq!(start, 4);
-        assert_eq!(start + 0, 4);
         assert_eq!(start + 3, 7);
         // A click on the row BELOW the window (frame row header + capacity)
         // maps to offset == capacity, which `click_row` rejects instead of

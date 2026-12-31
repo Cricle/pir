@@ -255,8 +255,7 @@ fn select_candidates(
             if in_window {
                 let mut entry = entry;
                 entry.is_context = true;
-                state.retained_bytes =
-                    state.retained_bytes.saturating_add(entry.line_text.len());
+                state.retained_bytes = state.retained_bytes.saturating_add(entry.line_text.len());
                 state.matches.push(entry);
             }
             state.limit_reached = true;
@@ -312,8 +311,7 @@ pub fn search_sync(
     // matches and the searched-file list by path, so the rendered output is
     // deterministic (perf2: the sequential CLI was 3.3-4.3x slower than rg on
     // the repo and 64x slower with `--no-ignore` over a large ignored tree).
-    let (matches, limit_reached, searched_files, _) =
-        search_sync_impl(request, true, None, true)?;
+    let (matches, limit_reached, searched_files, _) = search_sync_impl(request, true, None, true)?;
     Ok((matches, limit_reached, searched_files))
 }
 
@@ -619,7 +617,11 @@ fn search_sync_impl(
     // so which matches survive never depends on the walk's scheduling
     // (rv-core-b). `searched_files` is the CLI's per-file seed order
     // (`-c`/`-l`), so it sorts too.
-    let mut entries: Vec<RawMatch> = set.heap.into_iter().map(|candidate| candidate.entry).collect();
+    let mut entries: Vec<RawMatch> = set
+        .heap
+        .into_iter()
+        .map(|candidate| candidate.entry)
+        .collect();
     entries.sort_by(|left, right| {
         left.path
             .cmp(&right.path)

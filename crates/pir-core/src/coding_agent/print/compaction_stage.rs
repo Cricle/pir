@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // the tests sit next to the code they pin
+
 use super::*;
 
 /// Whether a settling print run should wait for in-flight background calls and
@@ -387,10 +389,12 @@ mod tests {
     fn user_text(len: usize) -> pir_ai_types::Message {
         pir_ai_types::Message::User(pir_ai_types::UserMessage {
             role: pir_ai_types::UserRole::User,
-            content: vec![pir_ai_types::ContentBlock::Text(pir_ai_types::TextContent {
-                text: "x".repeat(len),
-                text_signature: None,
-            })],
+            content: vec![pir_ai_types::ContentBlock::Text(
+                pir_ai_types::TextContent {
+                    text: "x".repeat(len),
+                    text_signature: None,
+                },
+            )],
             tools_added: None,
             tools_removed: None,
             timestamp: 1,

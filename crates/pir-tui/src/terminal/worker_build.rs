@@ -922,16 +922,26 @@ pub async fn attach_replay_probe(
     path: Option<String>,
 ) -> AttachReplayOutcome {
     // A long replay pushes one frame per rendered entry, and `send` BLOCKS
-    // once the queue is full, so the queue is drained on its own thread.
+    // once the queue is full, so the queue is drained on its own thread. A
+    // send may also spill into the sender's ordered overflow lane (the queue
+    // bound is 16 and a replay is much longer), so the thread drains that lane
+    // after the channel closes — otherwise the `SessionAttached` event (and
+    // its title) can be stranded in the lane and never observed.
     let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let events = WorkerEventSender::new(tx);
+    let lane = events.overflow_handle();
     let drain = std::thread::spawn(move || {
         let mut drained = Vec::new();
         while let Ok(event) = rx.recv() {
             drained.push(event);
         }
+        // The lane holds the events that arrived while the channel was full;
+        // the UI drains channel-then-lane, so appending preserves that order.
+        if let Ok(mut lane) = lane.lock() {
+            drained.extend(lane.drain(..));
+        }
         drained
     });
-    let events = WorkerEventSender::new(tx);
     let first_user = replay_transcript_entries(session, &events).await;
     announce_session_attached(session, &events, path, first_user.as_deref()).await;
     // Dropping the sender ends the drain loop.

@@ -359,6 +359,10 @@ trait BoundarySlot: Send + 'static {
     /// Append one compaction draft on the blocking pool, pinned to the
     /// run-bound session identity (the async lock is released across it, so
     /// the identity is re-checked under the blocking lock acquisition).
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
     fn append_compaction(
         session: Arc<tokio::sync::Mutex<Self>>,
         expected_session_id: Option<String>,
@@ -371,6 +375,10 @@ impl BoundarySlot for SessionManager {
         Some(self)
     }
 
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
     fn append_compaction(
         session: Arc<tokio::sync::Mutex<Self>>,
         expected_session_id: Option<String>,
@@ -400,6 +408,10 @@ impl BoundarySlot for Option<SessionManager> {
         self.as_mut()
     }
 
+    // The trait declares an explicit RPITIT (`-> impl Future + Send`); `async
+    // fn` syntax cannot satisfy that declaration, so the manual future is
+    // intentional.
+    #[allow(clippy::manual_async_fn)]
     fn append_compaction(
         session: Arc<tokio::sync::Mutex<Self>>,
         expected_session_id: Option<String>,
@@ -1560,6 +1572,11 @@ pub async fn emit_session_compact_failed(
     }
 }
 
+// Test-only module. The bare `#[cfg(test)]` line makes the test region
+// explicit to the source-hygiene scanner (whose `.expect(` exemption starts
+// at that line); it intersects with the feature gate below, so the compiled
+// code is unchanged.
+#[cfg(test)]
 #[cfg(all(test, feature = "print", feature = "session"))]
 mod boundary_draft_equiv_tests {
     use super::*;

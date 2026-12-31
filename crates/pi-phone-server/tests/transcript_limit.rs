@@ -45,7 +45,11 @@ async fn next_json(ws: &mut Ws) -> anyhow::Result<Value> {
     }
 }
 
-async fn http_get(addr: std::net::SocketAddr, path: &str, token: &str) -> anyhow::Result<(u16, String)> {
+async fn http_get(
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: &str,
+) -> anyhow::Result<(u16, String)> {
     let raw = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
          Authorization: Bearer {token}\r\n\r\n"
@@ -145,10 +149,13 @@ impl Fixture {
                 if value["type"] != "command" {
                     continue;
                 }
-                let line: Value =
-                    serde_json::from_str(value["line"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+                let line: Value = serde_json::from_str(value["line"].as_str().unwrap_or("{}"))
+                    .unwrap_or(Value::Null);
                 let forward_id = line["command"]["id"].as_str().unwrap_or("f-0").to_owned();
-                let command = line["command"]["type"].as_str().unwrap_or("unknown").to_owned();
+                let command = line["command"]["type"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_owned();
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let data = if command == "get_messages" {
                     big_transcript()
@@ -201,16 +208,17 @@ impl Fixture {
 #[tokio::test]
 async fn huge_transcript_response_is_bounded() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
-    let path = format!(
-        "/api/sessions/{}/messages?limit=1000",
-        fixture.session_id
-    );
+    let path = format!("/api/sessions/{}/messages?limit=1000", fixture.session_id);
     let (status, body) = http_get(fixture.addr, &path, &fixture.user_token).await?;
     assert_eq!(status, 200);
     let page: Value = serde_json::from_str(&body)?;
     let messages = page["messages"].as_array().expect("messages array");
     assert_eq!(messages.len(), 200, "limit must clamp to 200 messages");
-    assert_eq!(page["hasMore"], json!(true), "older messages must be flagged");
+    assert_eq!(
+        page["hasMore"],
+        json!(true),
+        "older messages must be flagged"
+    );
     assert_eq!(
         page["totalMessageCount"],
         json!(TOTAL_MESSAGES),
@@ -236,9 +244,9 @@ async fn concurrent_transcript_requests_are_limited_per_user() -> anyhow::Result
         let path = path.clone();
         let token = fixture.user_token.clone();
         let addr = fixture.addr;
-        tasks.push(tokio::spawn(async move {
-            http_get(addr, &path, &token).await
-        }));
+        tasks.push(tokio::spawn(
+            async move { http_get(addr, &path, &token).await },
+        ));
     }
     let mut statuses = Vec::new();
     let mut bodies = Vec::new();

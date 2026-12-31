@@ -211,7 +211,7 @@ impl ModePlugin {
         // Decision channel.
         let state = Arc::clone(&self.state);
         let decision = events.subscribe(
-            crate::plugins::builtin::plan::PLAN_DECISION_CHANNEL,
+            crate::plugins::builtin::mode::channels::PLAN_DECISION_CHANNEL,
             Arc::new(move |data| {
                 let Some(id) = data.get("id").and_then(Value::as_str) else {
                     return;
@@ -257,7 +257,7 @@ impl ModePlugin {
         // all that is needed.
         let progress_state = Arc::clone(&self.state);
         let progress = events.subscribe(
-            crate::plugins::builtin::plan::PLAN_PROGRESS_CHANNEL,
+            crate::plugins::builtin::mode::channels::PLAN_PROGRESS_CHANNEL,
             Arc::new(move |_| {
                 progress_state.refresh_status();
                 progress_state.refresh_approval_status();
@@ -271,7 +271,7 @@ impl ModePlugin {
         // the mode, so the decision belongs here.
         let toggle_state = Arc::clone(&self.state);
         let toggle = events.subscribe(
-            crate::plugins::builtin::plan::PLAN_TOGGLE_CHANNEL,
+            crate::plugins::builtin::mode::channels::PLAN_TOGGLE_CHANNEL,
             Arc::new(move |payload| {
                 // `target` states the direction (`/plan enter|exit`); an
                 // empty payload toggles from the current mode (`/plan`,
@@ -318,7 +318,7 @@ impl ModePlugin {
         // gate.
         let cancel_state = Arc::clone(&self.state);
         let cancel = events.subscribe(
-            crate::plugins::builtin::plan::PLAN_CANCEL_CHANNEL,
+            crate::plugins::builtin::mode::channels::PLAN_CANCEL_CHANNEL,
             Arc::new(move |data| {
                 let Some(id) = data.get("id").and_then(Value::as_str) else {
                     return;

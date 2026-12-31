@@ -322,8 +322,9 @@ pub(crate) fn print_compaction_hook_impl(
             // usage-grounded estimator under-reports the request the loop is
             // about to send. The CONTENT FLOOR over the materialized messages
             // is the full request size; gate on it in both places below.
-            let full_context_met =
-                projected.is_none().then(|| full_context_threshold_met(&context, &model, &config));
+            let full_context_met = projected
+                .is_none()
+                .then(|| full_context_threshold_met(&context, &model, &config));
             if projected.is_none() {
                 // Compaction disabled: every turn is a no-op; do not even
                 // scan the context's token estimate.
@@ -424,8 +425,8 @@ pub(crate) fn print_compaction_hook_impl(
             };
             match paged_preparation {
                 PagedPreparation::Inputs(inputs) => {
-                    let stamp = paged_stamp
-                        .expect("paged inputs are only prepared with a capture stamp");
+                    let stamp =
+                        paged_stamp.expect("paged inputs are only prepared with a capture stamp");
                     match run_threshold_compaction(
                         ThresholdInput::Paged { inputs, stamp },
                         &context,
@@ -434,7 +435,7 @@ pub(crate) fn print_compaction_hook_impl(
                         &config,
                         &complete,
                         &aborted,
-                        agent_retry.clone(),
+                        agent_retry,
                         &plugins,
                         &runtime,
                         &session_events,
@@ -549,7 +550,7 @@ pub(crate) fn print_compaction_hook_impl(
                     &config,
                     &complete,
                     &aborted,
-                    agent_retry.clone(),
+                    agent_retry,
                     &plugins,
                     &runtime,
                     &session_events,
@@ -803,6 +804,7 @@ mod threshold_pipeline_tests {
     /// return `Unchanged` here. (A paged attempt that fails BEFORE persistence
     /// returns `Failed` instead; that is a different path and not what this
     /// helper pins.)
+    #[allow(clippy::too_many_arguments)] // the helper pins the real 8-argument call shape
     async fn assert_shared_persistence_failure(
         source: &str,
         input: ThresholdInput<'_>,
@@ -925,7 +927,10 @@ mod threshold_pipeline_tests {
     async fn widened_source_hits_the_shared_persistence_failure() {
         let dir = temp_dir("widened");
         let mut manager = file_session(&dir, true);
-        assert!(manager.is_paged(), "the fixture must start as a tail window");
+        assert!(
+            manager.is_paged(),
+            "the fixture must start as a tail window"
+        );
         manager.widen_to_full().expect("widen the paged fixture");
         // The widened caller prepares from the FULL projection it just
         // materialized — the same borrowed input shape as the resident path.

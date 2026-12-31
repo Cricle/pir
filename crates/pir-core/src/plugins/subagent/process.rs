@@ -274,7 +274,7 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
                     }
                     continue;
                 }
-                kept.push_str(&line);
+                kept.push_str(line);
                 kept.push('\n');
                 if kept.len() > cap {
                     // Drop the oldest bytes, keeping the most recent `cap`

@@ -194,7 +194,10 @@ async fn peer_commit_between_the_sidecar_scan_and_replay_is_retried_not_corrupt(
     );
     // Its sequence is spent, so the next commit must not reuse `seq = 2`.
     assert_eq!(
-        reopened.commit(vec![]).await.expect("commit after recovery"),
+        reopened
+            .commit(vec![])
+            .await
+            .expect("commit after recovery"),
         Seq::from_raw(3),
         "the retried recovery must account for the peer's marker"
     );

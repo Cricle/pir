@@ -315,7 +315,11 @@ fn read_only_list_and_get_do_not_bump_the_revision() {
     // `revision` drives the overlay's per-frame repaint; a read must not
     // force one.
     store.dispatch(&json!({ "action": "list" }));
-    assert_eq!(store.revision("s1"), Some(after_create), "list is read-only");
+    assert_eq!(
+        store.revision("s1"),
+        Some(after_create),
+        "list is read-only"
+    );
     store.dispatch(&json!({ "action": "get", "id": 1 }));
     assert_eq!(store.revision("s1"), Some(after_create), "get is read-only");
 

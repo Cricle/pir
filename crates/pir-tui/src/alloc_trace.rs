@@ -18,6 +18,7 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 const STATE_UNKNOWN: u8 = 0;
@@ -90,17 +91,44 @@ pub fn reset_peak() {
     PEAK.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
+thread_local! {
+    /// Live bytes allocated-and-not-yet-freed on THIS thread since process
+    /// start (signed: a thread can free memory another thread allocated).
+    ///
+    /// Process-wide `CURRENT` cannot attribute a session's growth to the
+    /// thread that owns the state: the worker's transcript and the TUI's
+    /// component tree grow in the same process. The TUI's own retained state
+    /// (entries, block containers, cached rows) is allocated on the event-loop
+    /// thread, so its per-turn delta is the number a TUI-side fix must move
+    /// (PIR-TUI-028). Only maintained while [`enabled`] — off by default.
+    static THREAD_LIVE: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Live bytes for the calling thread (see [`THREAD_LIVE`]).
+///
+/// `0` when tracing is disabled (the counters are not maintained then); pair
+/// with [`enabled`] before drawing conclusions from it.
+pub fn thread_live_bytes() -> i64 {
+    THREAD_LIVE.with(Cell::get)
+}
+
+fn record_thread(delta: i64) {
+    let _ = THREAD_LIVE.try_with(|live| live.set(live.get().saturating_add(delta)));
+}
+
 fn record_alloc(size: u64) {
     ALLOCATED.fetch_add(size, Ordering::Relaxed);
     ALLOCS.fetch_add(1, Ordering::Relaxed);
     let current = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
     PEAK.fetch_max(current, Ordering::Relaxed);
+    record_thread(size as i64);
 }
 
 fn record_free(size: u64) {
     FREED.fetch_add(size, Ordering::Relaxed);
     FREES.fetch_add(1, Ordering::Relaxed);
     CURRENT.fetch_sub(size, Ordering::Relaxed);
+    record_thread(-(size as i64));
 }
 
 /// L22: apply a `realloc`'s live-byte delta with ONE atomic RMW.
@@ -111,6 +139,7 @@ fn record_free(size: u64) {
 /// down direction keeps an already-inconsistent counter from wrapping.
 #[doc(hidden)]
 pub fn apply_realloc_delta(old: u64, new: u64) {
+    record_thread(new as i64 - old as i64);
     if new >= old {
         let previous = CURRENT.fetch_add(new - old, Ordering::Relaxed);
         PEAK.fetch_max(previous.saturating_add(new - old), Ordering::Relaxed);
@@ -223,6 +252,29 @@ pub fn write_sample(label: &str, before: AllocStats, after: AllocStats) {
         after.current_bytes,
         after.peak_bytes,
         peak_window,
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+/// Append one per-turn sample for the CALLING thread: the live-byte delta the
+/// TUI thread retained across one turn (`before`/`after` are
+/// [`thread_live_bytes`] readings around the turn). Same JSON shape as
+/// [`write_sample`] with `"scope":"turn"`, so an aggregator can plot the
+/// TUI-owned growth per turn next to the process-wide figures.
+pub fn write_turn_sample(label: &str, before: i64, after: i64) {
+    use std::io::Write;
+    let path = std::env::var_os("PIR_ALLOC_TRACE_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("pir-alloc-trace-{}.jsonl", std::process::id()))
+        });
+    let line = format!(
+        "{{\"label\":\"{label}\",\"scope\":\"turn\",\"live_start\":{before},\"live_end\":{after},\"live_delta\":{}}}\n",
+        after.saturating_sub(before),
     );
     let _ = std::fs::OpenOptions::new()
         .create(true)

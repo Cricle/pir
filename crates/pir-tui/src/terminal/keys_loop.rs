@@ -1403,8 +1403,14 @@ mod editor_suspend_tests {
         let mut fullscreen: Vec<u8> = Vec::new();
         write_editor_resume(&mut fullscreen, true).expect("write to a Vec never fails");
         let text = String::from_utf8(fullscreen).expect("ASCII escapes");
-        assert!(text.contains("\x1b[?1049h"), "fullscreen re-enters the alt screen");
-        assert!(text.contains("\x1b[?2004h"), "bracketed paste is re-enabled");
+        assert!(
+            text.contains("\x1b[?1049h"),
+            "fullscreen re-enters the alt screen"
+        );
+        assert!(
+            text.contains("\x1b[?2004h"),
+            "bracketed paste is re-enabled"
+        );
     }
 
     /// A launcher failure must carry the OS error: "not installed" and "not

@@ -28,6 +28,7 @@ use pir::agent::tool_batch::ToolResult;
 use pir::agent::tool_execution::{AgentTool, BoxFuture, ToolContext, ToolRegistry};
 use pir::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
 use pir::agent_session::SessionEvent;
+use pir::agent_session::{settings_compaction_config, threshold_model_for};
 use pir::ai::auth::ApiKeyAuth;
 use pir::ai::event_stream::AssistantMessageEventStream;
 use pir::ai::provider::{Provider, ProviderRegistry};
@@ -46,7 +47,6 @@ use pir::coding_agent::print::{
     should_replay_background, text_with_background_reports, try_extension_command, OutputMode,
     PrintBackground, PrintOptions, PrintSessionEventSink, SharedSession,
 };
-use pir::agent_session::{settings_compaction_config, threshold_model_for};
 use pir::coding_agent::resources::ResourcePathOptions;
 use pir::coding_agent::session_resolve::SessionPlan;
 use pir::compaction::{CompactionConfig, PathEntryMeta, ProjectionEntryMeta};
@@ -5560,14 +5560,7 @@ fn first_print_request_honours_the_lane_declaration() {
     // (a default tool since the native-grep change) — never the inspection
     // pair, background controls, todo or subagent. Before PIR-BIN-117 this
     // first request carried all twelve of the pre-lane default loadout.
-    for absent in [
-        "find",
-        "ls",
-        "bg_abort",
-        "bg_status",
-        "todo",
-        "subagent",
-    ] {
+    for absent in ["find", "ls", "bg_abort", "bg_status", "todo", "subagent"] {
         assert!(
             !wire.iter().any(|name| name == absent),
             "the small lane must not declare `{absent}`: {wire:?}"
@@ -5673,14 +5666,7 @@ fn before_agent_start_section_mutation_keeps_the_lane_surface() {
     // prompt. `grep` is no longer in this list — it is a default-lane tool
     // since the native-grep change — but it must still be declared exactly
     // once, from the lane, not from the pre-lane snapshot.
-    for absent in [
-        "find",
-        "ls",
-        "bg_abort",
-        "bg_status",
-        "todo",
-        "subagent",
-    ] {
+    for absent in ["find", "ls", "bg_abort", "bg_status", "todo", "subagent"] {
         assert!(
             !wire.iter().any(|name| name == absent),
             "the lane's wire must not declare `{absent}` after an options mutation: {wire:?}"

@@ -171,9 +171,14 @@ fn write_trust_file(path: &Path, data: &TrustFile) -> Result<(), String> {
     // Same-directory temp + `sync_all` + rename (shared with the settings and
     // auth stores): a crashed writer leaves the previous store intact and a
     // lock-free reader never observes a torn document.
-    crate::config::advisory_lock::write_text_atomic(path, &format!("{serialized}
-"))
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    crate::config::advisory_lock::write_text_atomic(
+        path,
+        &format!(
+            "{serialized}
+"
+        ),
+    )
+    .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// Persistent project-trust store backed by `<agentDir>/trust.json`.

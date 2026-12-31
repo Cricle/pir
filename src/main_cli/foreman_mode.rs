@@ -599,7 +599,8 @@ fn is_foreman_run_entry(line: &str) -> bool {
         .ok()
         .is_some_and(|entry| {
             entry.get("type").and_then(serde_json::Value::as_str) == Some("custom")
-                && entry.get("customType").and_then(serde_json::Value::as_str) == Some("foreman_run")
+                && entry.get("customType").and_then(serde_json::Value::as_str)
+                    == Some("foreman_run")
         })
 }
 
@@ -719,9 +720,11 @@ fn repo_lists_worktree(repo: &str, path: &Path) -> Result<bool, String> {
         return Err(git_failure(&output));
     }
     let target = normalize_lexical(path);
-    Ok(parse_worktree_listing(&String::from_utf8_lossy(&output.stdout))
-        .iter()
-        .any(|listed| listed == &target))
+    Ok(
+        parse_worktree_listing(&String::from_utf8_lossy(&output.stdout))
+            .iter()
+            .any(|listed| listed == &target),
+    )
 }
 
 /// Run one git command, turning a non-success into git's own stderr.
@@ -803,10 +806,7 @@ fn child_args(session_path: &Path, prompt_file: &Path) -> Vec<String> {
 /// model resumes with the unrestricted normal tool set while the journal stays
 /// frozen at DELEGATING (acc2 F1).
 fn resume_args(session_path: &Path) -> Vec<String> {
-    let mut args = vec![
-        "--session".to_owned(),
-        session_path.display().to_string(),
-    ];
+    let mut args = vec!["--session".to_owned(), session_path.display().to_string()];
     args.extend(foreman_extension_args());
     args
 }
@@ -1077,10 +1077,7 @@ mod tests {
                 continue;
             }
             assert!(run.windows(2).any(|window| window == pair), "{run:?}");
-            assert!(
-                resume.windows(2).any(|window| window == pair),
-                "{resume:?}"
-            );
+            assert!(resume.windows(2).any(|window| window == pair), "{resume:?}");
         }
     }
 
@@ -1133,10 +1130,12 @@ mod tests {
     #[test]
     fn clean_refuses_worktree_paths_it_did_not_create() {
         let root = Path::new("C:/agent/foreman/worktrees");
-        assert!(
-            validate_worktree_record(root, "C:/agent/foreman/worktrees/4242-0", "foreman/task-4242-0")
-                .is_ok()
-        );
+        assert!(validate_worktree_record(
+            root,
+            "C:/agent/foreman/worktrees/4242-0",
+            "foreman/task-4242-0"
+        )
+        .is_ok());
         for (path, branch, expected) in [
             (
                 "C:/agent/foreman/worktrees/../../repo",
@@ -1158,7 +1157,11 @@ mod tests {
                 "main",
                 "not a foreman worktree branch",
             ),
-            ("C:/agent/foreman/worktrees/4242-0", "foreman/", "not a foreman"),
+            (
+                "C:/agent/foreman/worktrees/4242-0",
+                "foreman/",
+                "not a foreman",
+            ),
             ("", "foreman/task-4242-0", "empty worktree path"),
         ] {
             let error = validate_worktree_record(root, path, branch)
@@ -1326,8 +1329,18 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names.len(), 1, "stale prompt files remain: {names:?}");
-        assert_eq!(second, root.join(format!("sess-1-{}.md", std::process::id())));
-        assert_ne!(first, second);
+        assert_eq!(
+            second,
+            root.join(format!("sess-1-{}.md", std::process::id()))
+        );
+        // One prompt per session: the rewrite reuses the SAME per-session
+        // path and replaces its contents (the sweep removes the stale file
+        // first, then the new write lands at the same name). The old
+        // `assert_ne!(first, second)` contradicted the feature under test.
+        assert_eq!(
+            first, second,
+            "a prompt rewrite must reuse the session's one prompt path"
+        );
         assert_eq!(
             std::fs::read_to_string(&second).expect("read prompt"),
             "continuation"

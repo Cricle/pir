@@ -3,9 +3,7 @@
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{
-    format_size, tool_output_max_bytes, truncate_head,
-};
+use crate::coding_agent::truncate::{format_size, tool_output_max_bytes, truncate_head};
 
 use super::util::{display_path, path_error_message, workspace_path};
 

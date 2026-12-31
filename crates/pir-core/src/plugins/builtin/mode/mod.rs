@@ -61,6 +61,7 @@ use crate::plugins::ShortcutBackend;
 
 mod approvals;
 mod approvals_panel;
+pub mod channels;
 mod completions;
 mod journal;
 mod overlay;
@@ -1136,21 +1137,17 @@ fn reported_file_name(token: &str) -> Option<String> {
     {
         return None;
     }
-    let name = token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let name = token.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let (stem, extension) = name.rsplit_once('.')?;
     if stem.is_empty() {
         return None;
     }
     const SOURCE_EXTENSIONS: &[&str] = &[
-        "py", "rs", "md", "txt", "toml", "json", "yaml", "yml", "js", "mjs", "cjs", "ts",
-        "tsx", "jsx", "css", "scss", "html", "htm", "sh", "bash", "bat", "ps1", "c", "h",
-        "cc", "cpp", "hpp", "go", "rb", "java", "kt", "swift", "sql", "ini", "cfg", "conf",
-        "lock", "xml", "csv", "tsv", "svg", "vue", "svelte", "lua", "php", "pl", "r", "dart",
-        "gradle", "mk", "cmake",
+        "py", "rs", "md", "txt", "toml", "json", "yaml", "yml", "js", "mjs", "cjs", "ts", "tsx",
+        "jsx", "css", "scss", "html", "htm", "sh", "bash", "bat", "ps1", "c", "h", "cc", "cpp",
+        "hpp", "go", "rb", "java", "kt", "swift", "sql", "ini", "cfg", "conf", "lock", "xml",
+        "csv", "tsv", "svg", "vue", "svelte", "lua", "php", "pl", "r", "dart", "gradle", "mk",
+        "cmake",
     ];
     SOURCE_EXTENSIONS
         .contains(&extension.to_ascii_lowercase().as_str())

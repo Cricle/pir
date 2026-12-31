@@ -3184,6 +3184,9 @@ fn plugin_shortcut_for_context<'a>(
 }
 
 #[cfg(test)]
+mod live_turn_memory;
+
+#[cfg(test)]
 mod plugin_shortcut_route_tests {
     use super::*;
     use crate::keybindings::{KeyContext, KeyScope, Keybindings};

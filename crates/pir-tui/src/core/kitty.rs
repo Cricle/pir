@@ -21,7 +21,6 @@ pub fn is_image_line(line: &str) -> bool {
         || line.contains(ITERM2_PREFIX)
 }
 
-
 // Kitty metadata registry + crop (upstream `terminal-image.ts`
 // `registerKittyImageMetadata` / `getMaxKittyImageRows` /
 // `getKittyImageMetadata` / `cropKittyImageLine`)
@@ -154,7 +153,9 @@ pub(crate) fn explicit_kitty_image_rows(controls: &str) -> Option<usize> {
     None
 }
 
-pub(crate) fn registered_kitty_metadata_from_controls(controls: &str) -> Option<RegisteredKittyImageMetadata> {
+pub(crate) fn registered_kitty_metadata_from_controls(
+    controls: &str,
+) -> Option<RegisteredKittyImageMetadata> {
     let image_id = kitty_image_id_from_controls(controls)?;
     let registry = kitty_metadata_registry()
         .lock()
@@ -338,4 +339,3 @@ pub fn crop_kitty_image_line(line: &str, hidden_rows: i64, visible_rows: i64) ->
     out.push_str(&line[semicolon + 1..]);
     out
 }
-

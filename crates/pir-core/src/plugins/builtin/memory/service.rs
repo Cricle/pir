@@ -808,6 +808,9 @@ mod tests {
         service.mark_clean();
         assert!(!service.dirty(), "checkpoint success must clear dirty");
         service.mark_dirty();
-        assert!(service.dirty(), "a write after the checkpoint marks it again");
+        assert!(
+            service.dirty(),
+            "a write after the checkpoint marks it again"
+        );
     }
 }

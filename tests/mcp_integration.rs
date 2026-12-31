@@ -1187,7 +1187,15 @@ async fn connect_failure_closes_the_transport_and_kills_the_child() {
     // instead of leaking a live server.
     let dir = TempDir::new("silent");
     let sentinel = dir.0.join("child-exited");
-    let exe = std::env::current_exe().expect("current exe");
+    // `silent_server_spawn` prefers the tiny `pir-mock-mcp` fixture over
+    // re-executing this ~330 MB test binary. The old re-exec child needed a
+    // >1 s handshake budget merely to reach its first line under AV/load; when
+    // it lost that race it was killed mid-boot, wrote neither sentinel nor pid,
+    // and the test then burned its full 12 s poll and failed — a flake in the
+    // full-suite run, not a close-path leak (isolated runs pass in ~1.6 s).
+    // The helper reaches its pid write in milliseconds, so a short budget is
+    // real teardown time rather than a boot race.
+    let (command, args) = silent_server_spawn();
     let mut env = BTreeMap::new();
     env.insert("PIR_MOCK_MCP_SILENT".to_owned(), "1".to_owned());
     env.insert(
@@ -1200,20 +1208,18 @@ async fn connect_failure_closes_the_transport_and_kills_the_child() {
         pid_file.to_string_lossy().into_owned(),
     );
     let options = StdioSpawnOptions {
-        command: exe.to_string_lossy().into_owned(),
-        args: vec!["mock_mcp_silent_child".to_owned(), "--nocapture".to_owned()],
+        command,
+        args,
         cwd: std::env::current_dir().expect("cwd"),
         env,
         max_message_bytes: 1024 * 1024,
     };
-    // The handshake budget must outlast the child's own boot (a fresh test
-    // exe can take >300ms to reach its stdin read under AV scan / load):
-    // the sentinel is only written by a child that reached its read loop
-    // before the connect-timeout teardown, so a too-tight budget here makes
-    // the teardown race unfalsifiable (the child dies mid-boot, force-killed,
-    // and can never write the sentinel).
-    let error =
-        McpClient::connect_stdio(options, None, "silent", Duration::from_millis(1200)).await;
+    // Test-only short budget (production defaults are untouched): the helper
+    // child reaches its stdin read in milliseconds, so 600 ms is teardown time,
+    // not boot time. The budget must still outlast the helper's start under
+    // load, otherwise the child dies before it can record either witness and
+    // the termination check has nothing to read.
+    let error = McpClient::connect_stdio(options, None, "silent", Duration::from_millis(600)).await;
     let error = error.expect_err("initialize never answers");
     assert!(
         matches!(error, McpError::Timeout { .. }),
@@ -1221,23 +1227,33 @@ async fn connect_failure_closes_the_transport_and_kills_the_child() {
     );
     // The child was terminated. A graceful teardown (stdin EOF) writes the
     // sentinel; a force-kill cannot, so the pid recorded at startup is the
-    // authoritative liveness check.
-    let mut exited = false;
+    // authoritative liveness check. Poll tightly (10–50 ms backoff) for a
+    // short, bounded window: the assertion is still "the child is gone", the
+    // wait is just no longer 12 s of 250 ms ticks.
     let pid = std::fs::read_to_string(&pid_file)
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok());
-    for _ in 0..48 {
-        let sentinel_gone = sentinel.exists();
+    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    let mut interval = Duration::from_millis(10);
+    let mut exited = false;
+    loop {
+        let sentinel_written = sentinel.exists();
         let pid_gone = pid.is_some_and(|pid| !process_alive(pid));
-        if sentinel_gone || pid_gone {
+        if sentinel_written || pid_gone {
             exited = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
+        interval = (interval * 2).min(Duration::from_millis(50));
     }
     assert!(
         exited,
-        "the stdio child was terminated after the handshake failure"
+        "the stdio child was terminated after the handshake failure (pid={pid:?}, sentinel={})",
+        sentinel.exists()
     );
 }
 

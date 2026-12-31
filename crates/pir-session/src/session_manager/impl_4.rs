@@ -563,12 +563,13 @@ impl SessionManager {
         let Some(path) = self.session_file.clone() else {
             return;
         };
-        let current_len = std::fs::metadata(&path)
-            .map(|metadata| metadata.len())
-            .ok();
+        let current_len = std::fs::metadata(&path).map(|metadata| metadata.len()).ok();
         // The identity check rejects a same-or-longer replacement that length
         // alone cannot see; the length check rejects the NUL-padding case.
-        let same_file = match (self.append_identity, crate::file_identity::identity_at(&path)) {
+        let same_file = match (
+            self.append_identity,
+            crate::file_identity::identity_at(&path),
+        ) {
             (Some(recorded), Some(current)) => recorded == current,
             // No identity probe on this platform: the length guard is the
             // only protection available, and it already blocks the extension.
@@ -727,6 +728,11 @@ impl SessionManager {
     }
 }
 
+// Test-only module. The bare `#[cfg(test)]` line makes the test region
+// explicit to the source-hygiene scanner (whose `.expect(` exemption starts
+// at that line); it intersects with the feature gate below, so the compiled
+// code is unchanged.
+#[cfg(test)]
 #[cfg(all(test, feature = "session"))]
 mod truncate_tests {
     use super::*;
@@ -790,10 +796,11 @@ mod truncate_tests {
         session
             .append_session_info(&long_name)
             .expect("session info row");
-        let recorded_len = std::fs::metadata(&path)
-            .expect("appended metadata")
-            .len();
-        assert!(recorded_len > header_len + 2_000, "the recorded row is long");
+        let recorded_len = std::fs::metadata(&path).expect("appended metadata").len();
+        assert!(
+            recorded_len > header_len + 2_000,
+            "the recorded row is long"
+        );
         // The file is rewritten shorter behind the manager's back (header
         // only); the cached length stays at the pre-rewrite value.
         std::fs::OpenOptions::new()
@@ -825,7 +832,7 @@ mod truncate_tests {
         );
         // Whatever the external writer left stays parseable, and the next
         // append starts from the real length.
-        assert!(json_lines(&path).len() >= 1);
+        assert!(!json_lines(&path).is_empty());
         session
             .append_session_info("after the interruption")
             .expect("append after the skipped rollback");

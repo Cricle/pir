@@ -158,7 +158,11 @@ fn reserved_keybindings_derive_from_the_keymap_registry() {
     // Only ids whose default chord is UNIQUE can be asserted by owner: a chord
     // shared by several definitions (`esc` is autocomplete-close, select-cancel
     // and interrupt) maps to the first definition that declares it.
-    for id in ["app.model.select", "app.tools.expand", "app.editor.external"] {
+    for id in [
+        "app.model.select",
+        "app.tools.expand",
+        "app.editor.external",
+    ] {
         assert!(
             owners.contains(&id),
             "the builtin default chords must map back to `{id}`: {owners:?}"

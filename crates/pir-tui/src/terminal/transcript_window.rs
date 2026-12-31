@@ -469,11 +469,45 @@ pub struct ChatBlockCache {
 /// window; correctness unaffected).
 pub(crate) const CHAT_BLOCK_RETENTION_MAX: usize = 64;
 
+/// Entries at the TAIL of the materialized band whose block containers keep
+/// their rendered-row caches (PIR-TUI-028).
+///
+/// A block's [`ChatContainer`] exists so the frame cache can re-render the
+/// block without rebuilding its children — and every re-render fills that
+/// container with the block's materialized rows (`AssistantMessageComponent`'s
+/// per-segment lines, `Markdown`'s `StreamingRender` prefix/tail rows,
+/// `ToolExecutionComponent`'s call/result rows). That is a SECOND full copy of
+/// the band's rows next to the frame cache's own `FrameBlockSlot::rows`, and in
+/// the LIVE turn loop it grows with the transcript: every turn appends entries,
+/// nothing ever walks back down the band to release them, and a 60-turn session
+/// measured ~68-110 KB of retained heap per turn for ~5 KB of replies.
+///
+/// Only the tail can plausibly be re-rendered in the next few frames (the live
+/// stream, a tool that is still running, the entries a following viewport
+/// paints), so the caches behind it are pure retained state: dropping them is
+/// invisible — the entry payload, its revision and its committed-tag inputs
+/// stay, and the next render of that block rebuilds the identical children and
+/// rows (§`ChatContainer::set_entries` is the same path a fresh block takes).
+/// 32 entries is a tall screen plus one [`TRANSCRIPT_WINDOW_STEP_ENTRIES`]
+/// look-back margin, so the entries a user can scroll through without paging
+/// still hit their caches.
+///
+/// The bound composes with [`CHAT_BLOCK_RETENTION_MAX`] (retired slots) and the
+/// transcript window's byte/entry budgets: those bound WHICH entries are
+/// materialized, this bounds how much RENDERED state the materialized band
+/// keeps behind the live tail.
+pub(crate) const BLOCK_RENDER_CACHE_TAIL_ENTRIES: usize = 32;
+
 pub(crate) struct ChatBlockSlot {
     pub(crate) entry: ChatEntry,
     pub(crate) revision: u64,
     pub(crate) user_before: bool,
     pub(crate) container: ChatContainer,
+    /// Whether this slot's container already had its rendered-row caches
+    /// released (see [`BLOCK_RENDER_CACHE_TAIL_ENTRIES`]). Kept so the release
+    /// pass does not rebuild an empty container on every install; a re-feed
+    /// (`patch_entry` / `patch_streaming_delta`, or a fresh build) clears it.
+    pub(crate) caches_released: bool,
 }
 
 /// The exact in-place appends one drained token batch made to the live

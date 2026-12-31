@@ -182,7 +182,9 @@ pub const fn known_or_panic(name: &str) -> KnownBuiltin {
 /// report, not a reason to abort the process. `known_or_panic` stays for const
 /// tables, where the same mistake cannot survive compilation.
 pub fn try_known(name: &str) -> Result<KnownBuiltin, UnknownBuiltin> {
-    known(name).ok_or_else(|| UnknownBuiltin { name: name.to_owned() })
+    known(name).ok_or_else(|| UnknownBuiltin {
+        name: name.to_owned(),
+    })
 }
 
 /// The name a lookup missed, as a [`Display`](std::fmt::Display)-able error.

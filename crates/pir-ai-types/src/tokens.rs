@@ -1078,7 +1078,8 @@ mod depth_bench {
         let user_text = format!(
             "Turn {index}: inspect module src/module_{}.rs and explain why the assertion fails. ",
             index % 40
-        ) + &"Walk the call chain from the entry point down to the helper; ".repeat(filler / 70);
+        ) + &"Walk the call chain from the entry point down to the helper; "
+            .repeat(filler / 70);
         let assistant = serde_json::json!({
             "role": "assistant",
             "content": [
@@ -1107,8 +1108,9 @@ mod depth_bench {
             "role": "toolResult",
             "toolCallId": format!("call_{index:04}"),
             "toolName": "read",
-            "content": [{"type": "text", "text": format!(
-                "  1  pub fn accumulate(values: &[u64]) -> u64 {{\n  2      let mut total = 0;\n")
+            "content": [{"type": "text", "text":
+                "  1  pub fn accumulate(values: &[u64]) -> u64 {\n  2      let mut total = 0;\n"
+                    .to_string()
                 + &"     // context: the fallible conversion below can swallow a partial sum. "
                     .repeat(filler / 80)}],
             "isError": false,
@@ -1203,7 +1205,10 @@ mod depth_bench {
             || estimate_request_messages_tokens_floor(&messages, Some(&prompt), None),
             replays,
         );
-        let conservative = best_ms(|| estimate_context_tokens_conservative(&messages).tokens, replays);
+        let conservative = best_ms(
+            || estimate_context_tokens_conservative(&messages).tokens,
+            replays,
+        );
         let normal = best_ms(|| estimate_context_tokens(&messages).tokens, replays);
         let pi = best_ms(
             || estimate_context_tokens_over_pi(messages.as_slice()).tokens,

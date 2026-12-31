@@ -432,9 +432,7 @@ impl ModeState {
         // cost and hides the worker's writes behind nested transcripts
         // (acc2 F2/F8). `foreman_unavailable` refuses the same hosts, so the
         // lane stays unreachable even if a future caller asks directly.
-        if session_file(context).is_none() {
-            return None;
-        }
+        session_file(context)?;
         if self.user_chose_mode() || self.chosen_lane().is_some() {
             return None;
         }

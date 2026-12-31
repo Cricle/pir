@@ -697,18 +697,21 @@ async fn generate_uses_the_context_window_budget_and_the_response_cap() {
         Ok(assistant_text("ok", StopReason::Stop)),
         Arc::clone(&contexts),
     );
-    let model = fake_model(1_000, 0);
-    let result = generate_branch_summary(&entries, &model, complete, None, false, 400).await;
+    // A legal summarizer window: 8192 is above the 6400-token minimum for a
+    // 0-max-tokens model, and the 7592 reserve keeps the preparation budget at
+    // 600 tokens (window - reserve), exactly the budget this test pins.
+    let model = fake_model(8_192, 0);
+    let result = generate_branch_summary(&entries, &model, complete, None, false, 7_592).await;
     assert!(result.error.is_none());
-    // VERDICT (test premise was stale, implementation right): 1000 - 400 = 600
+    // VERDICT (test premise was stale, implementation right): 8192 - 7592 = 600
     // tokens => the PREPARATION keeps 6 x 100-token messages (asserted below),
     // but that prepared span no longer fits ONE summarizer REQUEST: the chunk
     // budget is 3/4 x (window - reserve) = 450 tokens = 1800 chars, while the
-    // span serializes to ~2448 chars (~612 tokens) and the response cap is 4096
-    // tokens on a 1000-token window. Sending it as one request would exceed the
-    // window, so the chunked runner splits it — the pre-chunking single call is
-    // exactly the behavior this suite must NOT pin anymore. The preparation
-    // budget and the response caps (the subject of this test) are unchanged.
+    // span serializes to ~2448 chars (~612 tokens). Sending it as one request
+    // would exceed the chunk budget, so the chunked runner splits it — the
+    // pre-chunking single call is exactly the behavior this suite must NOT pin
+    // anymore. The preparation budget and the response caps (the subject of
+    // this test) are unchanged.
     let calls = contexts.lock().unwrap().len();
     assert!(calls >= 2, "the span must chunk: {calls} calls");
     for (index, context) in contexts.lock().unwrap().iter().enumerate() {
@@ -751,7 +754,9 @@ type FakeRespond = Arc<dyn Fn(usize, &Context) -> AssistantMessage + Send + Sync
 type SeenReasoning = Arc<std::sync::Mutex<Vec<Option<ThinkingLevel>>>>;
 
 fn fake_registry_for(respond: FakeRespond) -> Arc<ProviderRegistry> {
-    fake_registry(fake_model(4096, 256), respond, None)
+    // 128k keeps the default 16 384-token branch reserve inside the window,
+    // and is far above the summarizer's 5632-token minimum.
+    fake_registry(fake_model(128_000, 256), respond, None)
 }
 
 /// A registry that also records the `StreamOptions.reasoning` of every request
@@ -855,7 +860,7 @@ fn agent_with_session(
         session,
         registry,
         dir,
-        fake_model(4096, 256),
+        fake_model(128_000, 256),
         ThinkingLevel::Off,
     )
 }
@@ -980,7 +985,9 @@ async fn navigate_summary_request_carries_the_session_thinking_level() {
     // the conversation. The summarization model is the session's model, so the
     // request must carry the live level.
     let temp = TempDir::new("navigate-summary-thinking");
-    let mut model = fake_model(4096, 256);
+    // 128k keeps the navigation's 16 384-token reserve inside the window (and
+    // far above the summarizer's 5632-token minimum).
+    let mut model = fake_model(128_000, 256);
     model.reasoning = true;
 
     for level in [ThinkingLevel::High, ThinkingLevel::Off] {

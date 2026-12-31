@@ -61,8 +61,7 @@ fn startup_env(cli: &Cli) -> StartupEnv {
         perf_profile: cli.perf_profile.clone(),
         // Newline-joined so a command containing spaces survives the trip
         // without a second encoding (the mode plugin splits on `\n`).
-        check: (!cli.check.is_empty() && !task_run_owns_checks(cli))
-            .then(|| cli.check.join("\n")),
+        check: (!cli.check.is_empty() && !task_run_owns_checks(cli)).then(|| cli.check.join("\n")),
         offline: cli.offline,
         verbose: cli.verbose,
         no_context_files: cli.no_context_files,
@@ -834,16 +833,15 @@ pub(super) async fn run() -> Result<()> {
         && !task_owns_checks
         && !cli.check.is_empty()
         && pir::plugins::instantiate_builtin("mode").is_some();
-    let resumed_foreman = if host_loads_extensions
-        && !cli.no_extensions
-        && !cli.is_metadata_command()
+    let resumed_foreman =
+        if host_loads_extensions && !cli.no_extensions && !cli.is_metadata_command() {
+            resume_target_path(&cli, std::path::Path::new(&config.session_dir))
+                .filter(|path| session_restores_foreman(path))
+        } else {
+            None
+        };
+    let extension_paths = if host_loads_extensions && (needs_mode_host || resumed_foreman.is_some())
     {
-        resume_target_path(&cli, std::path::Path::new(&config.session_dir))
-            .filter(|path| session_restores_foreman(path))
-    } else {
-        None
-    };
-    let extension_paths = if host_loads_extensions && (needs_mode_host || resumed_foreman.is_some()) {
         let mut paths = extension_paths;
         let mut push_builtin = |name: &str| {
             let path =
@@ -2709,14 +2707,20 @@ mod resume_mode_tests {
     #[test]
     fn a_foreman_sidecar_or_journal_marks_the_session_for_restore() {
         let (dir, session) = temp_session_file("detect");
-        assert!(!session_restores_foreman(&session), "a plain session is not foreman");
+        assert!(
+            !session_restores_foreman(&session),
+            "a plain session is not foreman"
+        );
 
         std::fs::write(
             push_suffix(&session, ".mode.json"),
             r#"{"version":2,"mode":"foreman","settings":{"approvals":"auto","router":"inline","worktree":false}}"#,
         )
         .expect("sidecar");
-        assert!(session_restores_foreman(&session), "the foreman sidecar must count");
+        assert!(
+            session_restores_foreman(&session),
+            "the foreman sidecar must count"
+        );
 
         std::fs::remove_file(push_suffix(&session, ".mode.json")).expect("remove sidecar");
         std::fs::write(
@@ -2734,7 +2738,10 @@ mod resume_mode_tests {
             r#"{"version":2,"mode":"normal","settings":{"approvals":"auto","router":"inline","worktree":false}}"#,
         )
         .expect("normal sidecar");
-        assert!(session_restores_foreman(&session), "the journal still says foreman");
+        assert!(
+            session_restores_foreman(&session),
+            "the journal still says foreman"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2770,9 +2777,14 @@ mod startup_env_tests {
         );
         // Newline-joined exactly like the validated `PIR_CHECK` handoff.
         assert_eq!(
-            startup_env(&parsed(&["--check", "cargo test", "--check", "cargo clippy"]))
-                .check
-                .as_deref(),
+            startup_env(&parsed(&[
+                "--check",
+                "cargo test",
+                "--check",
+                "cargo clippy"
+            ]))
+            .check
+            .as_deref(),
             Some("cargo test\ncargo clippy")
         );
     }
@@ -2871,7 +2883,7 @@ mod maintenance_exit_tests {
     #[cfg(windows)]
     #[test]
     fn prune_reports_a_locked_session_as_a_failure() {
-        use pir::session_manager::{SessionRetentionPolicy, prune_session_dir};
+        use pir::session_manager::{prune_session_dir, SessionRetentionPolicy};
 
         let dir = temp_dir("prune");
         let locked = dir.join("locked.jsonl");
@@ -2976,14 +2988,12 @@ mod maintenance_exit_tests {
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(report.restored, 1);
         assert_eq!(std::fs::read(&target).expect("content"), b"before");
-        assert!(
-            maintenance_exit_status(
-                "checkpoint restore",
-                "restored 1, deleted 0, unchanged 0",
-                &report.errors
-            )
-            .is_ok()
-        );
+        assert!(maintenance_exit_status(
+            "checkpoint restore",
+            "restored 1, deleted 0, unchanged 0",
+            &report.errors
+        )
+        .is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

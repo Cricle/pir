@@ -826,6 +826,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // `entries[0..]`, so a settled turn costs O(turn tail), not O(100k).
     // `None` = the turn created no live segment: the settle does zero scanning.
     let mut live_turn_start: Option<usize> = None;
+    // TUI-thread live bytes at the previous turn boundary (PIR-TUI-028
+    // attribution: `PIR_ALLOC_TRACE` records what THIS thread retains across a
+    // turn, separate from the worker's transcript). `None` until the first
+    // sample; only read when the allocator tracing is enabled.
+    let mut tui_live_at_turn_start: Option<i64> = None;
     // call_id → index of the live pending tool block in `entries` (upstream
     // `pendingTools`, interactive-mode.ts:509). Slots are revalidated against
     // the entry before use, so transcript resets (`/clear`) cannot desync it.
@@ -2077,6 +2082,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // clears `live`, so the streamed text stays on screen while
                     // no in-place update handle outlives the turn.
                     end_run_state(&app);
+                    if crate::alloc_trace::enabled() {
+                        let live = crate::alloc_trace::thread_live_bytes();
+                        if let Some(before) = tui_live_at_turn_start.replace(live) {
+                            crate::alloc_trace::write_turn_sample("turn", before, live);
+                        }
+                    }
                     // Bounded scan: `None` means this turn created no live
                     // segment, so Idle does zero work on a 100k transcript.
                     let outcome = finalize_streaming_segments_tracked_arc_from(

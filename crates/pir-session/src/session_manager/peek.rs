@@ -619,7 +619,10 @@ pub(crate) fn session_last_activity_on(
     file_len: u64,
     fallback: SystemTime,
 ) -> SystemTime {
-    let file_len = file.metadata().map(|metadata| metadata.len()).unwrap_or(file_len);
+    let file_len = file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(file_len);
     let start = file_len.saturating_sub(ACTIVITY_TAIL_BYTES);
     let mut file = file;
     if file.seek(SeekFrom::Start(start)).is_err() {

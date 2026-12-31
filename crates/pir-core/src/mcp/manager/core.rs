@@ -781,8 +781,7 @@ impl McpManager {
         let started = Instant::now();
         let deadline = started + budget;
         let mut report = StartupDiscoveryReport::default();
-        let mut unfinished: std::collections::BTreeSet<String> =
-            runnable.iter().cloned().collect();
+        let mut unfinished: std::collections::BTreeSet<String> = runnable.iter().cloned().collect();
         // A cached failure is a KNOWN failed server: publish it as such (so
         // `/mcp` and the prompt section show the reason) and report it without
         // opening a transport.
@@ -1471,7 +1470,10 @@ mod startup_cache_tests {
             problem.message
         );
         let source = problem.source.as_deref().unwrap_or_default();
-        assert!(source.ends_with("mcp.json"), "config path in the warning: {source}");
+        assert!(
+            source.ends_with("mcp.json"),
+            "config path in the warning: {source}"
+        );
         assert!(problem.diagnostic_line().contains("config:"));
 
         let second = manager.discover_all_bounded(Duration::from_secs(10)).await;

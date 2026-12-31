@@ -1170,7 +1170,11 @@ async fn absolute_read_registers_the_ledger_for_a_relative_write() {
             &context,
         )
         .await;
-    assert!(!read.is_error, "the absolute read must succeed: {}", read.content);
+    assert!(
+        !read.is_error,
+        "the absolute read must succeed: {}",
+        read.content
+    );
 
     // Read via the absolute path, write via the cwd-relative one: allowed.
     let write = registry
@@ -1196,7 +1200,11 @@ async fn absolute_read_registers_the_ledger_for_a_relative_write() {
             &context,
         )
         .await;
-    assert!(unread.is_error, "an unread file must stay refused: {}", unread.content);
+    assert!(
+        unread.is_error,
+        "an unread file must stay refused: {}",
+        unread.content
+    );
     assert!(
         unread.content.contains("has not been read"),
         "the refusal keeps its reason: {}",

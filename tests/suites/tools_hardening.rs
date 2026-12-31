@@ -1619,10 +1619,7 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
         !abs_climb_error,
         "an absolute `..` spelling outside the workspace is readable: {abs_climb_text}"
     );
-    assert!(
-        abs_climb_text.contains("OUTSIDE"),
-        "{abs_climb_text}"
-    );
+    assert!(abs_climb_text.contains("OUTSIDE"), "{abs_climb_text}");
 
     let (escape_write, is_error) = run_tool_checked(
         &registry,
@@ -1891,7 +1888,10 @@ fn grep_cap_selection_is_deterministic_across_runs() {
         };
         let (matches, limit_reached, byte_limit_reached) =
             search_matches(request, 8 * 1024 * 1024).expect("search");
-        assert!(limit_reached, "200 matches against a limit of 50 report the cap");
+        assert!(
+            limit_reached,
+            "200 matches against a limit of 50 report the cap"
+        );
         assert!(!byte_limit_reached, "the byte budget must not trip");
         matches
             .into_iter()
@@ -1918,9 +1918,16 @@ fn grep_cap_selection_is_deterministic_across_runs() {
                 .into_owned()
         })
         .collect();
-    assert_eq!(files.len(), 10, "the first 50 matches span ten files: {files:?}");
+    assert_eq!(
+        files.len(),
+        10,
+        "the first 50 matches span ten files: {files:?}"
+    );
     assert!(files.contains("f00.txt") && files.contains("f09.txt"));
-    assert!(!files.contains("f10.txt"), "the 51st match's file must not survive");
+    assert!(
+        !files.contains("f10.txt"),
+        "the 51st match's file must not survive"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1959,7 +1966,10 @@ async fn grep_find_ls_honor_the_configured_output_budget() {
                 "grep",
                 serde_json::json!({ "pattern": "needle", "path": "." }),
             ),
-            ("find", serde_json::json!({ "pattern": "*.txt", "path": "." })),
+            (
+                "find",
+                serde_json::json!({ "pattern": "*.txt", "path": "." }),
+            ),
             ("ls", serde_json::json!({ "path": "." })),
         ]
     };
@@ -2029,7 +2039,10 @@ async fn find_and_grep_skip_a_gitignored_path_the_same_way() {
         &context,
     )
     .await;
-    assert!(found.contains("kept.txt"), "find lists the kept file: {found}");
+    assert!(
+        found.contains("kept.txt"),
+        "find lists the kept file: {found}"
+    );
     assert!(
         !found.contains("ignored"),
         "find must skip the gitignored directory: {found}"
@@ -2042,7 +2055,10 @@ async fn find_and_grep_skip_a_gitignored_path_the_same_way() {
         &context,
     )
     .await;
-    assert!(grepped.contains("kept.txt"), "grep finds the kept file: {grepped}");
+    assert!(
+        grepped.contains("kept.txt"),
+        "grep finds the kept file: {grepped}"
+    );
     assert!(
         !grepped.contains("ignored"),
         "grep must skip the gitignored directory: {grepped}"

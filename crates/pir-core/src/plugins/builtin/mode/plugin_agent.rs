@@ -695,7 +695,7 @@ impl AgentPlugin for ModePlugin {
                                 .and_then(|context| context.events_arc())
                             {
                                 events.emit(
-                                    crate::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+                                    crate::plugins::builtin::mode::channels::PLAN_PANEL_OPEN_CHANNEL,
                                     serde_json::json!({ "id": id, "source": "submit_plan" }),
                                 );
                             }

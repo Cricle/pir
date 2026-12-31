@@ -55,10 +55,7 @@ impl TranscriptLimiter {
 
     fn try_acquire(&self, user_id: &str) -> Option<OwnedSemaphorePermit> {
         let semaphore = {
-            let mut by_user = self
-                .by_user
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut by_user = self.by_user.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(
                 by_user
                     .entry(user_id.to_owned())

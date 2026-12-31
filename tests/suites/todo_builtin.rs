@@ -24,8 +24,8 @@ use pir::plugins::builtin::todo::{
     is_transition_valid, replay_from_entries, sanitize_terminal_text,
     todo_overlay_component_for_tests, todos_command_outcome, widget_lines_for_tests, Task,
     TaskAction, TaskStatus, TodoOp, TodoParams, TodoPlugin, TodoState, TodoStore, COMMAND_NAME,
-    MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS,
-    MAX_SUBJECT_CHARS, MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_NAME,
+    MAX_METADATA_BYTES, MAX_OWNER_CHARS, MAX_SESSION_SLOTS, MAX_SUBJECT_CHARS,
+    MAX_TASKS_PER_SESSION, MSG_NO_TODOS, TOOL_NAME,
 };
 use pir::plugins::services::{FactoryRenderContext, OverlayComponent, OverlayDone};
 use pir::plugins::{AgentPlugin, EventInterest, PluginHost, ToolBackend};

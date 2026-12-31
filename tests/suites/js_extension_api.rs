@@ -1080,7 +1080,10 @@ fn fake_model() -> Model {
             },
             tiers: Vec::new(),
         },
-        context_window: 4096,
+        // 8192 is the smallest window the summarizer accepts (4096 context
+        // safety + 1024 framing + 256 summary output + 256 chunk = 5632); the
+        // compaction fixtures in this file must stay on a legal window.
+        context_window: 8192,
         max_tokens: 256,
         sampling_params: None,
         headers: None,

@@ -136,9 +136,9 @@ mod transcript;
 // `print` feature so a minimal SDK embed does not import them as dead code, and
 // — for the compaction pair — on `compaction` as well: the print host's
 // compaction loop is itself behind that feature.
+pub(crate) use compact::persist_failed_summarization_usage;
 #[cfg(feature = "print")]
 pub(crate) use compact::{dispatch_before_compact, BeforeCompactDecision, BeforeCompactDispatch};
-pub(crate) use compact::persist_failed_summarization_usage;
 #[cfg(feature = "print")]
 pub(crate) use notifications::drain_extension_notifications;
 #[cfg(feature = "print")]
@@ -210,6 +210,14 @@ pub use background::BackgroundCallStatus;
 #[doc(hidden)]
 pub use background::FollowUpQueueProbe;
 pub use bash::BashResult;
+// Test seams for the out-of-loop shell: the entry point plus the bounded-drain
+// windows are private to `agent_session`, and the callers are the crate's
+// integration tests (`crates/pir-core/tests/agent_session_shell_drain.rs`).
+#[doc(hidden)]
+pub use bash::{
+    back_to_utf8_boundary_for_tests, run_shell_command_for_tests,
+    set_shell_exit_drain_windows_for_tests,
+};
 #[doc(hidden)]
 pub use build::plugin_services::wait_for_claim_change_for_tests;
 pub use events::{
@@ -261,11 +269,19 @@ pub use session_commands::{
 pub use session_ctx::{fragment_cache_stats_for_test, reset_fragment_cache_stats_for_test};
 pub use session_store::{ForkEntryOutcome, ForkPosition};
 pub use stats::{compute_cache_waste, usage_cost_breakdown, CacheWasteTotals, UsageCostEntry};
+// Test seam for the cache-waste overflow guard (caller:
+// `crates/pir-core/tests/agent_session_cache_waste.rs`).
+#[doc(hidden)]
+pub use stats::prompt_tokens_saturating_for_tests;
 
 // Internal cross-submodule helpers: re-exported (privately) so every child
 // module of this facade reaches them through `use super::*`.
 use bash::PendingBashRecord;
 pub(crate) use compact::{compaction_details, compaction_result_wire};
+// Test seams for the manual-compaction claim→install cancel window (caller:
+// `crates/pir-core/tests/agent_session_compact_cancel.rs`).
+#[doc(hidden)]
+pub use compact::{install_compaction_signal_for_tests, record_compaction_cancel_for_tests};
 use events::{emit_session_event_to, CompactionRunGuard};
 use inbox::Inbox;
 use models::parse_thinking_level;

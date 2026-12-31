@@ -82,8 +82,8 @@ impl McpFailureCache {
     /// Load the cache for `agent_dir` (`None`/empty root disables the cache:
     /// there is nowhere to persist it and no path to keep consistent).
     pub(in crate::mcp) fn load(agent_dir: &Path) -> Self {
-        let path = (!agent_dir.as_os_str().is_empty())
-            .then(|| agent_dir.join(MCP_FAILURE_CACHE_FILE));
+        let path =
+            (!agent_dir.as_os_str().is_empty()).then(|| agent_dir.join(MCP_FAILURE_CACHE_FILE));
         let mut cache = Self {
             path,
             entries: Default::default(),
@@ -115,8 +115,9 @@ impl McpFailureCache {
     /// [`MCP_FAILURE_CACHE_MAX_ENTRIES`] (oldest first).
     fn prune(&mut self, now: u64) {
         let before = self.entries.len();
-        self.entries
-            .retain(|_, failure| now.saturating_sub(failure.failed_at_ms) < MCP_FAILURE_CACHE_TTL.as_millis() as u64);
+        self.entries.retain(|_, failure| {
+            now.saturating_sub(failure.failed_at_ms) < MCP_FAILURE_CACHE_TTL.as_millis() as u64
+        });
         if self.entries.len() > MCP_FAILURE_CACHE_MAX_ENTRIES {
             let mut by_age: Vec<(String, u64)> = self
                 .entries
@@ -295,7 +296,12 @@ mod tests {
         let fp = McpFailureCache::fingerprint(&stdio_config("broken"));
         let mut cache = McpFailureCache::load(&dir);
         for index in 0..(MCP_FAILURE_CACHE_MAX_ENTRIES + 5) {
-            cache.record(&format!("server-{index}"), &fp, "broken", 1_000 + index as u64);
+            cache.record(
+                &format!("server-{index}"),
+                &fp,
+                "broken",
+                1_000 + index as u64,
+            );
         }
         assert_eq!(cache.entries.len(), MCP_FAILURE_CACHE_MAX_ENTRIES);
         assert!(

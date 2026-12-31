@@ -13,9 +13,7 @@
 //! the watermark read.
 
 use pir_durable::storage::jsonl::set_before_watermark_hook;
-use pir_durable::{
-    ConversationId, ConversationRecord, JsonlStorage, Seq, Storage, StorageWrite,
-};
+use pir_durable::{ConversationId, ConversationRecord, JsonlStorage, Seq, Storage, StorageWrite};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};

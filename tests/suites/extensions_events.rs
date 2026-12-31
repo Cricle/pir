@@ -1277,10 +1277,7 @@ async fn plugin_host_shortcut_snapshot_normalizes_js_bindings_and_dispatches_by_
     );
     let binding = &snapshot.bindings[0];
     assert_eq!(binding.key, "ctrl+shift+k");
-    assert_eq!(
-        binding.backend,
-        pir::plugins::host::ShortcutBackendKind::Js
-    );
+    assert_eq!(binding.backend, pir::plugins::host::ShortcutBackendKind::Js);
     assert_eq!(binding.description.as_deref(), Some("Greet from JS"));
     assert!(binding.id.starts_with("plugin:"), "{}", binding.id);
     assert!(binding.id.ends_with(":ctrl+shift+k"), "{}", binding.id);

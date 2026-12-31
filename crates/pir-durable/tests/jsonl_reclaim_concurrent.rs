@@ -46,7 +46,9 @@ fn reclaim_temps(names: &[String]) -> Vec<String> {
 
 async fn names(directory: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let mut entries = tokio::fs::read_dir(directory).await.expect("list directory");
+    let mut entries = tokio::fs::read_dir(directory)
+        .await
+        .expect("list directory");
     while let Some(entry) = entries.next_entry().await.expect("entry") {
         if let Ok(name) = entry.file_name().into_string() {
             out.push(name);
@@ -143,10 +145,13 @@ async fn recovery_keeps_a_fresh_temp_and_reaps_a_stale_one() {
 
     let name = format!("doc-1.jsonl.{}.42{RECLAIM_SUFFIX}", std::process::id());
     let temporary = directory.join(&name);
-    tokio::fs::write(&temporary, b"rewrite in progress
-")
-        .await
-        .expect("create temp");
+    tokio::fs::write(
+        &temporary,
+        b"rewrite in progress
+",
+    )
+    .await
+    .expect("create temp");
 
     JsonlStorage::open(&directory)
         .await

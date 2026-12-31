@@ -89,12 +89,19 @@ fn fold_case_with_fixups(text: &str) -> (String, Option<Vec<FoldFixup>>) {
             });
         }
     }
-    (folded, if fixups.is_empty() { None } else { Some(fixups) })
+    (
+        folded,
+        if fixups.is_empty() {
+            None
+        } else {
+            Some(fixups)
+        },
+    )
 }
 
-/// Folded bytes produced since process start (test seam: a splice must fold
-/// only the changed tail, never the whole corpus). Thread-local so parallel
-/// tests do not observe each other's folding.
+// Folded bytes produced since process start (test seam: a splice must fold
+// only the changed tail, never the whole corpus). Thread-local so parallel
+// tests do not observe each other's folding.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FOLDED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -439,8 +446,15 @@ impl SearchCorpus {
                 }
             }
         }
-        debug_assert_eq!(fixup_delta(&fixups, lower.len()), text.len() as i64 - lower.len() as i64);
-        let new_fixups = if fixups.is_empty() { None } else { Some(fixups) };
+        debug_assert_eq!(
+            fixup_delta(&fixups, lower.len()),
+            text.len() as i64 - lower.len() as i64
+        );
+        let new_fixups = if fixups.is_empty() {
+            None
+        } else {
+            Some(fixups)
+        };
 
         // Spans are cheap plain structs; regenerating them from the reused
         // row parses is far cheaper than re-folding text and keeps the
@@ -651,7 +665,10 @@ mod fold_fixup_tests {
     }
 
     fn rows(lines: &[String]) -> Vec<CachedSearchRow> {
-        lines.iter().map(|line| CachedSearchRow::parse(line)).collect()
+        lines
+            .iter()
+            .map(|line| CachedSearchRow::parse(line))
+            .collect()
     }
 
     fn mixed_lines() -> Vec<String> {
@@ -721,7 +738,10 @@ mod fold_fixup_tests {
         .collect();
         let corpus = assemble_search_corpus(&rows(&lines));
         assert!(!corpus.text.is_ascii());
-        assert_eq!(corpus.fold_fixups, None, "no length-changing folds expected");
+        assert_eq!(
+            corpus.fold_fixups, None,
+            "no length-changing folds expected"
+        );
         for pos in 0..=corpus.lower.len() {
             assert_eq!(corpus.original_offset(pos), pos);
         }

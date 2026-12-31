@@ -1098,7 +1098,10 @@ mod png_cache_key_tests {
         let key = png_cache_key(&payload, "image/jpeg");
         assert_eq!(key, png_cache_key(&payload.clone(), "image/jpeg"));
         assert_ne!(key, png_cache_key(&payload, "image/webp"));
-        assert_ne!(key, png_cache_key(&payload[..payload.len() - 1], "image/jpeg"));
+        assert_ne!(
+            key,
+            png_cache_key(&payload[..payload.len() - 1], "image/jpeg")
+        );
     }
 
     /// A payload changed inside the sampled windows (head, middle, tail,

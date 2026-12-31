@@ -145,7 +145,11 @@ fn command_timeout_setting_resolves_default_and_zero() {
     assert_eq!(prefs.effective_command_timeout_ms(), 120_000);
     let (timeout, from_setting) =
         pir::coding_agent::tools::resolve_command_timeout(None, prefs.command_timeout());
-    assert_eq!(timeout, Some(120.0), "the tool must run under that deadline");
+    assert_eq!(
+        timeout,
+        Some(120.0),
+        "the tool must run under that deadline"
+    );
     assert!(
         from_setting,
         "the deadline must be reported as setting-sourced so the timeout line names the knob"

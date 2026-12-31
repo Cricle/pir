@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{
-    format_size, tool_output_max_bytes, truncate_head,
-};
+use crate::coding_agent::truncate::{format_size, tool_output_max_bytes, truncate_head};
 
 use super::abort_watcher::AbortWatcherGuard;
 use super::util::{display_path, path_error_message, workspace_path};
@@ -71,7 +69,7 @@ fn find_sync(request: FindRequest<'_>) -> Result<(Vec<(PathBuf, bool)>, bool), S
     // The shared walker/ignore policy (`walk_policy`, fd --hidden
     // equivalent): hidden files searched, .gitignore/.ignore honored even
     // outside a checkout, `.git` pruned, symlinks not followed.
-    let mut builder = super::walk_policy::walk_builder(root, true);
+    let builder = super::walk_policy::walk_builder(root, true);
 
     // fd's glob matching, via the ignore crate's gitignore-glob overrides
     // (maintained inside ripgrep's workspace): a pattern without a separator

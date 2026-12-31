@@ -363,7 +363,7 @@ impl ModeState {
                     .find(|record| record.kind == ApprovalKind::Plan)
                 {
                     events.emit(
-                        crate::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+                        crate::plugins::builtin::mode::channels::PLAN_PANEL_OPEN_CHANNEL,
                         serde_json::json!({ "id": record.id, "source": "resume" }),
                     );
                 }

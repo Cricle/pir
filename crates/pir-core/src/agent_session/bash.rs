@@ -620,6 +620,78 @@ const SHELL_EXIT_STDIO_ABSOLUTE_CAP: std::time::Duration = std::time::Duration::
 /// the call after the shell exited.
 const SHELL_EXIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Test-only override of the two post-exit drain windows, in milliseconds.
+/// Zero means "use the production constants above"; the values are process-
+/// global because the seam has no session to hang off, which is fine for its
+/// only caller (`crates/pir-core/tests/agent_session_shell_drain.rs`, one
+/// binary whose tests all install the same shrunken windows).
+static SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SHELL_EXIT_STDIO_CAP_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: shrink the bounded-drain windows so the timing tests prove the
+/// bounded teardown (the shell's exit code survives a descendant, an abort
+/// unblocks, the capture is cut at the cap) without waiting out the production
+/// 500 ms grace / 5 s cap per case. Production never calls this: with both
+/// overrides at zero the constants above are used unchanged. The note text
+/// keeps naming the production cap — it documents the shipped policy, and the
+/// production path always runs with it.
+#[doc(hidden)]
+pub fn set_shell_exit_drain_windows_for_tests(
+    grace: std::time::Duration,
+    cap: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering;
+    SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS.store(
+        u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    SHELL_EXIT_STDIO_CAP_OVERRIDE_MS.store(
+        u64::try_from(cap.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+fn shell_exit_stdio_grace() -> std::time::Duration {
+    use std::sync::atomic::Ordering;
+    match SHELL_EXIT_STDIO_GRACE_OVERRIDE_MS.load(Ordering::Relaxed) {
+        0 => SHELL_EXIT_STDIO_GRACE,
+        millis => std::time::Duration::from_millis(millis),
+    }
+}
+
+fn shell_exit_stdio_absolute_cap() -> std::time::Duration {
+    use std::sync::atomic::Ordering;
+    match SHELL_EXIT_STDIO_CAP_OVERRIDE_MS.load(Ordering::Relaxed) {
+        0 => SHELL_EXIT_STDIO_ABSOLUTE_CAP,
+        millis => std::time::Duration::from_millis(millis),
+    }
+}
+
+/// Test seam: [`run_shell_command`] is private to this module and the only
+/// caller of the moved regression tests is the crate's integration suite
+/// (`crates/pir-core/tests/agent_session_shell_drain.rs`), which never links
+/// the crate with `cfg(test)`; `#[doc(hidden)] pub` is the in-repo seam
+/// convention.
+#[doc(hidden)]
+pub async fn run_shell_command_for_tests(
+    command: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    abort: Option<AbortSignal>,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> BashResult {
+    run_shell_command(command, cwd, agent_dir, abort, on_chunk).await
+}
+
+/// Test seam for [`back_to_utf8_boundary`]; same rationale as
+/// [`run_shell_command_for_tests`].
+#[doc(hidden)]
+pub fn back_to_utf8_boundary_for_tests(tail: &[u8], excess: usize) -> usize {
+    back_to_utf8_boundary(tail, excess)
+}
+
 /// The note appended when the absolute drain cap (not a quiet pipe) ended the
 /// capture. Same vocabulary as the bash tool's timeout line
 /// (`format_command_timed_out`): "the shell exited …, but background
@@ -687,7 +759,14 @@ async fn reap_shell(
         waited
     };
     match waited {
-        Some(result) => (result.ok(), cancelled),
+        // The shell may exit in the same instant the abort is signalled: a
+        // `child.wait()` that wins the select must still report the abort
+        // (the signal is the caller-visible fact), otherwise a request that
+        // was cancelled is reported as a plain completion.
+        Some(result) => (
+            result.ok(),
+            cancelled || abort.is_some_and(AbortSignal::is_aborted),
+        ),
         None => {
             tree_kill.terminate();
             let _ = child.start_kill();
@@ -975,11 +1054,11 @@ pub(crate) async fn run_shell_command(
             // call never waits for a descendant to release the pipes.
             if let Some(exit_at) = exit_at {
                 let now = std::time::Instant::now();
-                if now.duration_since(exit_at) >= SHELL_EXIT_STDIO_ABSOLUTE_CAP {
+                if now.duration_since(exit_at) >= shell_exit_stdio_absolute_cap() {
                     drain_cut = !(stdout_done && stderr_done);
                     break;
                 }
-                if now.duration_since(exit_at.max(last_data_at)) >= SHELL_EXIT_STDIO_GRACE {
+                if now.duration_since(exit_at.max(last_data_at)) >= shell_exit_stdio_grace() {
                     break;
                 }
             }
@@ -999,10 +1078,8 @@ pub(crate) async fn run_shell_command(
         // code; the note only records that the capture stopped early. It is
         // deliberately NOT reported as a failure.
         if drain_cut {
-            let note = background_drain_note(
-                shell_status.and_then(|status| status.code()),
-                shell_ran_for,
-            );
+            let note =
+                background_drain_note(shell_status.and_then(|status| status.code()), shell_ran_for);
             if output.is_empty() {
                 output = note;
             } else {
@@ -1174,10 +1251,7 @@ impl BashOutputCapture {
         if self.tail.len() <= BASH_OUTPUT_KEEP_BYTES.saturating_mul(2) {
             return;
         }
-        let excess = back_to_utf8_boundary(
-            &self.tail,
-            self.tail.len() - BASH_OUTPUT_KEEP_BYTES,
-        );
+        let excess = back_to_utf8_boundary(&self.tail, self.tail.len() - BASH_OUTPUT_KEEP_BYTES);
         if excess == 0 {
             return;
         }
@@ -1311,232 +1385,5 @@ where
     match reader {
         Some(reader) => read_into(reader, buffer).await,
         None => Ok(0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    /// Scratch dir doubling as the command cwd and the session agent dir
-    /// (settings resolution reads the agent dir, so an isolated empty dir
-    /// keeps a test from picking up the real user's shell settings).
-    fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pir-out-of-loop-bash-{}-{tag}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
-    }
-
-    /// Regression (rv-bash-maincli P2): the out-of-loop shell must not wait
-    /// for a background descendant that inherited the stdout/stderr write ends.
-    /// The shell exits (`echo done`) while the background `sleep` keeps the
-    /// pipes open; the call must still return within the bounded drain window,
-    /// carrying the captured output and the shell's own exit code.
-    /// The UTF-8 boundary back-off must not decrement past 0: a tail window
-    /// whose cut lands on continuation bytes at offset 0 (or within the first
-    /// three bytes) used to underflow `usize` — a debug panic and, in release,
-    /// a `tail[..usize::MAX]` slice panic.
-    #[test]
-    fn utf8_boundary_backoff_never_underflows() {
-        // Offset 0 with continuation bytes: already a boundary, stays 0.
-        assert_eq!(back_to_utf8_boundary(&[0x80, 0x80, 0x80], 0), 0);
-        // Walk back stops at 0 instead of underflowing.
-        assert_eq!(back_to_utf8_boundary(&[0x80, 0x80, 0x80, 0x80], 2), 0);
-        // A normal cut walks back over at most three continuation bytes.
-        assert_eq!(
-            back_to_utf8_boundary(&[b'A', 0x80, 0x80, 0x80, 0x80], 4),
-            1
-        );
-        // A cut already on a character boundary is unchanged.
-        assert_eq!(back_to_utf8_boundary(b"hello", 3), 3);
-    }
-
-    #[tokio::test]
-    async fn returns_after_the_drain_window_when_a_background_descendant_holds_the_pipes() {
-        let cwd = scratch_dir("drain");
-        let agent_dir = cwd.clone();
-        let started = Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            run_shell_command("sleep 20 & echo done", &cwd, &agent_dir, None, None),
-        )
-        .await
-        .expect("the out-of-loop shell hung while a background descendant held the pipes");
-        let elapsed = started.elapsed();
-        eprintln!("drain-window call returned in {elapsed:?}");
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "the call took {elapsed:?}; it must return within the bounded drain window"
-        );
-        assert!(
-            result.output.contains("done"),
-            "captured output: {:?}",
-            result.output
-        );
-        assert!(!result.cancelled);
-        assert_eq!(
-            result.exit_code,
-            Some(0),
-            "the shell's own exit code must survive the descendant outliving it"
-        );
-        assert!(result.full_output_error.is_none());
-        let _ = std::fs::remove_dir_all(&cwd);
-    }
-
-    /// Regression: `abort_bash` must unblock an in-flight out-of-loop shell
-    /// even when no pipe read can observe the kill. The command closes both
-    /// inherited pipes itself (`exec 1>&- 2>&-`) and then sleeps, so the read
-    /// loop reaches EOF and the call is inside the child reap when the abort
-    /// lands.
-    #[tokio::test]
-    async fn abort_unblocks_a_shell_that_closed_its_pipes_and_keeps_running() {
-        let cwd = scratch_dir("abort-closed");
-        let agent_dir = cwd.clone();
-        let signal = AbortSignal::new();
-        let task = {
-            let cwd = cwd.clone();
-            let agent_dir = agent_dir.clone();
-            let signal = signal.clone();
-            tokio::spawn(async move {
-                run_shell_command(
-                    "exec 1>&- 2>&-; sleep 20",
-                    &cwd,
-                    &agent_dir,
-                    Some(signal),
-                    None,
-                )
-                .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let aborted_at = Instant::now();
-        signal.abort();
-        let result = tokio::time::timeout(Duration::from_secs(15), task)
-            .await
-            .expect("abort_bash did not unblock the in-flight out-of-loop shell")
-            .expect("join");
-        let elapsed = aborted_at.elapsed();
-        eprintln!("abort (pipes closed) returned {elapsed:?} after the signal");
-        // Generous: the abort path runs the synchronous tree-kill sweep
-        // (MSYS walk + taskkill + job), measured at 150-300 ms idle but
-        // seconds under load. The pre-fix call never returned at all (the
-        // command's own `sleep 20` outlived the 15 s bound).
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the call took {elapsed:?} to return after the abort"
-        );
-        assert!(result.cancelled);
-        assert_eq!(result.exit_code, None);
-        let _ = std::fs::remove_dir_all(&cwd);
-    }
-
-    /// Regression: abort must unblock even when a background descendant still
-    /// holds the pipe write ends after the tree kill (an MSYS forked `sleep`
-    /// has been measured to escape both the MSYS sweep and the job object).
-    /// The descendant writes on a cadence so the bounded drain is still in
-    /// flight (re-armed on every chunk) when the abort lands — the state in
-    /// which the pre-fix loop read forever.
-    #[tokio::test]
-    async fn abort_unblocks_when_a_background_descendant_holds_the_pipes() {
-        let cwd = scratch_dir("abort-descendant");
-        let agent_dir = cwd.clone();
-        let signal = AbortSignal::new();
-        let task = {
-            let cwd = cwd.clone();
-            let agent_dir = agent_dir.clone();
-            let signal = signal.clone();
-            tokio::spawn(async move {
-                run_shell_command(
-                    "while :; do echo tick; sleep 0.2; done & echo started",
-                    &cwd,
-                    &agent_dir,
-                    Some(signal),
-                    None,
-                )
-                .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let aborted_at = Instant::now();
-        signal.abort();
-        let result = tokio::time::timeout(Duration::from_secs(15), task)
-            .await
-            .expect("abort_bash did not unblock a shell whose descendant holds the pipes")
-            .expect("join");
-        let elapsed = aborted_at.elapsed();
-        eprintln!("abort (descendant holds pipes) returned {elapsed:?} after the signal");
-        // Generous for the same reason as the test above.
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the call took {elapsed:?} to return after the abort"
-        );
-        assert!(result.cancelled);
-        assert_eq!(result.exit_code, None);
-        let _ = std::fs::remove_dir_all(&cwd);
-    }
-
-    /// Regression for the drain cap + honest note: a descendant that keeps
-    /// writing output re-arms the quiet window, so the call must still return
-    /// within the absolute cap (never wait out the ~20 s writer); when the cap
-    /// cuts it, the tool path's "background processes it started kept writing
-    /// output" note is appended — and either way the shell's own `0` exit
-    /// survives, i.e. the run is NOT turned into a failure.
-    ///
-    /// The writer is the repo's proven live-writer shape
-    /// (`tests/shell_command_timeout.rs::late-writer`): the shell publishes a
-    /// marker from the writer and exits only after it exists, because on a
-    /// loaded MSYS host a writer that starts after the shell's exit can lose
-    /// the race against the quiet grace.
-    #[tokio::test]
-    async fn chatty_descendant_is_bounded_and_keeps_the_shells_exit_code() {
-        let cwd = scratch_dir("drain-cap");
-        let agent_dir = cwd.clone();
-        let started_file = cwd.join("writer-started");
-        let command = format!(
-            "(echo tick; : > '{started}'; for i in $(seq 1 400); do echo tick; sleep 0.05; done) & \
-             i=0; while [ ! -f '{started}' ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; echo done",
-            started = started_file.to_string_lossy().replace('\\', "/")
-        );
-        let started = Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(25),
-            run_shell_command(&command, &cwd, &agent_dir, None, None),
-        )
-        .await
-        .expect("the out-of-loop shell never hit the absolute drain cap");
-        let elapsed = started.elapsed();
-        eprintln!(
-            "absolute-cap call returned in {elapsed:?}: exit={:?} cancelled={} output={:?}",
-            result.exit_code, result.cancelled, result.output
-        );
-        assert!(
-            elapsed < Duration::from_secs(15),
-            "the call took {elapsed:?}; it must never wait for the ~20 s writer"
-        );
-        assert!(!result.cancelled);
-        assert_eq!(
-            result.exit_code,
-            Some(0),
-            "a descendant outliving the shell must not turn the run into a failure"
-        );
-        if result.output.contains("kept writing output") {
-            // The cap cut a writer that was still going: the tail is the
-            // captured output plus the tool path's note.
-            assert!(
-                result.output.contains("the captured output stops after 5 seconds"),
-                "captured output: {:?}",
-                result.output
-            );
-        }
-        // No note is also correct when the drain ended on the quiet window:
-        // a loaded machine can starve the reader past the 500 ms grace while
-        // ticks sit in the pipe, and the tool-path policy ends the call there
-        // (the serial run exercises the cap + note end to end; see fix.md).
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

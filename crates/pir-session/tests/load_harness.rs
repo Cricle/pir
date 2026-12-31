@@ -295,9 +295,12 @@ fn harness_identity_probe_cost() {
     let mut fused_samples = Vec::new();
     let mut lockstat_samples = Vec::new();
     let lock_path = path.with_extension("jsonl.lock");
-    let _ = std::fs::write(&lock_path, "pid=0
+    let _ = std::fs::write(
+        &lock_path,
+        "pid=0
 token=probe
-");
+",
+    );
     for _ in 0..200 {
         let t = Instant::now();
         let _len = std::fs::metadata(&path).map(|m| m.len());

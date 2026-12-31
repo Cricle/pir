@@ -291,8 +291,7 @@ mod tests {
             error.to_string().contains("wire-safe"),
             "a hostile sequence must fail with the typed bound error, got: {error}"
         );
-        let error =
-            serde_json::from_str::<DocumentId>(&above).expect_err("id above the ceiling");
+        let error = serde_json::from_str::<DocumentId>(&above).expect_err("id above the ceiling");
         assert!(
             error.to_string().contains("wire-safe"),
             "a hostile id must fail with the typed bound error, got: {error}"

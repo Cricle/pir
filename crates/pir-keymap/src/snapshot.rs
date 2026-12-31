@@ -140,8 +140,8 @@ impl KeymapSnapshot {
     pub fn hints_json(&self) -> Value {
         let map: serde_json::Map<String, Value> = self
             .bindings
-            .iter()
-            .map(|(id, _)| (id.clone(), Value::String(self.display(id))))
+            .keys()
+            .map(|id| (id.clone(), Value::String(self.display(id))))
             .collect();
         Value::Object(map)
     }

@@ -960,11 +960,12 @@ async fn compaction_threshold_uses_the_routed_virtual_model() {
     let registry = fake_registry(Arc::new(|_index, _context| {
         assistant_message("fake", "fake-model", "summary of the conversation")
     }));
-    // Physical window 4096 would never compact; the override window (small)
-    // makes the ROUTED model's threshold fire.
+    // Physical window 4096 would never compact; the override window (the
+    // smallest legal summarizer window, 8192) makes the ROUTED model's
+    // threshold fire.
     let mut registration = virtual_registration();
     registration.model_override = Some(pir::ai::virtual_::VirtualModelOverride {
-        context_window: Some(100),
+        context_window: Some(8_192),
         max_tokens: None,
     });
     registry.register_virtual_model(registration).unwrap();
@@ -1001,7 +1002,9 @@ async fn compaction_threshold_uses_the_routed_virtual_model() {
         session: Some(session),
         compaction: Some(pir::compaction::CompactionConfig {
             enabled: true,
-            reserve_tokens: 50,
+            // 8192 - 8092 = 100, the original threshold against the routed
+            // model, while the window itself stays legal for the summarizer.
+            reserve_tokens: 8_092,
             keep_recent_tokens: 0,
         }),
         max_turns: 4,

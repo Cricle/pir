@@ -109,7 +109,7 @@ pub fn readonly_bash_violation(command: &str) -> Option<String> {
             if let Some(option) = args.iter().find(|arg| {
                 FORBIDDEN_OPTIONS
                     .iter()
-                    .any(|forbidden| arg.to_string() == forbidden.to_string() || arg.starts_with(&format!("{forbidden}=")))
+                    .any(|forbidden| **arg == *forbidden || arg.starts_with(&format!("{forbidden}=")))
             }) {
                 return Some(format!("git option `{option}` is not allowed"));
             }

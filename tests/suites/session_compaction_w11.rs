@@ -1799,10 +1799,12 @@ async fn compaction_append_runs_off_the_runtime_thread() {
 // ---------------------------------------------------------------------------
 
 /// Records `StreamOptions.max_tokens` per request and flags the summarizer
-/// call (its context carries the serialized `<conversation>` transcript).
+/// call (its context carries the serialized `<conversation>` transcript). The
+/// third field is the provider seam's own input estimate for that request, so
+/// a test can derive the `clampMaxTokensToContext` room exactly.
 struct BudgetCaptureProvider {
     model: Model,
-    seen: Arc<Mutex<Vec<(bool, Option<u64>)>>>,
+    seen: Arc<Mutex<Vec<(bool, Option<u64>, u64)>>>,
 }
 
 impl Provider for BudgetCaptureProvider {
@@ -1838,10 +1840,13 @@ impl Provider for BudgetCaptureProvider {
             }),
             _ => false,
         });
+        // The provider seam (`stream_simple` -> `clampMaxTokensToContext`) saw
+        // this exact context; its input estimate is what sizes the room.
+        let input = pir::ai::types::estimate_request_context_tokens(&context).tokens;
         self.seen
             .lock()
             .unwrap()
-            .push((is_summarizer, options.max_tokens));
+            .push((is_summarizer, options.max_tokens, input));
         let message = AssistantMessage {
             api: self.model.api.clone(),
             provider: self.model.provider.clone(),
@@ -1872,7 +1877,10 @@ impl Provider for BudgetCaptureProvider {
 #[tokio::test]
 async fn compaction_summarizer_request_carries_the_context_clamped_budget() {
     let dir = temp_dir("summarizer-clamp");
-    let mut model = test_model(2_000, 512);
+    // The smallest legal summarizer window for a >1024 max-tokens model is
+    // 6400; 8192 keeps a legal window while the huge model default (100 000)
+    // makes the context clamp observable.
+    let mut model = test_model(8_192, 100_000);
     model.provider = "budget-capture".into();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut registry = ProviderRegistry::default();
@@ -1917,20 +1925,35 @@ async fn compaction_summarizer_request_carries_the_context_clamped_budget() {
     assert_eq!(result.summary, "SUMMARY");
 
     let seen = seen.lock().unwrap();
-    let summarizer_budgets: Vec<Option<u64>> = seen
+    let summarizer_budgets: Vec<(Option<u64>, u64)> = seen
         .iter()
-        .filter(|(is_summarizer, _)| *is_summarizer)
-        .map(|(_, max_tokens)| *max_tokens)
+        .filter(|(is_summarizer, _, _)| *is_summarizer)
+        .map(|(_, max_tokens, input)| (*max_tokens, *input))
         .collect();
     assert!(
         !summarizer_budgets.is_empty(),
         "the compaction must issue a summarizer request (seen: {seen:?})"
     );
     assert_eq!(
-        summarizer_budgets,
-        vec![Some(1)],
-        "the summarizer budget is clamped to the window left after the transcript, \
-         never the unclamped model.maxTokens (512)"
+        summarizer_budgets.len(),
+        1,
+        "a span that fits the chunk budget is one summarizer request (seen: {seen:?})"
+    );
+    let (max_tokens, input) = summarizer_budgets[0];
+    // `clampMaxTokensToContext` on a legal 8192 window: the safety margin is
+    // max(4096, 15% input) = 4096 here, room = 8192 - input - 4096 = 4096 -
+    // input (< 32768, so the fixed-margin branch applies), and the clamp
+    // lowers the 100 000-token model default to that room.
+    let expected = 4_096u64.saturating_sub(input).max(1);
+    assert_eq!(
+        max_tokens,
+        Some(expected),
+        "the summarizer budget is clamped to the window left after the transcript \
+         (input ~{input}), never the unclamped model.maxTokens (100000)"
+    );
+    assert!(
+        expected < 100_000,
+        "the clamp must actually lower the model default: {expected}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1986,8 +2009,8 @@ async fn compaction_summarizer_keeps_the_model_budget_on_a_large_window() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(is_summarizer, _)| *is_summarizer)
-        .map(|(_, max_tokens)| *max_tokens)
+        .filter(|(is_summarizer, _, _)| *is_summarizer)
+        .map(|(_, max_tokens, _)| *max_tokens)
         .collect();
     assert_eq!(summarizer_budgets, vec![Some(4_096)]);
     std::fs::remove_dir_all(&dir).ok();
